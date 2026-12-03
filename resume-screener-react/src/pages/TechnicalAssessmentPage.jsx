@@ -873,9 +873,18 @@ export default function TechnicalAssessmentPage() {
 
                 if (!data.is_ready || !data.questions?.length) {
                     if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-                    pollTimeoutRef.current = setTimeout(() => {
-                        loadQuizRef.current(false);
-                    }, 2500);
+                    // Do not poll a runner that is known to be offline or a
+                    // failed generation. The assessment stays unavailable
+                    // until the candidate explicitly retries or the status is
+                    // refreshed; the server enforces its own retry cooldown.
+                    if (
+                        data.generation_status !== 'runner_unavailable' &&
+                        data.generation_status !== 'generation_failed'
+                    ) {
+                        pollTimeoutRef.current = setTimeout(() => {
+                            loadQuizRef.current(false);
+                        }, 2500);
+                    }
                     return;
                 }
 
@@ -1501,21 +1510,44 @@ export default function TechnicalAssessmentPage() {
     }
 
     if (!quizData?.is_ready || questions.length === 0) {
+        const runnerUnavailable = quizData?.generation_status === 'runner_unavailable';
+        const generationFailed = quizData?.generation_status === 'generation_failed';
         return (
             <div className="mx-auto max-w-xl px-4 py-16 sm:px-6">
                 <div className="card text-center">
                     <p className="eyebrow">Round 2</p>
                     <h1 className="font-display text-3xl text-slate-900">
-                        Preparing your assessment
+                        {runnerUnavailable
+                            ? 'Assessment temporarily unavailable'
+                            : generationFailed
+                                ? 'Assessment generation needs a retry'
+                                : 'Preparing your assessment'}
                     </h1>
                     <p className="mx-auto mt-2 max-w-md text-sm text-slate-600">
-                        The question set for {quizData?.role_title || 'this role'} is being generated.
-                        This usually takes a few seconds.
+                        {runnerUnavailable
+                            ? (quizData?.generation_error ||
+                                'The coding runner is offline. Your application is safe; please check back shortly.')
+                            : generationFailed
+                                ? (quizData?.generation_error ||
+                                    'The question set could not be fully verified. Your application is safe; please retry generation.')
+                                : `The question set for ${quizData?.role_title || 'this role'} is being generated. This usually takes a few seconds.`}
                     </p>
-                    <div className="mt-5 flex items-center justify-center gap-2 text-xs text-slate-500">
-                        <span className="spinner-circle" />
-                        <span>Building questions and test cases</span>
-                    </div>
+                    {generationFailed ? (
+                        <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                            No unapproved questions were served, so your timer has not started.
+                            Use Refresh status to try generation again.
+                        </div>
+                    ) : runnerUnavailable ? (
+                        <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                            Coding questions are verified in an isolated sandbox. They cannot be
+                            served until that runner is available, so your timer has not started.
+                        </div>
+                    ) : (
+                        <div className="mt-5 flex items-center justify-center gap-2 text-xs text-slate-500">
+                            <span className="spinner-circle" />
+                            <span>Building questions and test cases</span>
+                        </div>
+                    )}
                     <div className="mt-6 flex flex-wrap justify-center gap-2">
                         <button
                             type="button"

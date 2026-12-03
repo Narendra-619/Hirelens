@@ -413,6 +413,8 @@ export default function CandidateDashboard() {
                             const r4 = (app.rounds || []).find((r) => r.round_number === 4);
                             const r4Details = r4?.details || {};
                             const isGenerating = !isR2Completed && (r2?.details?.generation_status === 'generating' || r2?.details?.generation_status === 'queued');
+                            const isRunnerUnavailable = !isR2Completed && r2?.details?.generation_status === 'runner_unavailable';
+                            const isGenerationFailed = !isR2Completed && r2?.details?.generation_status === 'generation_failed';
                             const isExpired = Boolean(
                                 r2?.details?.expires_at &&
                                 !isR2Completed &&
@@ -531,6 +533,14 @@ export default function CandidateDashboard() {
                                                         </span>
                                                     ) : isGenerating ? (
                                                         <span className="font-medium text-slate-500">Generating questions...</span>
+                                                    ) : isRunnerUnavailable ? (
+                                                        <span className="font-medium text-amber-700">
+                                                            Assessment temporarily unavailable. The coding runner is offline; please check back shortly.
+                                                        </span>
+                                                    ) : isGenerationFailed ? (
+                                                        <span className="font-medium text-amber-700">
+                                                            Assessment generation needs a retry. Open the assessment to try again.
+                                                        </span>
                                                     ) : (
                                                         <Link
                                                             className="inline-block rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 active:scale-[0.98]"

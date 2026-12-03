@@ -209,17 +209,38 @@ def _normalize_round_sequence(rounds: list[dict], application: dict | None = Non
     rows = [row for row in (rounds or []) if isinstance(row, dict)]
     by_number = {row.get("round_number"): row for row in rows}
 
-    def _mark_passed(round_number: int, progressed: bool) -> None:
+    def _mark_passed(
+        round_number: int,
+        progressed: bool,
+        *,
+        normalize_decision: bool = False,
+    ) -> None:
         row = by_number.get(round_number)
         if not row or not progressed:
             return
         details = dict(row.get("details") or {})
         stored = details.get("round_status") or row.get("round_status")
-        if stored in {"Passed", "Failed"}:
+        if stored == "Failed":
             return
-        row["round_status"] = "Passed"
-        if "round_status" in details:
-            details["round_status"] = "Passed"
+        if stored != "Passed":
+            row["round_status"] = "Passed"
+            if "round_status" in details:
+                details["round_status"] = "Passed"
+        if normalize_decision:
+            # Reaching Round 3 is authoritative: clear the stale auto-review
+            # flags that used to leave a promoted candidate shown as "Under
+            # Review" after the recruiter override.
+            details["final_decision"] = details.get("final_decision") or "Passed"
+            details["passed"] = True
+            details["review_needed"] = False
+            details["in_progress"] = False
+            details["db_round_status"] = "Passed"
+            label = str(details.get("decision_label") or "")
+            if not label or any(
+                word in label.lower()
+                for word in ("review", "held", "progress", "pending")
+            ):
+                details["decision_label"] = "Passed (Recruiter Review)"
         row["details"] = details
 
     r2_row = by_number.get(2)
@@ -264,7 +285,7 @@ def _normalize_round_sequence(rounds: list[dict], application: dict | None = Non
     _mark_passed(1, reached_round_2)
     # A Round 3 row (even a Pending placeholder created on promotion) means the
     # candidate was cleared through or explicitly promoted past Round 2.
-    _mark_passed(2, reached_round_3)
+    _mark_passed(2, reached_round_3, normalize_decision=True)
     return rows
 
 
@@ -2045,10 +2066,42 @@ def promote_candidate_to_round_3(
             except Exception:
                 pass
 
+    promoter = recruiter.get("email") or recruiter.get("full_name") or "Recruiter"
+    override_reason = (
+        reason
+        or "Candidate approved for Round 3 Interview after discretionary review."
+    )
+
+    # Keep the automatic outcome as immutable audit evidence. New submissions
+    # already record auto_*; legacy rows are backfilled here before the final
+    # decision overwrites the effective fields.
+    if "auto_decision" not in r2_details:
+        r2_details["auto_decision"] = (
+            r2_details.get("round_status")
+            or (round_2_record[0].get("round_status") if round_2_record else None)
+        )
+    if "auto_passed" not in r2_details:
+        r2_details["auto_passed"] = bool(r2_details.get("passed"))
+    if "auto_review_needed" not in r2_details:
+        r2_details["auto_review_needed"] = bool(r2_details.get("review_needed"))
+
     r2_details["promoted_by_recruiter"] = True
-    r2_details["recruiter_override_reason"] = reason or "Candidate approved for Round 3 Interview after discretionary review."
-    r2_details["promoted_by"] = recruiter.get("email") or recruiter.get("full_name") or "Recruiter"
+    r2_details["recruiter_override_reason"] = override_reason
+    r2_details["override_reason"] = override_reason
+    r2_details["promoted_by"] = promoter
     r2_details["promoted_at"] = now_str
+
+    # The recruiter decision is the effective candidate-facing decision.
+    r2_details["final_decision"] = "Passed"
+    r2_details["finalized_by"] = promoter
+    r2_details["finalized_at"] = now_str
+    r2_details["round_status"] = "Passed"
+    r2_details["passed"] = True
+    r2_details["review_needed"] = False
+    r2_details["in_progress"] = False
+    r2_details["session_locked"] = True
+    r2_details["db_round_status"] = "Passed"
+    r2_details["decision_label"] = "Recruiter Override - Passed to Round 3"
     if existing_score is not None:
         r2_details["score"] = existing_score
 

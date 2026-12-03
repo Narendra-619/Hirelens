@@ -25,6 +25,8 @@ import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from pydantic import ValidationError
+
 from backend.core.config import get_settings
 from backend.prompts import (
     ROUND2_PROMPT_VERSION,
@@ -32,6 +34,7 @@ from backend.prompts import (
     CodingProblemSpec,
     FunctionSignatureSpec,
     McqBatchGenerationOutput,
+    McqQuestionItem,
     McqReviewOutput,
     McqValidationOutput,
     ParameterSpec,
@@ -44,6 +47,19 @@ from backend.services.code_runner import (
 from backend.utils.llm_client import call_llm
 
 logger = logging.getLogger(__name__)
+
+
+class AssessmentGenerationError(RuntimeError):
+    """Raised when no fully approved Round 2 assessment package can be built.
+
+    Callers must surface this as a retryable generation failure. Falling back
+    to an unapproved bank package is deliberately not an option.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = bool(retryable)
+
 
 # In-memory fallback tracking for audit and measuring fallback rates
 _FALLBACK_RECORDS: List[Dict[str, Any]] = []
@@ -264,6 +280,12 @@ def generate_starter_code(
     """
     clean_fn = fn_name.strip() if fn_name and fn_name.strip() else "solution"
 
+    # Starters intentionally do not return a default value. A default would be
+    # a valid (if incomplete) answer for every empty-result case, which let a
+    # candidate submit the starter unchanged and collect partial credit. The
+    # validator also executes these starters and rejects any problem they can
+    # pass, but a throwing placeholder is the first line of defence.
+    #
     # 1. Python Starter
     py_params = [f"{p.get('name', 'arg')}: {p.get('type', 'Any')}" for p in params]
     doc_params = [f"    :type {p.get('name', 'arg')}: {p.get('type', 'Any')}" for p in params]
@@ -275,7 +297,7 @@ def generate_starter_code(
         f'    :rtype: {return_type}\n'
         f'    """\n'
         f"    # Write your solution here\n"
-        f"    pass"
+        f'    raise NotImplementedError("Not implemented")'
     )
 
     # 2. JavaScript Starter
@@ -289,38 +311,39 @@ def generate_starter_code(
         f" */\n"
         f"function {clean_fn}({', '.join(js_params)}) {{\n"
         f"    // Write your solution here\n"
-        f"    return {_map_js_default(return_type)};\n"
+        f'    throw new Error("Not implemented");\n'
         f"}}"
     )
 
     # 3. Java Starter
     java_params = [f"{_map_java_type(p.get('type', ''))} {p.get('name', 'arg')}" for p in params]
-    java_ret, java_default = _map_java_ret(return_type)
+    java_ret, _java_default = _map_java_ret(return_type)
     java_code = (
         f"import java.util.*;\n\n"
         f"class Solution {{\n"
         f"    public {java_ret} {clean_fn}({', '.join(java_params)}) {{\n"
         f"        // Write your solution here\n"
-        f"        return {java_default};\n"
+        f'        throw new UnsupportedOperationException("Not implemented");\n'
         f"    }}\n"
         f"}}"
     )
 
     # 4. C++ Starter
     cpp_params = [f"{_map_cpp_type(p.get('type', ''))} {p.get('name', 'arg')}" for p in params]
-    cpp_ret, cpp_default = _map_cpp_ret(return_type)
+    cpp_ret, _cpp_default = _map_cpp_ret(return_type)
     cpp_code = (
         f"#include <iostream>\n"
         f"#include <vector>\n"
         f"#include <string>\n"
         f"#include <unordered_map>\n"
         f"#include <algorithm>\n"
+        f"#include <stdexcept>\n"
         f"using namespace std;\n\n"
         f"class Solution {{\n"
         f"public:\n"
         f"    {cpp_ret} {clean_fn}({', '.join(cpp_params)}) {{\n"
         f"        // Write your solution here\n"
-        f"        return {cpp_default};\n"
+        f'        throw std::logic_error("Not implemented");\n'
         f"    }}\n"
         f"}};"
     )
@@ -333,8 +356,9 @@ def generate_starter_code(
         if extra:
             c_params.append(extra)
 
-    c_ret, c_ret_stmt = _map_c_return(return_type)
-    if "list" in return_type.lower() or "[]" in return_type.lower():
+    c_ret, _c_ret_stmt = _map_c_return(return_type)
+    is_list_return = "list" in return_type.lower() or "[]" in return_type.lower()
+    if is_list_return:
         c_params.append("int* returnSize")
 
     c_code = (
@@ -344,7 +368,8 @@ def generate_starter_code(
         f"#include <stdbool.h>\n\n"
         f"{c_ret} {clean_fn}({', '.join(c_params)}) {{\n"
         f"    // Write your solution here\n"
-        f"    {c_ret_stmt}\n"
+        + ("    *returnSize = 0;\n" if is_list_return else "")
+        + f"    abort();\n"
         f"}}"
     )
 
@@ -999,6 +1024,28 @@ def _value_matches_declared_input_type(value: Any, declared: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def coding_expected_is_default(value: Any, return_type: Any) -> bool:
+    """True when a value is the placeholder a no-op implementation returns.
+
+    Used by both the generation gate and scoring. A test whose expected value is
+    the type's default (0, "", [], False) can be satisfied without implementing
+    the task, so passing only those cases must never earn partial credit.
+    """
+    normalized = _normalize_declared_type(str(return_type or "int"))
+    if normalized in {"int", "integer", "long"}:
+        return _is_int_value(value) and value == 0
+    if normalized in {"str", "string"}:
+        return value == ""
+    if normalized in {"bool", "boolean"}:
+        return value is False
+    if normalized in {
+        "list[int]", "int[]", "array[int]",
+        "list[str]", "string[]", "array[str]",
+    }:
+        return isinstance(value, (list, tuple)) and len(value) == 0
+    return value is None
+
+
 def validate_case_against_constraints(
     params: List[Dict[str, Any]],
     inputs: List[Any],
@@ -1599,8 +1646,11 @@ def validate_coding_problem(
             function_name=fn_name,
             timeout=timeout,
         )
-    except CodeExecutionDisabled as exc:
-        return False, f"Code runner execution failure: {exc}", {}
+    except CodeExecutionDisabled:
+        # No runner means we cannot verify the reference solution. Propagate
+        # instead of treating it as a bad problem and silently serving the
+        # static bank, which would produce an unsubmittable assessment.
+        raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a rejection reason
         return False, f"Code runner execution failure: {exc}", {}
 
@@ -1725,39 +1775,92 @@ def validate_coding_problem(
     except Exception as exc:
         return False, f"Code runner execution failure: {exc}", {}
 
-    # Degeneracy gate: a hidden suite whose expected values are all identical,
-    # or which a constant stub satisfies completely, cannot tell a real
-    # solution apart from `return 0` / `return ""`.  Every such suite observed
-    # in production came from inputs that violated the problem's constraints.
+    # Degeneracy gate: a suite whose expected values are all identical, or
+    # which a constant stub satisfies completely, cannot tell a real solution
+    # apart from `return 0` / `return ""`.  This must cover public and hidden
+    # cases: a default answer that passes a public case is still free credit.
     distinct_expected = {
         json.dumps(case.get("expected"), default=str, sort_keys=True)
-        for case in hidden_cases
+        for case in all_cases
     }
     if len(distinct_expected) <= 1:
         only_value = next(iter(distinct_expected), "")
         return False, (
-            f"Hidden suite is degenerate: all {len(hidden_cases)} hidden cases "
-            f"expect {only_value[:60]}. Base test cases must vary enough that "
-            "mutating them yields different answers."
+            f"Test suite is degenerate: all {len(all_cases)} cases expect "
+            f"{only_value[:60]}. Base test cases must vary enough that mutating "
+            "them yields different answers."
         ), {}
+
+    positive_cases = [
+        case for case in all_cases
+        if not coding_expected_is_default(case.get("expected"), ret_type)
+    ]
+    negative_cases = [
+        case for case in all_cases
+        if coding_expected_is_default(case.get("expected"), ret_type)
+    ]
+    if not positive_cases:
+        return False, (
+            "Test suite has no positive case: every expected value is the "
+            f"default for {ret_type} (0, \"\", [] or False), so a no-op would "
+            "earn credit. Add a case whose correct result is non-default."
+        ), {}
+    if not negative_cases:
+        return False, (
+            "Test suite has no negative case: include at least one case whose "
+            f"correct result is the default for {ret_type} (0, \"\", [] or "
+            "False) so the no-result/zero path is exercised."
+        ), {}
+
     try:
         stub_result = execute_code_submission(
             "python",
             _constant_stub_source(fn_name, ret_type),
-            hidden_cases,
+            all_cases,
             signature=runner_signature,
         )
         stub_passed = int(stub_result.get("passed_count") or 0)
+    except CodeExecutionDisabled:
+        raise
     except Exception:
         stub_passed = 0
-    if stub_passed == len(hidden_cases):
+    if stub_passed == len(all_cases):
         return False, (
-            "Hidden suite is degenerate: a constant stub passes all "
-            f"{len(hidden_cases)} hidden cases."
+            "Test suite is degenerate: a constant stub passes all "
+            f"{len(all_cases)} public and hidden cases."
         ), {}
 
-    # Generate programmatic starter code across all 5 languages
+    # Generate programmatic starter code across all 5 languages and prove that
+    # the unmodified starter fails every served case. The starter is what the
+    # candidate sees first; if it passes even one test, that test is free
+    # credit for doing nothing.
     starters = generate_starter_code(fn_name, params, ret_type)
+    for language, starter_code in starters.items():
+        try:
+            starter_result = execute_code_submission(
+                language,
+                starter_code,
+                all_cases,
+                signature=runner_signature,
+            )
+        except CodeExecutionDisabled:
+            raise
+        except Exception as exc:
+            return False, (
+                f"Could not execute the {language} starter code: {exc}"
+            ), {}
+        starter_passed = int(starter_result.get("passed_count") or 0)
+        if starter_passed:
+            passed_ids = [
+                result.get("id")
+                for result in (starter_result.get("results") or [])
+                if result.get("passed")
+            ]
+            return False, (
+                f"The {language} starter code passes {starter_passed} of "
+                f"{len(all_cases)} test case(s) {passed_ids}; a candidate could "
+                "submit the starter unchanged and earn credit."
+            ), {}
 
     assembled = {
         "id": problem.get("id") or "code_1",
@@ -2800,7 +2903,24 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
         parsed = result.to_dict()
         if meta_out is not None:
             meta_out["model_used"] = getattr(result, "model_used", "") or ""
-        return parsed.get("mcqs") or []
+        # ``call_llm`` normally validates against the same schema, but this
+        # function is also the last line of defence for a provider/client that
+        # returns a raw dict. Drop malformed items instead of letting one
+        # incomplete object consume a rejected slot.
+        valid_items: List[Dict[str, Any]] = []
+        for item in parsed.get("mcqs") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                valid_items.append(
+                    McqQuestionItem.model_validate(item).model_dump()
+                )
+            except ValidationError as exc:
+                logger.warning(
+                    "MCQ rewrite dropped a malformed question: %s",
+                    exc.errors()[0].get("msg", "invalid question"),
+                )
+        return valid_items
     except Exception as exc:
         logger.warning("MCQ rewrite pass failed: %s", exc)
         return None
@@ -3128,6 +3248,11 @@ For each challenge, provide:
 8. base_test_cases: 3-5 core functional input arguments (e.g. {{"description": "...", "input": [...]}}).
    Each "input" must be a list of arguments matching the declared parameters exactly.
    Do NOT write large scale inputs; boundary and scale inputs are generated automatically in Python.
+   The suite must distinguish a real solution from a no-op: include at least one case whose
+   correct result is non-default and at least one whose correct result is the default for the
+   return type (0, "", [], false). If your constraints make a default result impossible,
+   reformulate the problem so an empty selection or no-match outcome is valid, and state
+   exactly what that outcome returns.
 9. SPECIFICATION FIDELITY (a violation makes the problem unusable):
    - Every constraint you state must be satisfiable and must hold for every base_test_case
      (length bounds, value ranges, ordering, string format).
@@ -3265,7 +3390,6 @@ def generate_dynamic_assessment_parallel(
     ]
 
     # 2. Process and Validate MCQs through the fail-closed content gate.
-    final_mcqs: List[Dict[str, Any]] = []
     gate_meta: Dict[str, Any] = {
         "version": "r2-qg-v1",
         "policy": "fail_closed",
@@ -3276,11 +3400,17 @@ def generate_dynamic_assessment_parallel(
         "final_rejections": [],
         "questions": [],
     }
+    review_meta: Dict[str, Any] = {}
+    review_models = list(
+        getattr(settings, "gemini_review_model_list", None) or unique_models
+    )
 
-    if isinstance(raw_mcqs, list) and len(raw_mcqs) >= 15:
-        candidates: List[Dict[str, Any]] = []
-        requested_tiers: Dict[str, str] = {}
+    candidates: List[Dict[str, Any]] = []
+    requested_tiers: Dict[str, str] = {}
+    if isinstance(raw_mcqs, list):
         for slot_index, raw_q in enumerate(raw_mcqs[:18]):
+            if not isinstance(raw_q, dict):
+                continue
             tier = _mcq_slot_tier(slot_index)
             candidate = dict(raw_q)
             # The prompt assigns slots positionally. Re-keying here prevents a
@@ -3291,11 +3421,20 @@ def generate_dynamic_assessment_parallel(
             candidate["points"] = 3 if tier == "easy" else 5
             candidates.append(candidate)
             requested_tiers[candidate["id"]] = tier
-
-        review_meta: Dict[str, Any] = {}
-        review_models = list(
-            getattr(settings, "gemini_review_model_list", None) or unique_models
+    if len(candidates) < 15:
+        record_fallback(
+            application_id,
+            role_title,
+            "mcq",
+            "all",
+            f"Insufficient raw MCQs returned ({len(candidates)}); "
+            "remaining slots must pass the quality gate from the bank",
         )
+
+    accepted_by_slot: Dict[int, Dict[str, Any]] = {}
+    rejections: List[Dict[str, Any]] = []
+
+    if candidates:
         with ThreadPoolExecutor(max_workers=2) as executor:
             blind_future = executor.submit(
                 _validate_mcqs_call,
@@ -3330,7 +3469,6 @@ def generate_dynamic_assessment_parallel(
         gate_meta["initial_rejections"] = len(rejections)
         gate_meta["review_model"] = review_meta.get("model_used") or ""
 
-        accepted_by_slot: Dict[int, Dict[str, Any]] = {}
         for q in accepted:
             q_id = str(q.get("id") or "")
             if not q_id.startswith("q_"):
@@ -3381,21 +3519,23 @@ def generate_dynamic_assessment_parallel(
             rewritten_raw = _normalize_mcq_difficulties(rewritten_raw)
             rewritten_candidates: List[Dict[str, Any]] = []
             if isinstance(rewritten_raw, list):
-                rewritten_by_id = {
-                    str(item.get("id") or ""): item
-                    for item in rewritten_raw
-                    if isinstance(item, dict)
+                spec_by_slot = {
+                    str(spec.get("slot")): spec for spec in rewrite_specs
                 }
-                for position, spec in enumerate(rewrite_specs):
-                    slot_id = str(spec.get("slot"))
-                    candidate = rewritten_by_id.get(slot_id)
-                    if candidate is None and position < len(rewritten_raw):
-                        fallback_item = rewritten_raw[position]
-                        if isinstance(fallback_item, dict):
-                            candidate = fallback_item
-                    if candidate is None:
+                seen_rewrite_ids: set[str] = set()
+                for item in rewritten_raw:
+                    if not isinstance(item, dict):
                         continue
-                    candidate = dict(candidate)
+                    slot_id = str(item.get("id") or "")
+                    # Match the requested slot explicitly. The old positional
+                    # fallback let a rewrite for q_5 be pasted into q_8, which
+                    # consumed a slot with a question the model never wrote for
+                    # it.
+                    spec = spec_by_slot.get(slot_id)
+                    if spec is None or slot_id in seen_rewrite_ids:
+                        continue
+                    seen_rewrite_ids.add(slot_id)
+                    candidate = dict(item)
                     candidate["id"] = slot_id
                     candidate["difficulty"] = spec["difficulty"]
                     candidate["points"] = 3 if spec["difficulty"] == "easy" else 5
@@ -3446,78 +3586,144 @@ def generate_dynamic_assessment_parallel(
                     except ValueError:
                         continue
 
-        # Fill every still-empty slot from the bank, preferring the slot's tier.
-        used_bank: set[str] = set()
-        for slot_index in range(18):
-            if slot_index in accepted_by_slot:
-                final_mcqs.append(dict(accepted_by_slot[slot_index], _origin="llm"))
-                continue
-
-            tier = _mcq_slot_tier(slot_index)
-            bank_pool = [
-                q
-                for q in bank_mcqs
-                if _normalize_difficulty_label(q.get("difficulty")) == tier
-                and str(q.get("id") or q.get("question") or "") not in used_bank
-            ]
-            if not bank_pool:
-                bank_pool = [
-                    q
-                    for q in bank_mcqs
-                    if str(q.get("id") or q.get("question") or "") not in used_bank
-                ]
-            if not bank_pool:
-                continue
-            fallback_q = bank_pool[0]
-            used_bank.add(str(fallback_q.get("id") or fallback_q.get("question") or ""))
-            final_mcqs.append(dict(fallback_q, _origin="bank"))
-            gate_meta["bank_fallback_count"] += 1
-
-        gate_meta["final_rejections"] = [
-            {
-                "slot": rejection.get("slot"),
-                "stage": rejection.get("stage"),
-                "issues": [str(issue)[:300] for issue in (rejection.get("issues") or [])[:5]],
-                "issue_type": rejection.get("issue_type"),
-                "difficulty_vote": rejection.get("difficulty_vote"),
-                "minimum_experience_years": rejection.get("minimum_experience_years"),
-                "confidence": rejection.get("confidence"),
-                "reason": str(rejection.get("reason") or "")[:500],
-            }
-            for rejection in rejections
+    # Fill every still-empty slot from the bank, but only after the same
+    # fail-closed gate approves the item at its authored tier. A medium item is
+    # never relabelled as hard: that is exactly the promotion defect this phase
+    # removes.
+    bank_candidates: List[Dict[str, Any]] = []
+    bank_requested_tiers: Dict[str, str] = {}
+    used_bank: set[str] = set()
+    for slot_index in range(18):
+        if slot_index in accepted_by_slot:
+            continue
+        tier = _mcq_slot_tier(slot_index)
+        bank_pool = [
+            q
+            for q in bank_mcqs
+            if isinstance(q, dict)
+            and _normalize_difficulty_label(q.get("difficulty")) == tier
+            and str(q.get("id") or q.get("question") or "") not in used_bank
         ]
-    else:
-        record_fallback(application_id, role_title, "mcq", "all", "Insufficient raw MCQs returned; falling back to bank")
-        final_mcqs = [dict(q, _origin="bank") for q in bank_mcqs]
+        if not bank_pool:
+            continue
+        bank_q = bank_pool[0]
+        used_bank.add(str(bank_q.get("id") or bank_q.get("question") or ""))
+        slot_id = f"q_{slot_index + 1}"
+        candidate = dict(bank_q)
+        candidate["id"] = slot_id
+        candidate["difficulty"] = tier
+        candidate["points"] = 3 if tier == "easy" else 5
+        candidate["_origin"] = "bank"
+        bank_candidates.append(candidate)
+        bank_requested_tiers[slot_id] = tier
 
-    # Ensure exactly 18 MCQs with 10 easy, 5 medium, 3 hard.  Bank copies are
-    # tagged so provenance can be reported truthfully instead of silently
-    # claiming the package is fully LLM-generated.
-    easy_tier = [q for q in final_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "easy"]
-    med_tier = [q for q in final_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "medium"]
-    hard_tier = [q for q in final_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "hard"]
+    if bank_candidates:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            blind_future = executor.submit(
+                _validate_mcqs_call,
+                bank_candidates,
+                role_title,
+                application_id,
+                unique_models,
+                api_key,
+            )
+            review_future = executor.submit(
+                _review_mcqs_call,
+                bank_candidates,
+                role_title,
+                role_description,
+                skills_required,
+                application_id,
+                review_models,
+                api_key,
+                review_meta,
+            )
+            blind_bank = blind_future.result()
+            review_bank = review_future.result()
+        accepted_bank, bank_rejections = _evaluate_mcq_gate(
+            bank_candidates,
+            bank_requested_tiers,
+            blind_bank,
+            review_bank,
+            evidence_out=gate_meta["questions"],
+            evidence_pass="bank",
+        )
+        for q in accepted_bank:
+            q_id = str(q.get("id") or "")
+            try:
+                accepted_by_slot[int(q_id.split("_")[-1]) - 1] = q
+            except ValueError:
+                continue
+        gate_meta["bank_fallback_count"] = len(accepted_bank)
+        rejections.extend(bank_rejections)
 
-    fb_easy = [dict(q, _origin="bank") for q in bank_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "easy"]
-    fb_med = [dict(q, _origin="bank") for q in bank_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "medium"]
-    fb_hard = [dict(q, _origin="bank") for q in bank_mcqs if _normalize_difficulty_label(q.get("difficulty")) == "hard"]
+    gate_meta["final_rejections"] = [
+        {
+            "slot": rejection.get("slot"),
+            "stage": rejection.get("stage"),
+            "issues": [str(issue)[:300] for issue in (rejection.get("issues") or [])[:5]],
+            "issue_type": rejection.get("issue_type"),
+            "difficulty_vote": rejection.get("difficulty_vote"),
+            "minimum_experience_years": rejection.get("minimum_experience_years"),
+            "confidence": rejection.get("confidence"),
+            "reason": str(rejection.get("reason") or "")[:500],
+        }
+        for rejection in rejections
+    ]
 
-    sel_easy = (easy_tier + fb_easy)[:10]
-    sel_med = (med_tier + fb_med)[:5]
-    sel_hard = (hard_tier + fb_hard)[:3]
+    missing_slots = [index for index in range(18) if index not in accepted_by_slot]
+    if missing_slots:
+        missing_ids = ", ".join(f"q_{index + 1}" for index in missing_slots)
+        message = (
+            "Round 2 could not produce a fully approved assessment: "
+            f"{18 - len(missing_slots)}/18 MCQ slots passed the quality gate; "
+            f"missing {missing_ids}. No unapproved bank questions will be served. "
+            "Retry generation."
+        )
+        gate_meta["missing_slots"] = [f"q_{index + 1}" for index in missing_slots]
+        record_fallback(application_id, role_title, "mcq", "gate", message)
+        raise AssessmentGenerationError(message)
 
-    for q in sel_easy:
-        q["difficulty"] = "easy"
-        q["points"] = 3
-    for q in sel_med:
-        q["difficulty"] = "medium"
-        q["points"] = 5
-    for q in sel_hard:
-        q["difficulty"] = "hard"
-        q["points"] = 5
+    # Every served MCQ must trace to an accepted record from the same gate.
+    accepted_evidence = {
+        str(record.get("slot")): record
+        for record in gate_meta["questions"]
+        if record.get("accepted") is True
+    }
+    unapproved = [
+        str(accepted_by_slot[index].get("id") or "?")
+        for index in range(18)
+        if str(accepted_by_slot[index].get("id") or "") not in accepted_evidence
+    ]
+    if unapproved:
+        message = (
+            "Round 2 produced questions without stored quality-gate evidence: "
+            + ", ".join(unapproved)
+            + ". Retry generation."
+        )
+        record_fallback(application_id, role_title, "mcq", "evidence", message)
+        raise AssessmentGenerationError(message)
 
-    ordered_mcqs = interleave_adjacent_topics(sel_easy + sel_med + sel_hard)
+    final_by_slot = [
+        dict(
+            accepted_by_slot[index],
+            _origin=accepted_by_slot[index].get("_origin") or "llm",
+            _gate_slot=str(accepted_by_slot[index].get("id") or ""),
+        )
+        for index in range(18)
+    ]
+
+    # Reorder within tiers to avoid adjacent same-topic questions, while
+    # carrying each question's accepted evidence record to its new id.
+    ordered_mcqs = interleave_adjacent_topics(final_by_slot)
     for i, q in enumerate(ordered_mcqs, start=1):
-        q["id"] = f"q_{i}"
+        old_slot = str(q.pop("_gate_slot", "") or "")
+        new_id = f"q_{i}"
+        q["id"] = new_id
+        q["points"] = 3 if _normalize_difficulty_label(q.get("difficulty")) == "easy" else 5
+        evidence_record = accepted_evidence.get(old_slot)
+        if evidence_record is not None:
+            evidence_record["slot"] = new_id
 
     # 3. Process and Validate Coding Problems via code_runner
     final_coding_by_slot: Dict[int, Dict[str, Any]] = {}
@@ -3646,9 +3852,16 @@ def generate_dynamic_assessment_parallel(
         final_coding[1]["points"] = 18
         final_coding[1]["difficulty"] = "medium"
 
-    # 4. Pure-Python Structure Validation
+    # 4. Pure-Python Structure Validation. Any failure is retryable: swapping
+    # in the raw bank here would serve ungated questions and silently relabel
+    # 10 easy / 5 medium / 3 hard by position.
     is_struct_valid, struct_errors = validate_assessment_structure(ordered_mcqs, final_coding)
     if not is_struct_valid:
+        message = (
+            "Round 2 generated an assessment that failed structure validation: "
+            + "; ".join(struct_errors[:5])
+            + ". Retry generation."
+        )
         record_fallback(
             application_id,
             role_title,
@@ -3656,26 +3869,7 @@ def generate_dynamic_assessment_parallel(
             "assessment_package",
             f"Structure validation failed: {'; '.join(struct_errors)}",
         )
-        # Full bank fallback
-        ordered_mcqs = [dict(q, _origin="bank") for q in bank_mcqs]
-        final_coding = [dict(c, _origin="bank") for c in bank_coding[:2]]
-        for i, q in enumerate(ordered_mcqs[:10], start=1):
-            q["difficulty"] = "easy"
-            q["points"] = 3
-            q["id"] = f"q_{i}"
-        for i, q in enumerate(ordered_mcqs[10:15], start=11):
-            q["difficulty"] = "medium"
-            q["points"] = 5
-            q["id"] = f"q_{i}"
-        for i, q in enumerate(ordered_mcqs[15:18], start=16):
-            q["difficulty"] = "hard"
-            q["points"] = 5
-            q["id"] = f"q_{i}"
-        if len(final_coding) >= 2:
-            final_coding[0]["points"] = 12
-            final_coding[0]["difficulty"] = "easy"
-            final_coding[1]["points"] = 18
-            final_coding[1]["difficulty"] = "medium"
+        raise AssessmentGenerationError(message)
 
     # Count provenance before stripping the internal marker.
     llm_mcq_count = sum(1 for q in ordered_mcqs if q.get("_origin") != "bank")

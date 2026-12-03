@@ -69,12 +69,22 @@ class Settings(BaseSettings):
     smtp_user: str = ""
     smtp_password: str = ""
 
-    # Candidate code execution is dangerous without OS/container isolation.
-    # "auto" enables the local subprocess runner only in development.
-    # "disabled" always refuses execution. "local_unsafe" is an explicit opt-in
-    # for trusted local testing and must never be used in production.
-    code_execution_mode: str = "auto"
-    code_execution_timeout_seconds: float = 3.0
+    # Candidate code execution is disabled unless an isolated runner is
+    # configured. The API process must never execute candidate or reference
+    # code directly on the host.
+    #
+    # Allowed values:
+    #   disabled - never execute code (default everywhere)
+    #   sandbox  - execute only inside the configured Docker sandbox image
+    code_execution_mode: str = "disabled"
+    code_execution_timeout_seconds: float = 10.0
+    sandbox_docker_command: str = "docker"
+    sandbox_image: str = "hirelens-runner:latest"
+    sandbox_container_timeout_seconds: float = 30.0
+    sandbox_memory_mb: int = 768
+    sandbox_cpus: float = 1.0
+    sandbox_pids_limit: int = 128
+    sandbox_output_kb: int = 64
 
     @property
     def gemini_model_list(self) -> list[str]:
@@ -106,12 +116,13 @@ class Settings(BaseSettings):
 
     @property
     def code_execution_enabled(self) -> bool:
-        mode = (self.code_execution_mode or "auto").strip().lower()
-        if mode == "disabled":
-            return False
-        if mode == "local_unsafe":
-            return True
-        return self.is_development
+        """True only when an isolated sandbox runner is explicitly configured.
+
+        Legacy values such as ``auto`` and ``local_unsafe`` deliberately do not
+        enable execution: there is no host fallback.
+        """
+        mode = (self.code_execution_mode or "disabled").strip().lower()
+        return mode == "sandbox"
 
 
 @lru_cache

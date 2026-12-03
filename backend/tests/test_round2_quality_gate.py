@@ -32,6 +32,7 @@ from backend.services.quiz_generator import (
     _format_template_mismatch,
     _review_mcqs_once,
     _validate_mcqs_call,
+    coding_expected_is_default,
     generate_boundary_and_large_inputs,
     generate_dynamic_assessment_parallel,
     validate_case_against_constraints,
@@ -660,6 +661,7 @@ def test_code_1_boundary_suite_skips_empty_and_caps_scale_at_declared_max():
     assert 250 not in lengths
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_code_1_validator_caps_hidden_scale_and_skips_empty():
     """End-to-end proof that hidden #101 is not empty and #104 is not 250 long."""
     problem = {
@@ -755,6 +757,7 @@ def test_coding_problem_with_unsorted_base_case_is_rejected():
     assert "sorted" in reason.lower()
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_coding_problem_with_zero_failure_sentinel_must_document_it():
     """The served code_1 returned "" on an all-healthy case without saying so."""
     problem = {
@@ -860,3 +863,168 @@ def test_bracketed_description_accepts_matching_examples():
     }
 
     assert _format_template_mismatch(problem) is None
+
+
+# ---------------------------------------------------------------------------
+# Coding gate: no-op credit and positive/negative coverage
+# ---------------------------------------------------------------------------
+
+def test_coding_default_classification_is_exact():
+    """Only the type's real placeholder counts as default.
+
+    A whitespace-only string is a legitimate non-default answer; treating it as
+    ``""`` would make a correct solution look like a no-op and zero its credit.
+    """
+    assert coding_expected_is_default("", "str") is True
+    assert coding_expected_is_default(" ", "str") is False
+    assert coding_expected_is_default("no match", "str") is False
+    assert coding_expected_is_default(0, "int") is True
+    assert coding_expected_is_default(False, "bool") is True
+    assert coding_expected_is_default([], "list[int]") is True
+    assert coding_expected_is_default([0], "list[int]") is False
+
+
+def _fake_reference_run(value_fn):
+    def _run(code, inputs, **kwargs):
+        return {
+            "ok": True,
+            "has_callable": True,
+            "num_params": 1,
+            "results": [
+                {
+                    "ok": True,
+                    "value": value_fn(inp),
+                    "normalized_input": inp,
+                }
+                for inp in inputs
+            ],
+        }
+
+    return _run
+
+
+def _fake_submission_run(default_value):
+    """Mimics the runner: reference passes, stubs/starters only pass defaults."""
+
+    def _run(language, code, cases, signature=None):
+        if "return sum(" in code:
+            passed_flags = [True] * len(cases)
+        else:
+            passed_flags = [
+                case.get("expected") == default_value for case in cases
+            ]
+        results = [
+            {
+                "id": case.get("id"),
+                "passed": passed,
+                "expected": case.get("expected"),
+                "actual": default_value if passed else None,
+            }
+            for case, passed in zip(cases, passed_flags)
+        ]
+        return {
+            "language": language,
+            "passed_count": sum(passed_flags),
+            "total_count": len(cases),
+            "all_passed": bool(cases) and all(passed_flags),
+            "results": results,
+        }
+
+    return _run
+
+
+def test_coding_gate_rejects_starter_that_passes_one_public_case():
+    """A candidate can submit the served starter unchanged; it must earn nothing.
+
+    The previous gate only checked the constant stub against hidden cases, so a
+    starter returning the default value could pass a public case and still be
+    accepted. Any starter pass is free credit and must reject the problem.
+    """
+    problem = {
+        "id": "code_1",
+        "title": "Count Selected Values",
+        "description": (
+            "Given a list of integers, return the sum of the values. "
+            "The list always contains at least one value."
+        ),
+        "reference_solution": "def total(nums):\n    return sum(nums)\n",
+        "signature": {
+            "function_name": "total",
+            "parameters": [{"name": "nums", "type": "list[int]"}],
+            "return_type": "int",
+        },
+        "base_test_cases": [
+            {"input": [[1, 2]]},
+            {"input": [[0]]},
+            {"input": [[2, 3]]},
+        ],
+        "constraints": ["1 <= nums.length <= 10"],
+    }
+
+    starter = {
+        "python": "def total(nums):\n    return 0\n",
+        "javascript": "function total(nums) { throw new Error('Not implemented'); }",
+        "java": "class Solution { public int total(int[] nums) { throw new UnsupportedOperationException(); } }",
+        "cpp": "int total(vector<int>& nums) { throw \"Not implemented\"; }",
+        "c": "int total(int* nums, int numsSize) { abort(); }",
+    }
+
+    with (
+        patch.object(
+            quiz_generator,
+            "run_reference_solution",
+            side_effect=_fake_reference_run(lambda inp: sum(inp[0])),
+        ),
+        patch.object(
+            quiz_generator,
+            "execute_code_submission",
+            side_effect=_fake_submission_run(0),
+        ),
+        patch.object(quiz_generator, "generate_starter_code", return_value=starter),
+    ):
+        is_valid, reason, assembled = validate_coding_problem(problem)
+
+    assert is_valid is False
+    assert "starter" in reason.lower()
+    assert assembled == {}
+
+
+def test_coding_gate_rejects_suite_without_a_negative_case():
+    """Both outcomes must be exercised, not just a run of non-default answers."""
+    problem = {
+        "id": "code_1",
+        "title": "Add One",
+        "description": (
+            "Given a non-empty list of positive integers, return their sum plus one."
+        ),
+        "reference_solution": "def add_one(nums):\n    return sum(nums) + 1\n",
+        "signature": {
+            "function_name": "add_one",
+            "parameters": [{"name": "nums", "type": "list[int]"}],
+            "return_type": "int",
+        },
+        "base_test_cases": [
+            {"input": [[1, 2]]},
+            {"input": [[2, 3]]},
+            {"input": [[4, 5]]},
+        ],
+        "constraints": ["1 <= nums.length <= 10", "1 <= nums[i] <= 100"],
+    }
+
+    with (
+        patch.object(
+            quiz_generator,
+            "run_reference_solution",
+            side_effect=_fake_reference_run(lambda inp: sum(inp[0]) + 1),
+        ),
+        patch.object(
+            quiz_generator,
+            "execute_code_submission",
+            side_effect=_fake_submission_run(0),
+        ),
+    ):
+        is_valid, reason, assembled = validate_coding_problem(problem)
+
+    assert is_valid is False
+    assert "negative" in reason.lower()
+    assert assembled == {}

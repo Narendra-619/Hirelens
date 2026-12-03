@@ -150,23 +150,56 @@ def _normalize_difficulty_label(value: Any) -> str:
 
 
 class McqQuestionItem(BaseModel):
-    # No default id: a missing id must stay missing so slot bookkeeping can
-    # reject/repair it instead of attaching the question to slot 1.
-    id: str = ""
-    difficulty: str = "medium"  # "easy" | "medium" | "hard"
+    # Every identity and content field is required. A rewrite that returns only
+    # ``correct_index`` and ``explanation`` used to parse successfully, consume
+    # the rejected slot and then fail the gate for having no question text and
+    # zero options -- leaving no usable replacement for that slot. Omitting any
+    # of these fields now rejects the response at the schema boundary.
+    id: str
+    difficulty: str  # "easy" | "medium" | "hard"
     points: int = 3
     topic: str = ""
-    question: str = ""
-    options: List[str] = Field(default_factory=list)
-    # Required: a fabrication with no author key must fail generation rather
-    # than silently default to option 0 and then match a blind answer of 0.
-    correct_index: int
+    question: str
+    options: List[str]
+    # Required and bounded: a fabrication with no author key must fail
+    # generation rather than default to option 0 and then match a blind answer
+    # of 0, and an index outside the four options can never be the key.
+    correct_index: int = Field(ge=0, le=3)
     explanation: str = ""
+
+    @field_validator("id", "question", mode="before")
+    @classmethod
+    def require_non_empty_text(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("must be a non-empty string")
+        return text
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def require_exactly_four_options(cls, value: Any) -> List[str]:
+        if not isinstance(value, list) or len(value) != 4:
+            raise ValueError("must contain exactly 4 options")
+        cleaned: List[str] = []
+        for option in value:
+            text = str(option or "").strip()
+            if not text:
+                raise ValueError("options must be non-empty strings")
+            cleaned.append(text)
+        return cleaned
 
     @field_validator("difficulty", mode="before")
     @classmethod
     def normalize_difficulty(cls, value: Any) -> str:
-        return _normalize_difficulty_label(value)
+        label = str(value or "").strip().lower()
+        aliases = {
+            "easy", "e", "beginner", "basic",
+            "medium", "m", "intermediate", "moderate",
+            "hard", "h", "advanced", "difficult",
+        }
+        if label not in aliases:
+            raise ValueError("difficulty must be easy, medium, or hard")
+        return _normalize_difficulty_label(label)
 
 
 class StarterCode(BaseModel):

@@ -1,0 +1,10 @@
+.env
+.env.*
+.git
+.gitignore
+backend/logs
+backend/tests
+node_modules
+resume-screener-react
+**/__pycache__
+**/*.pyc

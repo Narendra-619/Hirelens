@@ -24,7 +24,9 @@ from backend.prompts import (
     McqBatchGenerationOutput,
     ParameterSpec,
 )
+from backend.services.code_runner import execute_code_submission
 from backend.services.quiz_generator import (
+    AssessmentGenerationError,
     assign_subtopics_per_slot,
     clear_fallback_records,
     generate_boundary_and_large_inputs,
@@ -42,6 +44,7 @@ from backend.services.quiz_generator import (
 # 1. Wrong Reference Solution Being Rejected
 # ==============================================================================
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_wrong_reference_solution_rejected():
     """Validates that a coding problem with a reference solution returning incorrect
 
@@ -108,6 +111,7 @@ def test_wrong_reference_solution_rejected():
     assert assembled_exc == {}
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_syntax_error_reference_solution_rejected():
     """A reference solution with syntax errors must be rejected immediately."""
     syntax_error_problem = {
@@ -127,6 +131,7 @@ def test_syntax_error_reference_solution_rejected():
     assert assembled == {}
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_missing_callable_reference_solution_rejected():
     """A reference solution that does not define the target function is rejected."""
     missing_fn_problem = {
@@ -146,6 +151,7 @@ def test_missing_callable_reference_solution_rejected():
     assert assembled == {}
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_correct_reference_solution_accepted():
     """A fully correct reference solution is validated and assembled with 5 starters."""
     valid_problem = {
@@ -289,10 +295,12 @@ def test_failed_structure_validation_back_to_back_category():
     assert any("Back-to-back same category" in e for e in errors)
 
 
-def test_structure_validation_failure_triggers_bank_fallback_end_to_end():
-    """When generated questions fail structure validation, the system falls back to
+def test_structure_validation_failure_fails_closed_without_bank_fallback():
+    """When generated questions fail structure validation, generation retries.
 
-    the question bank and logs a structure fallback audit entry.
+    Replacing them with the raw bank would serve ungated questions and relabel
+    medium items as hard by position, so the phase-2 contract is a clear
+    retryable error and no package.
     """
     clear_fallback_records()
 
@@ -345,21 +353,20 @@ def test_structure_validation_failure_triggers_bank_fallback_end_to_end():
          patch("backend.services.quiz_generator._review_mcqs_call", return_value=review_accepts), \
          patch("backend.services.quiz_generator._generate_coding_call", return_value=mock_bank_coding):
 
-        shuffled_mcqs, final_coding, audit_meta = generate_dynamic_assessment_parallel(
-            role_title="Backend Engineer",
-            role_description="Python engineering role",
-            skills_required=["Python", "FastAPI"],
-            application_id="app_test_struct_fail",
-            blueprint={"domain_counts": {"python": 5, "sql": 5}, "core_cs": ["os", "dsa", "networks"]},
-            fallback_mcq_provider=lambda *args, **kwargs: mock_bank_mcqs,
-            fallback_coding_provider=lambda *args, **kwargs: mock_bank_coding,
-        )
+        with pytest.raises(AssessmentGenerationError, match="(?i)retry"):
+            generate_dynamic_assessment_parallel(
+                role_title="Backend Engineer",
+                role_description="Python engineering role",
+                skills_required=["Python", "FastAPI"],
+                application_id="app_test_struct_fail",
+                blueprint={"domain_counts": {"python": 5, "sql": 5}, "core_cs": ["os", "dsa", "networks"]},
+                fallback_mcq_provider=lambda *args, **kwargs: mock_bank_mcqs,
+                fallback_coding_provider=lambda *args, **kwargs: mock_bank_coding,
+            )
 
-        # Structure fallback must have been triggered and recorded
+        # The failure is recorded, but no raw-bank package is returned.
         fallbacks = get_fallback_records("app_test_struct_fail")
         assert any(f["component"] == "structure" for f in fallbacks)
-        assert len(shuffled_mcqs) == 18
-        assert len(final_coding) == 2
 
 
 # ==============================================================================
@@ -433,7 +440,7 @@ def test_consistent_starter_code_across_languages():
     py = starters["python"]
     assert f"def {fn_name}(nums: list[int], threshold: int) -> int:" in py
     assert ":rtype: int" in py
-    assert "pass" in py
+    assert 'raise NotImplementedError("Not implemented")' in py
 
     # 2. JavaScript Starter
     js = starters["javascript"]
@@ -441,20 +448,20 @@ def test_consistent_starter_code_across_languages():
     assert "@param {number[]} nums" in js
     assert "@param {number} threshold" in js
     assert "@return {number}" in js
-    assert "return 0;" in js
+    assert 'throw new Error("Not implemented");' in js
 
     # 3. Java Starter
     java = starters["java"]
     assert "class Solution" in java
     assert f"public int {fn_name}(int[] nums, int threshold)" in java
-    assert "return 0;" in java
+    assert 'throw new UnsupportedOperationException("Not implemented");' in java
 
     # 4. C++ Starter
     cpp = starters["cpp"]
     assert "#include <vector>" in cpp
     assert "class Solution" in cpp
     assert f"int {fn_name}(vector<int>& nums, int threshold)" in cpp
-    assert "return 0;" in cpp
+    assert 'throw std::logic_error("Not implemented");' in cpp
 
     # 5. C Starter (Guaranteed non-empty and has proper pointers & return)
     c = starters["c"]
@@ -464,7 +471,7 @@ def test_consistent_starter_code_across_languages():
     assert "#include <stdbool.h>" in c
     # Should contain array pointer and array size parameter
     assert f"int {fn_name}(int* nums, int numsSize, int threshold)" in c
-    assert "return 0;" in c
+    assert "abort();" in c
 
 
 def test_starter_code_array_return_type():
@@ -477,24 +484,68 @@ def test_starter_code_array_return_type():
 
     # Python
     assert f"def {fn_name}(values: list[int]) -> list[int]:" in starters["python"]
+    assert 'raise NotImplementedError("Not implemented")' in starters["python"]
 
     # JavaScript
     assert "@return {number[]}" in starters["javascript"]
-    assert "return [];" in starters["javascript"]
+    assert 'throw new Error("Not implemented");' in starters["javascript"]
 
     # Java
     assert f"public int[] {fn_name}(int[] values)" in starters["java"]
-    assert "return new int[0];" in starters["java"]
+    assert 'throw new UnsupportedOperationException("Not implemented");' in starters["java"]
 
     # C++
     assert f"vector<int> {fn_name}(vector<int>& values)" in starters["cpp"]
-    assert "return {};" in starters["cpp"]
+    assert 'throw std::logic_error("Not implemented");' in starters["cpp"]
 
     # C (includes returnSize pointer)
     c = starters["c"]
     assert f"int* {fn_name}(int* values, int valuesSize, int* returnSize)" in c
     assert "*returnSize = 0;" in c
-    assert "return NULL;" in c
+    assert "abort();" in c
+
+
+@pytest.mark.usefixtures("require_sandbox")
+@pytest.mark.parametrize(
+    "return_type,cases",
+    [
+        (
+            "int",
+            [
+                {"id": 1, "input": [[1, 2, 3]], "expected": 6},
+                {"id": 2, "input": [[0]], "expected": 0},
+            ],
+        ),
+        (
+            "list[int]",
+            [
+                {"id": 1, "input": [[1, 2, 3]], "expected": [1, 2, 3]},
+                {"id": 2, "input": [[]], "expected": []},
+            ],
+        ),
+    ],
+)
+def test_served_starter_code_fails_every_case_in_every_language(return_type, cases):
+    """The start button hands the candidate this code; it must earn zero tests.
+
+    The generation gate trusts these starters to fail, so the property has to be
+    verified against the real five-language harnesses, including how each one
+    reports a thrown exception or an aborted C process.
+    """
+    fn_name = "sumValues"
+    params = [{"name": "values", "type": "list[int]"}]
+    starters = generate_starter_code(fn_name, params, return_type)
+    signature = {
+        "function_name": fn_name,
+        "parameters": params,
+        "return_type": return_type,
+        "order_matters": True,
+    }
+
+    for language, starter_code in starters.items():
+        result = execute_code_submission(language, starter_code, cases, signature=signature)
+        assert result["passed_count"] == 0, (language, result["results"])
+        assert result["all_passed"] is False
 
 
 # ==============================================================================
@@ -532,6 +583,7 @@ def test_generate_boundary_and_large_inputs():
         assert isinstance(variant[1], str)
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_interval_problem_declared_list_str_rejected_before_boundary():
     """The exact code_2 contract bug: numeric interval pairs declared as list[str].
 
@@ -569,6 +621,7 @@ def test_interval_problem_declared_list_str_rejected_before_boundary():
     assert "boundary input" not in reason
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_interval_return_type_list_str_rejected():
     """Numeric pair results must not be declared list[str]."""
     problem: Dict[str, Any] = {
@@ -602,6 +655,7 @@ def test_interval_return_type_list_str_rejected():
     assert "list[list[int]]" in reason
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_nested_list_signature_type_rejected():
     """Nested list types are outside the five-language starter contract."""
     problem: Dict[str, Any] = {
@@ -632,6 +686,7 @@ def test_nested_list_signature_type_rejected():
     assert "parameter 'intervals' declared list[list[int]]" in reason
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_parallel_array_interval_problem_accepted():
     """Parallel list[int] arrays are the supported way to model interval data."""
     problem: Dict[str, Any] = {
@@ -715,6 +770,7 @@ def test_boundary_generator_respects_declared_minimum_length():
     assert observed <= set(base_inputs[0][0]), "synthetic values leaked into a format-constrained parameter"
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_degenerate_hidden_suite_is_rejected():
     """A reference solution that ignores its input must not pass validation."""
     problem: Dict[str, Any] = {

@@ -94,6 +94,10 @@ def _patch_quiz_submission(monkeypatch):
         },
     )
     monkeypatch.setattr(quiz_service, "fetch_role", lambda role_id: {"title": "Engineer"})
+    started_at = datetime.now(timezone.utc).isoformat()
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(minutes=quiz_service.TIME_LIMIT_MINUTES)
+    ).isoformat()
     monkeypatch.setattr(
         quiz_service,
         "_build_or_load_assessment_package",
@@ -109,7 +113,13 @@ def _patch_quiz_submission(monkeypatch):
                 }
             ],
             "solutions": {"m1": {"correct_index": 0}},
-            "round": {"details": {}, "round_status": "In Progress"},
+            "round": {
+                "details": {
+                    "assessment_started_at": started_at,
+                    "assessment_expires_at": expires_at,
+                },
+                "round_status": "In Progress",
+            },
         },
     )
     monkeypatch.setattr(applications, "_fetch_profile", lambda user_id: None)
@@ -419,6 +429,7 @@ def test_validate_coding_problem_rejects_import_os():
     assert assembled == {}
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_reference_execution_is_time_limited():
     run = run_reference_solution("while True:\n    pass", [[1]], timeout=0.5)
 
@@ -426,6 +437,7 @@ def test_reference_execution_is_time_limited():
     assert "timed out" in run["error"].lower()
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_reference_solution_hang_inside_a_call_is_killed():
     """A loop inside the graded function must not block the caller.
 
@@ -445,6 +457,7 @@ def test_reference_solution_hang_inside_a_call_is_killed():
     assert elapsed < 10
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_reference_solution_outputs_are_computed_in_the_sandbox():
     run = run_reference_solution(
         "def sumArray(nums):\n    return sum(nums) * 2\n",
@@ -458,6 +471,7 @@ def test_reference_solution_outputs_are_computed_in_the_sandbox():
     assert run["results"][0]["normalized_input"] == [[1, 2, 3]]
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_reference_solution_runtime_error_is_reported_not_raised():
     run = run_reference_solution(
         "def sumArray(nums):\n    return nums[0] + nums[1]\n",
@@ -469,6 +483,7 @@ def test_reference_solution_runtime_error_is_reported_not_raised():
     assert "IndexError" in run["results"][0]["error"]
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_reference_solution_cannot_reach_api_secrets():
     """The sandbox environment carries no API keys into generated code."""
     run = run_reference_solution(

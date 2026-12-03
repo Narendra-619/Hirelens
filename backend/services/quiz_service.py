@@ -24,7 +24,9 @@ from backend.scoring_config import (
 from backend.prompts import ROUND2_PROMPT_VERSION, AssessmentGenerationOutput
 from backend.utils.llm_client import call_llm
 from backend.services.quiz_generator import (
+    AssessmentGenerationError,
     clear_fallback_records,
+    coding_expected_is_default,
     generate_starter_code,
     get_fallback_records,
     infer_coding_signature,
@@ -40,7 +42,12 @@ from backend.services.applications import (
     _now,
     invalidate_application_list_cache,
 )
-from backend.services.code_runner import CodeExecutionDisabled, execute_code_submission
+from backend.services.code_runner import (
+    CodeExecutionDisabled,
+    code_execution_status,
+    ensure_code_execution_available,
+    execute_code_submission,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +68,107 @@ PACKAGE_HISTORY_LIMIT = 3
 PREVIOUS_PACKAGE_LIMIT = 5
 _package_build_locks: dict[str, threading.Lock] = {}
 _package_build_locks_guard = threading.Lock()
+
+
+RUNNER_UNAVAILABLE_MESSAGE = (
+    "The coding runner is unavailable. Round 2 cannot be generated until the "
+    "isolated sandbox is configured. Please retry later."
+)
+# A retryable generation failure is retried by status/quiz polling, but not on
+# every poll: repeated LLM calls within seconds would hammer the provider.
+GENERATION_RETRY_COOLDOWN_SECONDS = 60
+
+
+def _generation_failure_details(
+    details: dict | None,
+    message: str,
+    *,
+    retryable: bool = True,
+) -> dict:
+    updated = dict(details or {})
+    updated["generation_status"] = "generation_failed"
+    updated["generation_error"] = str(message or "Round 2 generation failed.")[:500]
+    updated["generation_retryable"] = bool(retryable)
+    updated["generation_failed_at"] = _now()
+    return updated
+
+
+def _store_generation_failure(
+    application_id: str,
+    existing_round: dict | None,
+    details: dict | None,
+    message: str,
+    *,
+    retryable: bool = True,
+) -> dict:
+    """Persists a retryable failure without storing any unapproved questions."""
+    updated = _generation_failure_details(details, message, retryable=retryable)
+    try:
+        get_supabase().table("application_rounds").upsert(
+            {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_type": "Technical Quiz",
+                "round_status": (existing_round or {}).get("round_status") or "Pending",
+                "pass_mark": PASS_THRESHOLD_SCORE,
+                "details": updated,
+            },
+            on_conflict="application_id,round_number",
+        ).execute()
+    except Exception as exc:  # noqa: BLE001 - status write is best effort
+        logger.warning(
+            "[QUIZ-QUEUE] Could not store generation-failure status for app %s: %s",
+            application_id,
+            exc,
+        )
+    return updated
+
+
+def _generation_retry_due(details: dict | None) -> bool:
+    details = details or {}
+    failed_at = _parse_iso(details.get("generation_failed_at"))
+    if failed_at is None:
+        return True
+    return (
+        datetime.now(timezone.utc) - failed_at
+    ).total_seconds() >= GENERATION_RETRY_COOLDOWN_SECONDS
+
+
+def _runner_unavailable_details(details: dict | None, reason: str) -> dict:
+    updated = dict(details or {})
+    updated["generation_status"] = "runner_unavailable"
+    updated["generation_error"] = str(reason or RUNNER_UNAVAILABLE_MESSAGE)[:500]
+    updated["generation_retryable"] = True
+    return updated
+
+
+def _store_runner_unavailable(
+    application_id: str,
+    existing_round: dict | None,
+    details: dict | None,
+    reason: str,
+) -> dict:
+    """Persists a retryable runner-unavailable status without creating a package."""
+    updated = _runner_unavailable_details(details, reason)
+    try:
+        get_supabase().table("application_rounds").upsert(
+            {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_type": "Technical Quiz",
+                "round_status": (existing_round or {}).get("round_status") or "Pending",
+                "pass_mark": PASS_THRESHOLD_SCORE,
+                "details": updated,
+            },
+            on_conflict="application_id,round_number",
+        ).execute()
+    except Exception as exc:  # noqa: BLE001 - status write is best effort
+        logger.warning(
+            "[QUIZ-QUEUE] Could not store runner-unavailable status for app %s: %s",
+            application_id,
+            exc,
+        )
+    return updated
 
 
 def _package_lock_for(application_id: str) -> threading.Lock:
@@ -319,6 +427,9 @@ def _candidate_safe_quiz_details(details: dict | None) -> dict:
         "completed_at",
         "review_needed",
         "decision_label",
+        "final_decision",
+        "finalized_at",
+        "override_reason",
         "criteria_tags",
         "earned_points",
         "total_points",
@@ -1081,7 +1192,10 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
 
 def _get_fallback_questions(role_slug: str | None, role_title: str | None, candidate_seed: str = "") -> tuple[list[dict], list[dict]]:
     """Returns 18 calibrated MCQs (15 Domain + 3 Core CS) and 2 Applied Domain DSA coding problems.
-    Total points = (10 Easy @ 3 pts) + (8 Medium @ 5 pts) + 12 + 18 = 30 + 40 + 30 = 100 points.
+
+    The bank is honestly labelled: 10 Easy @ 3 pts and 8 Medium @ 5 pts, with
+    no Hard items. Medium questions are never relabelled as Hard; a package
+    that needs the three hard slots must obtain them from the gated LLM path.
     """
     title = str(role_title or role_slug or "").lower()
 
@@ -1498,15 +1612,13 @@ def _get_fallback_questions(role_slug: str | None, role_title: str | None, candi
         ]
 
     coding_problems = _build_role_coding_problems(domain)
-    # Calibrate: 10 Easy (3 pts), 5 Medium (5 pts), 3 Hard (5 pts)
+    # The bank has 10 Easy (3 pts) and 8 Medium (5 pts) items. It has no
+    # genuine Hard items, so assigning a hard tag here would fabricate a tier.
     for q in easy_mcqs:
         q["difficulty"] = "easy"
         q["points"] = 3
-    for q in medium_mcqs[:5]:
+    for q in medium_mcqs[:8]:
         q["difficulty"] = "medium"
-        q["points"] = 5
-    for q in medium_mcqs[5:8]:
-        q["difficulty"] = "hard"
         q["points"] = 5
 
     all_mcqs = easy_mcqs + medium_mcqs[:8]
@@ -1529,7 +1641,7 @@ def _get_fallback_questions(role_slug: str | None, role_title: str | None, candi
 
 
 def _generate_bank_questions(role_title: str | None, candidate_seed: str = "") -> tuple[list[dict], list[dict]]:
-    """Returns 18 calibrated bank MCQs (10 Easy, 5 Medium, 3 Hard) and 2 Applied Domain DSA problems."""
+    """Returns the 18 honest bank MCQs (10 Easy, 8 Medium, 0 Hard) and 2 coding problems."""
     return _get_fallback_questions(None, role_title, candidate_seed=candidate_seed)
 
 
@@ -1763,6 +1875,11 @@ def _generate_dynamic_questions_via_gemini(
         record_fallback(application_id, role_title, "full", "config", "No GEMINI_API_KEY configured")
         return None
 
+    # Coding problems must be verified by executing the model's reference
+    # solution. Without an isolated runner there is no safe way to produce a
+    # coding section, so fail closed instead of falling back to the bank.
+    ensure_code_execution_available()
+
     bp = _get_role_blueprint(role_title)
     overall_start = time.time()
 
@@ -1842,6 +1959,14 @@ def _generate_dynamic_questions_via_gemini(
             ),
         )
         return mcqs, coding, audit_meta
+    except CodeExecutionDisabled:
+        # The runner disappeared or was never available. Never substitute bank
+        # coding content: the resulting package could not be submitted.
+        raise
+    except AssessmentGenerationError:
+        # Fail closed: a partially approved package must never be replaced by
+        # ungated bank questions.
+        raise
     except Exception as exc:
         gen_latency = round(time.time() - overall_start, 2)
         record_fallback(application_id, role_title, "full", "all", f"Dynamic generation failure: {exc}")
@@ -1923,13 +2048,28 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
             not is_fallback_source
             and existing_details.get("session_locked")
         ):
-            return {
-                "round": existing_round,
-                "questions": existing_details["questions"],
-                "solutions": existing_details["solutions"],
-                "time_limit_minutes": existing_details.get("time_limit_minutes", TIME_LIMIT_MINUTES),
-                "threshold_score": existing_details.get("threshold_score", PASS_THRESHOLD_SCORE),
-            }
+            evidence_problem = _package_gate_evidence_problem(existing_details)
+            if not evidence_problem:
+                return {
+                    "round": existing_round,
+                    "questions": existing_details["questions"],
+                    "solutions": existing_details["solutions"],
+                    "time_limit_minutes": existing_details.get("time_limit_minutes", TIME_LIMIT_MINUTES),
+                    "threshold_score": existing_details.get("threshold_score", PASS_THRESHOLD_SCORE),
+                }
+            # A cached package from the pre-guard code cannot be reused. Fall
+            # through to regenerate; the old package is archived below before
+            # the active copy is replaced.
+            logger.warning(
+                "[QUIZ] Cached package for app %s failed the evidence guard; regenerating: %s",
+                application_id,
+                evidence_problem,
+            )
+
+    # A package can only be generated when the isolated runner is ready to
+    # verify the model's reference solutions. This check happens before the
+    # current package is archived so a failed build never destroys state.
+    ensure_code_execution_available()
 
     # Preserve the package currently stored before replacing it. If a request
     # already handed this package to a candidate, submission can still resolve
@@ -1944,19 +2084,12 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
         application_id=application_id,
         candidate_name=application.get("candidate_name", "")
     )
-    if dynamic:
-        mcqs, coding, audit_meta = dynamic
-    else:
-        mcqs, coding = _generate_bank_questions(role_title, candidate_seed=application_id)
-        audit_meta = {
-            "source": "fallback_pool",
-            "llm_mcq_count": 0,
-            "bank_mcq_count": len(mcqs),
-            "llm_coding_count": 0,
-            "bank_coding_count": len(coding),
-            "model_used": "",
-            "fallback_records": get_fallback_records(application_id),
-        }
+    if not dynamic:
+        raise AssessmentGenerationError(
+            "Round 2 generation did not produce a fully approved assessment. "
+            "No unapproved bank package will be served. Retry generation."
+        )
+    mcqs, coding, audit_meta = dynamic
     generation_source = audit_meta.get("source") or "fallback_pool"
 
     # Enforce strict 20-slot blueprint tier ordering:
@@ -1969,14 +2102,17 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
     medium = [q for q in mcqs if str(q.get("difficulty") or "medium").strip().lower() == "medium"]
     hard = [q for q in mcqs if str(q.get("difficulty") or "medium").strip().lower() == "hard"]
 
-    # If LLM didn't return enough explicit hard tags, promote top medium questions to hard
-    if len(hard) < 3 and len(medium) > 5:
-        needed = 3 - len(hard)
-        promoted = medium[-needed:]
-        for p in promoted:
-            p["difficulty"] = "hard"
-        hard.extend(promoted)
-        medium = medium[:-needed]
+    # Never promote a medium question into a hard slot. The hard tier carries
+    # 45% of the MCQ weight, so relabelling a medium item silently changes both
+    # the difficulty mix and the candidate's score. If a tier is short, fail
+    # closed and let generation retry.
+    if len(easy) < 10 or len(medium) < 5 or len(hard) < 3:
+        raise AssessmentGenerationError(
+            "Round 2 generation produced an incomplete difficulty mix "
+            f"(easy={len(easy)}, medium={len(medium)}, hard={len(hard)}); "
+            "the package requires 10 easy, 5 medium, and 3 gate-approved hard "
+            "questions. Retry generation."
+        )
 
     rnd = random.Random(f"{application_id}_{_now()}")
     rnd.shuffle(easy)
@@ -1984,6 +2120,35 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
     rnd.shuffle(hard)
 
     ordered_questions = easy[:10] + medium[:5] + hard[:3] + coding[:2]
+
+    # Defense in depth: the generator already refuses unapproved items, but a
+    # stored package must also be able to prove every served MCQ passed the
+    # gate. A duplicate id would also break the evidence mapping, so reject it
+    # before the public-id suffixing loop can create an unevidenced q_N_2.
+    gate_meta = audit_meta.get("mcq_quality_gate") or {}
+    approved_ids = {
+        str(record.get("slot"))
+        for record in gate_meta.get("questions") or []
+        if isinstance(record, dict) and record.get("accepted") is True
+    }
+    served_mcqs = [
+        q for q in ordered_questions if q.get("type", "mcq") == "mcq"
+    ]
+    served_ids = [str(q.get("id") or "") for q in served_mcqs]
+    if len(served_ids) != len(set(served_ids)):
+        raise AssessmentGenerationError(
+            "Round 2 package contains duplicate MCQ ids and cannot be tied to "
+            "stored gate evidence. Retry generation."
+        )
+    missing_evidence = [
+        q_id or "?" for q_id in served_ids if q_id not in approved_ids
+    ]
+    if missing_evidence:
+        raise AssessmentGenerationError(
+            "Round 2 package is missing stored quality-gate evidence for: "
+            + ", ".join(missing_evidence)
+            + ". Retry generation."
+        )
 
     # Assign sequential 1-20 indexing
     public_questions = []
@@ -2248,6 +2413,85 @@ def _package_has_llm_mcqs(details: dict | None) -> bool:
     return count is None or int(count or 0) > 0
 
 
+def _package_gate_evidence_problem(details: dict | None) -> str | None:
+    """Returns why a stored package cannot prove its MCQ gate evidence.
+
+    The package builder refuses to create an MCQ without an accepted gate
+    record, but packages built by older code were cached and then served
+    directly. Reusing one of those packages would bypass the gate entirely, so
+    a not-started cached package must be able to prove that every served MCQ
+    has accepted evidence at the tier it is served at.
+    """
+    details = details or {}
+    mcqs = [
+        question
+        for question in details.get("questions") or []
+        if isinstance(question, dict) and question.get("type", "mcq") == "mcq"
+    ]
+    if not mcqs:
+        return None
+
+    accepted_tiers: dict[str, set[str]] = {}
+    gate_meta = details.get("mcq_quality_gate") or {}
+    for record in gate_meta.get("questions") or []:
+        if not isinstance(record, dict) or record.get("accepted") is not True:
+            continue
+        slot = str(record.get("slot") or "").strip()
+        if not slot:
+            continue
+        accepted_tiers.setdefault(slot, set()).add(
+            str(record.get("tier") or "").strip().lower()
+        )
+
+    missing: list[str] = []
+    mistiered: list[str] = []
+    for question in mcqs:
+        question_id = str(question.get("id") or "").strip()
+        served_tier = str(question.get("difficulty") or "").strip().lower()
+        tiers = accepted_tiers.get(question_id)
+        if not tiers:
+            missing.append(question_id or "?")
+            continue
+        if served_tier not in tiers:
+            accepted = ", ".join(sorted(tier or "unstated" for tier in tiers))
+            mistiered.append(
+                f"{question_id} (served {served_tier or 'unstated'}, accepted {accepted})"
+            )
+
+    if not missing and not mistiered:
+        return None
+
+    problems: list[str] = []
+    if missing:
+        problems.append(
+            "no accepted gate record for " + ", ".join(missing)
+        )
+    if mistiered:
+        problems.append("tier mismatch for " + ", ".join(mistiered))
+    return (
+        "Cached Round 2 package cannot be served: "
+        + "; ".join(problems)
+        + ". Retry generation."
+    )
+
+
+def _invalidate_unevidenced_cached_package(details: dict | None) -> dict:
+    """Archives a stale package and clears it from the active serve path."""
+    archived = _archive_active_package(dict(details or {}))
+    for key in (
+        "questions",
+        "solutions",
+        "package_id",
+        "total_questions",
+        "generated_at",
+        "session_locked",
+        "in_progress",
+        "mcq_quality_gate",
+    ):
+        archived.pop(key, None)
+    return archived
+
+
 def enqueue_assessment_generation(application_id: str, role: dict | None = None) -> bool:
     """Enqueues an application for background question generation if not already generated."""
     _ensure_worker_started()
@@ -2281,6 +2525,20 @@ def enqueue_assessment_generation(application_id: str, role: dict | None = None)
                 _queued_ids.discard(application_id)
             return False
 
+        runner = code_execution_status()
+        if not runner.get("available"):
+            reason = str(runner.get("reason") or RUNNER_UNAVAILABLE_MESSAGE)
+            if (
+                details.get("generation_status") != "runner_unavailable"
+                or details.get("generation_error") != reason
+            ):
+                _store_runner_unavailable(
+                    application_id, existing, details, reason
+                )
+            with _queue_lock:
+                _queued_ids.discard(application_id)
+            return False
+
         details["generation_status"] = "queued"
         get_supabase().table("application_rounds").upsert(
             {
@@ -2303,6 +2561,8 @@ def enqueue_assessment_generation(application_id: str, role: dict | None = None)
 
 def _process_pregeneration(application_id: str, role: dict | None = None):
     logger.info("[QUIZ-QUEUE] Worker processing app %s...", application_id)
+    existing: dict | None = None
+    details: dict = {}
     try:
         round_res = (
             get_supabase()
@@ -2368,36 +2628,115 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
         except Exception as notify_err:
             logger.warning("[QUIZ-QUEUE] Error dispatching invitation after ready: %s", notify_err)
 
+    except CodeExecutionDisabled as exc:
+        # Fail closed. Do not fall back to the static bank: its coding section
+        # could not be submitted while the runner is unavailable.
+        logger.warning(
+            "[QUIZ-QUEUE] Pre-generation blocked for app %s: %s",
+            application_id,
+            exc,
+        )
+        _store_runner_unavailable(application_id, existing, details, str(exc))
+        return
+    except AssessmentGenerationError as exc:
+        logger.warning(
+            "[QUIZ-QUEUE] Generation failed closed for app %s: %s",
+            application_id,
+            exc,
+        )
+        _store_generation_failure(
+            application_id,
+            existing,
+            details,
+            str(exc),
+            retryable=getattr(exc, "retryable", True),
+        )
+        return
     except Exception as exc:
-        logger.error("[QUIZ-QUEUE] Dynamic pre-generation failed for app %s: %s. Loading fallback.", application_id, exc)
-        try:
-            application = fetch_application(application_id)
-            if not role:
-                try:
-                    role = fetch_role(application["job_role_id"])
-                except Exception:
-                    role = {}
-            _build_or_load_assessment_package(application, role)
+        # Unexpected generation errors also fail closed: no fallback package is
+        # built here, because any package produced from the raw bank would be
+        # ungated.
+        logger.error(
+            "[QUIZ-QUEUE] Unexpected pre-generation failure for app %s: %s",
+            application_id,
+            exc,
+        )
+        _store_generation_failure(
+            application_id,
+            existing,
+            details,
+            f"Round 2 generation failed: {exc}. Retry generation.",
+            retryable=True,
+        )
+        return
 
-            get_supabase().table("applications").update({
-                "decision_status": "Shortlisted",
-                "current_stage": "Technical Quiz",
-                "current_round_number": 2,
-            }).eq("id", application_id).execute()
 
-            from backend.services.email_service import send_round2_invitation_email
-            from backend.services.applications import _fetch_profile
-            candidate_profile = _fetch_profile(application.get("candidate_id"))
-            if candidate_profile and candidate_profile.get("email"):
-                send_round2_invitation_email(
-                    candidate_email=candidate_profile["email"],
-                    candidate_name=candidate_profile.get("full_name") or "Candidate",
-                    role_title=role.get("title") if role else "Technical Role",
-                    application_id=application_id,
-                    expires_at=details.get("expires_at") or "",
-                )
-        except Exception as inner_exc:
-            logger.error("[QUIZ-QUEUE] Fatal: Failed to save fallback package for app %s: %s", application_id, inner_exc)
+_TERMINAL_ROUND2_STATUSES = {"Passed", "Failed"}
+
+
+def _effective_round2_status(existing_round: dict | None, details: dict | None) -> str:
+    """Returns the decision a candidate should see after any recruiter override.
+
+    Promotion writes the top-level ``round_status`` as ``Passed`` but legacy
+    rows can still carry ``Under Review``/``passed=False`` in ``details``.
+    ``final_decision`` is authoritative when present; otherwise a terminal
+    top-level status wins over a non-terminal details status.
+    """
+    details = details or {}
+    final = str(details.get("final_decision") or "").strip()
+    if final in _TERMINAL_ROUND2_STATUSES:
+        return final
+
+    display = str(details.get("round_status") or "").strip()
+    top_level = str((existing_round or {}).get("round_status") or "").strip()
+    if top_level in _TERMINAL_ROUND2_STATUSES and display not in _TERMINAL_ROUND2_STATUSES:
+        return top_level
+    return display or top_level or "Pending"
+
+
+def _effective_round2_details(
+    existing_round: dict | None, details: dict | None
+) -> dict:
+    """Projects stored Round 2 details onto the final decision.
+
+    The stored object is kept as audit data; this copy only fixes the fields
+    candidate-facing endpoints read. It never writes to the database.
+    """
+    projected = dict(details or {})
+    status = _effective_round2_status(existing_round, projected)
+    was_passed = projected.get("passed") is True
+    projected["round_status"] = status
+
+    if status == "Passed":
+        projected["passed"] = True
+        projected["review_needed"] = False
+        projected["in_progress"] = False
+        projected["session_locked"] = True
+        projected["db_round_status"] = "Passed"
+        if not projected.get("final_decision"):
+            projected["final_decision"] = "Passed"
+        if not was_passed or not projected.get("decision_label"):
+            projected["decision_label"] = "Passed (Recruiter Review)"
+    elif status == "Failed":
+        projected["passed"] = False
+        projected["review_needed"] = False
+        projected["in_progress"] = False
+        projected["session_locked"] = True
+        projected["db_round_status"] = "Failed"
+        if not projected.get("final_decision"):
+            projected["final_decision"] = "Failed"
+        if not projected.get("decision_label"):
+            projected["decision_label"] = "Failed (Final)"
+    elif status == "Under Review":
+        projected["passed"] = False
+        projected["review_needed"] = True
+        # The attempt was submitted; it is waiting on a recruiter, not still
+        # being answered. Keeping in_progress=True made the UI show a live
+        # assessment after submission.
+        projected["in_progress"] = False
+        projected["session_locked"] = True
+
+    return projected
 
 
 def get_quiz_status_for_application(application_id: str, candidate_user: dict) -> dict:
@@ -2429,16 +2768,50 @@ def get_quiz_status_for_application(application_id: str, candidate_user: dict) -
     gen_status = details.get("generation_status") or ("ready" if has_questions else "not_started")
     is_completed = _round_completed(existing_round, details)
 
+    # A cached package can predate the gate guarantees. It may only be reported
+    # ready while the attempt is still pristine; started/completed attempts are
+    # historical and must never be rewritten.
+    if (
+        has_questions
+        and not is_completed
+        and not details.get("assessment_started_at")
+    ):
+        evidence_problem = _package_gate_evidence_problem(details)
+        if evidence_problem:
+            details = _invalidate_unevidenced_cached_package(details)
+            details = _store_generation_failure(
+                application_id,
+                existing_round,
+                details,
+                evidence_problem,
+                retryable=True,
+            )
+            has_questions = False
+            gen_status = "generation_failed"
+
     # Enqueue only when nothing is already in flight. Polling this endpoint
     # every few seconds used to reset "generating" back to "queued" and push
     # the same application into the generation queue again and again.
     if not has_questions and not is_completed and gen_status not in ("queued", "generating"):
-        enqueue_assessment_generation(application_id)
-        gen_status = "queued"
+        if gen_status == "runner_unavailable":
+            runner = code_execution_status()
+            if not runner.get("available"):
+                details = _runner_unavailable_details(
+                    details, str(runner.get("reason") or RUNNER_UNAVAILABLE_MESSAGE)
+                )
+            elif enqueue_assessment_generation(application_id):
+                gen_status = "queued"
+        elif gen_status == "generation_failed":
+            # Retry a fail-closed generation only after a cooldown so polling
+            # cannot hammer the model provider.
+            if details.get("generation_retryable") and _generation_retry_due(details):
+                if enqueue_assessment_generation(application_id):
+                    gen_status = "queued"
+        else:
+            enqueue_assessment_generation(application_id)
+            gen_status = "queued"
 
-    round_status = details.get("round_status") or (
-        existing_round.get("round_status") if existing_round else "Pending"
-    )
+    round_status = _effective_round2_status(existing_round, details)
     if round_status == "In Progress" and is_completed:
         round_status = "Under Review"
 
@@ -2447,6 +2820,8 @@ def get_quiz_status_for_application(application_id: str, candidate_user: dict) -
         "round_number": 2,
         "round_status": round_status,
         "generation_status": gen_status,
+        "generation_error": details.get("generation_error"),
+        "generation_retryable": bool(details.get("generation_retryable")),
         "is_ready": (gen_status == "ready" and has_questions) or is_completed,
         "total_questions": len(details.get("questions") or []),
     }
@@ -2510,7 +2885,7 @@ def start_quiz_for_application(application_id: str, candidate_user: dict) -> dic
         return {
             "application_id": application_id,
             "round_number": 2,
-            "round_status": details.get("round_status") or existing_round.get("round_status"),
+            "round_status": _effective_round2_status(existing_round, details),
             "is_started": True,
             "is_completed": True,
             "resumed": True,
@@ -2535,11 +2910,31 @@ def start_quiz_for_application(application_id: str, candidate_user: dict) -> dic
             **timing,
         }
 
+    # The candidate must not be able to consume their 60-minute window on a
+    # package the quality gate cannot vouch for. The status/GET endpoints
+    # archive it and make the retry build a fresh package.
+    if _package_gate_evidence_problem(details):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This assessment package failed quality verification and was "
+                "not served. Reload the assessment to retry generation."
+            ),
+        )
+
     if _invitation_expired(details):
         raise HTTPException(
             status_code=403,
             detail="The 24-hour invitation window to begin this assessment has expired. Contact your recruiter for a new invitation.",
         )
+
+    # Starting a coding assessment without a runner would consume the
+    # candidate's 60-minute window on a section that cannot be submitted.
+    if any(q.get("type") == "coding" for q in (details.get("questions") or [])):
+        try:
+            ensure_code_execution_available()
+        except CodeExecutionDisabled as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     now = datetime.now(timezone.utc)
     started_at = now.isoformat()
@@ -2614,17 +3009,28 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
     gen_status = existing_details.get("generation_status")
     has_questions = bool(existing_details.get("questions") and existing_details.get("solutions"))
 
+    # A fail-closed package may be retried after a cooldown. Until then the
+    # candidate sees the recorded error instead of an unapproved package.
+    if not has_questions and gen_status == "generation_failed":
+        if existing_details.get("generation_retryable") and _generation_retry_due(
+            existing_details
+        ):
+            if enqueue_assessment_generation(application_id, role):
+                gen_status = "queued"
+
     # The background worker owns generation. Starting a second on-demand build
     # here used to race the worker and replace the package that was about to be
     # served, which is how a candidate ended up answering a package the scorer
     # no longer had.
-    if not has_questions and gen_status in ("queued", "generating"):
+    if not has_questions and gen_status in ("queued", "generating", "generation_failed"):
         return {
             "application_id": application_id,
             "round_number": 2,
             "round_type": "Technical Quiz",
             "round_status": existing_round.get("round_status", "Pending") if existing_round else "Pending",
             "generation_status": gen_status,
+            "generation_error": existing_details.get("generation_error"),
+            "generation_retryable": bool(existing_details.get("generation_retryable")),
             "is_ready": False,
             "is_completed": False,
             "is_expired": is_expired,
@@ -2642,11 +3048,16 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
     # If round is already submitted/finalized, lock package and return completed state without regeneration
     is_already_completed = _round_completed(existing_round, existing_details)
     if is_already_completed:
+        effective_details = _effective_round2_details(existing_round, existing_details)
         return {
             "application_id": application_id,
             "round_number": 2,
             "round_type": "Technical Quiz",
-            "round_status": existing_details.get("round_status") or existing_round.get("round_status"),
+            "round_status": effective_details["round_status"],
+            "passed": effective_details.get("passed", False),
+            "review_needed": effective_details.get("review_needed", False),
+            "in_progress": effective_details.get("in_progress", False),
+            "decision_label": effective_details.get("decision_label", "Finalized"),
             "generation_status": "ready",
             "is_ready": True,
             "is_completed": True,
@@ -2667,8 +3078,49 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
             "time_limit_minutes": TIME_LIMIT_MINUTES,
             "threshold_score": PASS_THRESHOLD_SCORE,
             "total_questions": len(existing_details.get("questions") or []),
-            "details": _candidate_safe_quiz_details(existing_details),
+            "details": _candidate_safe_quiz_details(effective_details),
         }
+
+    # Never serve a cached, not-started package unless it can prove every MCQ
+    # passed the gate at its served tier. Fail closed and archive the stale
+    # package so the retry builds a fresh one instead of serving it again.
+    if has_questions and not timing["is_started"]:
+        evidence_problem = _package_gate_evidence_problem(existing_details)
+        if evidence_problem:
+            logger.warning(
+                "[QUIZ] Refusing cached package for app %s: %s",
+                application_id,
+                evidence_problem,
+            )
+            updated = _invalidate_unevidenced_cached_package(existing_details)
+            updated = _store_generation_failure(
+                application_id,
+                existing_round,
+                updated,
+                evidence_problem,
+                retryable=True,
+            )
+            return {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_type": "Technical Quiz",
+                "round_status": existing_round.get("round_status", "Pending") if existing_round else "Pending",
+                "generation_status": "generation_failed",
+                "generation_error": updated.get("generation_error"),
+                "generation_retryable": True,
+                "is_ready": False,
+                "is_completed": False,
+                "is_expired": is_expired,
+                "invitation_expired": invitation_expired,
+                "expires_at": expires_at,
+                **timing,
+                "questions": [],
+                "role_title": (role or {}).get("title") or "Technical Engineer",
+                "time_limit_minutes": TIME_LIMIT_MINUTES,
+                "threshold_score": PASS_THRESHOLD_SCORE,
+                "total_questions": 20,
+                "details": _candidate_safe_quiz_details(updated),
+            }
 
     if not has_questions:
         logger.info("[QUIZ] Missing complete questions/solutions for app %s. Building package now...", application_id)
@@ -2679,6 +3131,71 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
             # built instead of replacing it under the candidate.
             pkg = _build_or_load_assessment_package(application, role)
             has_questions = True
+        except AssessmentGenerationError as build_exc:
+            logger.warning(
+                "[QUIZ] On-demand package build failed closed for app %s: %s",
+                application_id,
+                build_exc,
+            )
+            updated = _store_generation_failure(
+                application_id,
+                existing_round,
+                existing_details,
+                str(build_exc),
+                retryable=getattr(build_exc, "retryable", True),
+            )
+            return {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_type": "Technical Quiz",
+                "round_status": existing_round.get("round_status", "Pending") if existing_round else "Pending",
+                "generation_status": "generation_failed",
+                "generation_error": updated.get("generation_error"),
+                "generation_retryable": True,
+                "is_ready": False,
+                "is_completed": False,
+                "is_expired": is_expired,
+                "invitation_expired": invitation_expired,
+                "expires_at": expires_at,
+                **timing,
+                "questions": [],
+                "role_title": (role or {}).get("title") or "Technical Engineer",
+                "time_limit_minutes": TIME_LIMIT_MINUTES,
+                "threshold_score": PASS_THRESHOLD_SCORE,
+                "total_questions": 20,
+                "details": _candidate_safe_quiz_details(updated),
+            }
+        except CodeExecutionDisabled as build_exc:
+            logger.warning(
+                "[QUIZ] On-demand package build blocked for app %s: %s",
+                application_id,
+                build_exc,
+            )
+            _store_runner_unavailable(
+                application_id, existing_round, existing_details, str(build_exc)
+            )
+            gen_status = "runner_unavailable"
+            return {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_type": "Technical Quiz",
+                "round_status": existing_round.get("round_status", "Pending") if existing_round else "Pending",
+                "generation_status": gen_status,
+                "generation_error": str(build_exc)[:500],
+                "generation_retryable": True,
+                "is_ready": False,
+                "is_completed": False,
+                "is_expired": is_expired,
+                "invitation_expired": invitation_expired,
+                "expires_at": expires_at,
+                **timing,
+                "questions": [],
+                "role_title": (role or {}).get("title") or "Technical Engineer",
+                "time_limit_minutes": TIME_LIMIT_MINUTES,
+                "threshold_score": PASS_THRESHOLD_SCORE,
+                "total_questions": 20,
+                "details": _candidate_safe_quiz_details(existing_details),
+            }
         except Exception as build_exc:
             logger.warning("[QUIZ] On-demand package build error for app %s: %s", application_id, build_exc)
             if gen_status not in ("queued", "generating"):
@@ -2707,8 +3224,8 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
     if "pkg" not in locals():
         pkg = _build_or_load_assessment_package(application, role)
     round_data = pkg["round"]
-    details = round_data.get("details") or {}
-    round_status = details.get("round_status") or round_data.get("round_status", "Pending")
+    details = _effective_round2_details(round_data, round_data.get("details") or {})
+    round_status = details["round_status"]
     timing = _assessment_timing(details, round_data)
     invitation_expired = _invitation_expired(details)
     is_expired = bool(timing["is_expired"] or invitation_expired)
@@ -2865,15 +3382,14 @@ def submit_quiz_for_application(
         or existing_round.get("round_status") in ("Passed", "Failed", "Under Review")
     ):
         existing_details = existing_round.get("details") or {}
-        display_status = existing_details.get("round_status") or existing_round.get("round_status")
-        if display_status == "In Progress":
-            display_status = "Under Review"
+        effective_details = _effective_round2_details(existing_round, existing_details)
         return {
             "application_id": application_id,
-            "passed": existing_details.get("passed", False),
-            "round_status": display_status,
-            "review_needed": existing_details.get("review_needed", False),
-            "decision_label": existing_details.get("decision_label", "Finalized"),
+            "passed": effective_details.get("passed", False),
+            "round_status": effective_details["round_status"],
+            "review_needed": effective_details.get("review_needed", False),
+            "in_progress": effective_details.get("in_progress", False),
+            "decision_label": effective_details.get("decision_label", "Finalized"),
             "criteria_tags": existing_details.get("criteria_tags", []),
             "score": existing_round.get("score"),
             "pass_mark": PASS_THRESHOLD_SCORE,
@@ -2881,7 +3397,7 @@ def submit_quiz_for_application(
             "earned_points": existing_details.get("earned_points", 0),
             "total_points": existing_details.get("total_points", 100),
             "message": "Assessment was already submitted and scored.",
-            "details": _candidate_safe_quiz_details(existing_details),
+            "details": _candidate_safe_quiz_details(effective_details),
         }
 
     status = application.get("decision_status")
@@ -2908,6 +3424,14 @@ def submit_quiz_for_application(
             status_code=403,
             detail="The 24-hour window to complete this assessment has expired.",
         )
+    if not timing["is_started"]:
+        # Loading the quiz must not create a scoreable attempt. The clock is
+        # created only by start_quiz_for_application, so a submit that never
+        # started has no server deadline to enforce and must be rejected.
+        raise HTTPException(
+            status_code=409,
+            detail="Start the assessment before submitting it.",
+        )
     if timing["is_expired"]:
         raise HTTPException(
             status_code=403,
@@ -2917,14 +3441,11 @@ def submit_quiz_for_application(
     solutions = pkg["solutions"]
     questions = pkg["questions"]
 
-    if not get_settings().code_execution_enabled and any(q.get("type") == "coding" for q in questions):
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Code execution is disabled on this server. A sandboxed runner "
-                "must be configured before the technical assessment can be submitted."
-            ),
-        )
+    if any(q.get("type") == "coding" for q in questions):
+        try:
+            ensure_code_execution_available()
+        except CodeExecutionDisabled as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     total_points = 0.0
     earned_points = 0.0
@@ -3022,6 +3543,19 @@ def submit_quiz_for_application(
                 hidden_results = all_results[len(public_cases):]
                 public_passed = sum(1 for r in public_results if r.get("passed"))
                 hidden_passed = sum(1 for r in hidden_results if r.get("passed"))
+
+                return_type = str((coding_signature or {}).get("return_type") or "int")
+                positive_indices = [
+                    index
+                    for index, case in enumerate(all_cases)
+                    if not coding_expected_is_default(case.get("expected"), return_type)
+                ]
+                positive_total = len(positive_indices)
+                positive_passed = sum(
+                    1
+                    for index in positive_indices
+                    if index < len(all_results) and all_results[index].get("passed")
+                )
             else:
                 total_tests = len(all_cases) or 1
                 tests_passed = 0
@@ -3029,10 +3563,28 @@ def submit_quiz_for_application(
                 hidden_passed = 0
                 public_results = []
                 hidden_results = []
+                positive_total = 0
+                positive_passed = 0
 
-            ratio = min(1.0, max(0.0, tests_passed / max(1, total_tests)))
+            # Passing only empty/zero/false cases proves nothing: the starter
+            # (or a one-line no-op) already satisfies them. Credit requires at
+            # least one positive, non-default case to pass. A correct solution
+            # still passes every case and receives the full ratio.
+            credit_suppressed = positive_total == 0 or positive_passed == 0
+            ratio = (
+                0.0
+                if credit_suppressed
+                else min(1.0, max(0.0, tests_passed / max(1, total_tests)))
+            )
             pts_awarded = round(q_pts * ratio, 2)
             earned_points += pts_awarded
+            negative_passed = max(0, tests_passed - positive_passed)
+            is_correct = (
+                tests_passed == total_tests
+                and total_tests > 0
+                and positive_total > 0
+                and positive_passed == positive_total
+            )
 
             breakdown.append({
                 "id": q_id,
@@ -3044,11 +3596,15 @@ def submit_quiz_for_application(
                 "points_earned": pts_awarded,
                 "tests_passed": tests_passed,
                 "total_tests": total_tests,
+                "positive_tests": positive_total,
+                "positive_passed": positive_passed,
+                "negative_tests_passed": negative_passed,
+                "credit_suppressed": credit_suppressed,
                 "public_passed": public_passed,
                 "public_total": len(public_cases),
                 "hidden_passed": hidden_passed,
                 "hidden_total": len(hidden_cases),
-                "is_correct": tests_passed == total_tests and total_tests > 0,
+                "is_correct": is_correct,
                 "code_submitted": submitted_code,
                 "language": submitted_lang,
                 "topic": q.get("topic"),
@@ -3073,8 +3629,14 @@ def submit_quiz_for_application(
     total_coding_pts = sum(b.get("points_possible", 0.0) for b in coding_items)
     earned_coding_pts = sum(b.get("points_earned", 0.0) for b in coding_items)
     all_coding_passed = (
-        len(coding_items) > 0 and
-        all(b.get("tests_passed", 0) == b.get("total_tests", 1) and b.get("total_tests", 0) > 0 for b in coding_items)
+        len(coding_items) > 0
+        and all(
+            b.get("total_tests", 0) > 0
+            and b.get("tests_passed", 0) == b.get("total_tests", 1)
+            and b.get("positive_tests", 0) > 0
+            and b.get("positive_passed", 0) == b.get("positive_tests", 0)
+            for b in coding_items
+        )
     )
 
     criteria_tags = []
@@ -3223,6 +3785,13 @@ def submit_quiz_for_application(
         "round_status": display_status,
         "db_round_status": db_round_status,
         "review_needed": review_needed,
+        "in_progress": False,
+        "session_locked": True,
+        # Preserve the automatic decision as audit evidence. A recruiter
+        # override later adds final_decision/finalized_* without erasing it.
+        "auto_decision": display_status,
+        "auto_passed": passed,
+        "auto_review_needed": review_needed,
         "decision_label": decision_label,
         "criteria_tags": criteria_tags,
         "coding_stats": {

@@ -1,0 +1,1037 @@
+"""Regression tests for the Round 2 fair-assessment fixes (audit R1, R2, R9, N1).
+
+These pin four defects that let a candidate be scored against a package the
+quality gate never approved:
+
+1. R1: medium bank items were relabelled as "hard" in two places, so the hard
+   tier (45% of the MCQ section) was populated by questions the reviewer would
+   never have accepted as hard.
+2. R2: bank items skipped ``_evaluate_mcq_gate`` entirely, so a served package
+   could contain questions with no blind-answer or content-review evidence.
+3. R9: the rewrite schema accepted an object with only ``correct_index`` and
+   ``explanation``, consuming a rejected slot without a usable question.
+4. N1: ``submit`` did not require the assessment to have been started, so a
+   candidate could be scored on a package without ever beginning the clock.
+
+The chosen policy is fail-closed: if a genuinely approved question cannot be
+produced for every slot, generation raises a clear retryable error instead of
+serving an unapproved bank package.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from backend.prompts.schemas import McqQuestionItem
+from backend.services import applications, quiz_generator, quiz_service
+from backend.services.quiz_generator import generate_dynamic_assessment_parallel
+
+# The named exception is introduced by this phase. Using getattr keeps the
+# pre-fix test run importable so every failure is reported, not just a
+# collection error.
+AssessmentGenerationError = getattr(
+    quiz_generator, "AssessmentGenerationError", RuntimeError
+)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def _mcq(
+    index: int,
+    difficulty: str | None = None,
+    question: str | None = None,
+    options: list[str] | None = None,
+    correct_index: int = 0,
+    explanation: str | None = None,
+) -> dict:
+    tier = difficulty or ("easy" if index <= 10 else ("medium" if index <= 15 else "hard"))
+    return {
+        "id": f"q_{index}",
+        "question": question or f"Which documented command handles task {index}?",
+        "options": options
+        or [
+            f"documented-command-{index}",
+            f"invalid-command-{index}",
+            f"unrelated-command-{index}",
+            f"deprecated-command-{index}",
+        ],
+        "correct_index": correct_index,
+        "topic": f"Topic{index}",
+        "difficulty": tier,
+        "points": 3 if tier == "easy" else 5,
+        "explanation": explanation
+        or f"Option {correct_index} is correct; the other options are documented but do not perform task {index}.",
+    }
+
+
+def _settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        gemini_api_key="test-key",
+        gemini_model_list=["test-model"],
+        gemini_review_model_list=["review-model"],
+    )
+
+
+def _blind_answers(mcqs, *args, **kwargs):
+    return {str(q.get("id")): int(q.get("correct_index")) for q in mcqs}
+
+
+def _review_accepts(mcqs, **kwargs):
+    return {
+        str(q.get("id")): {
+            "verdict": "accept",
+            "issue_type": "none",
+            "difficulty_vote": q.get("difficulty"),
+            "minimum_experience_years": 1,
+            "confidence": 0.9,
+            "reason": "",
+        }
+        for q in mcqs
+    }
+
+
+def _bank_mcqs(*, easy: int = 10, medium: int = 8, hard: int = 0) -> list[dict]:
+    bank: list[dict] = []
+    index = 1
+    for tier, count in (("easy", easy), ("medium", medium), ("hard", hard)):
+        for _ in range(count):
+            bank.append(
+                {
+                    "id": f"bank_{index}",
+                    "question": f"Bank question {index}?",
+                    "options": [
+                        f"bank-{index}-a",
+                        f"bank-{index}-b",
+                        f"bank-{index}-c",
+                        f"bank-{index}-d",
+                    ],
+                    "correct_index": 0,
+                    "topic": f"BankTopic{index}",
+                    "difficulty": tier,
+                    "points": 3 if tier == "easy" else 5,
+                    "explanation": "Bank questions are pre-reviewed.",
+                }
+            )
+            index += 1
+    return bank
+
+
+def _valid_coding(problem):
+    assembled = dict(problem)
+    assembled.setdefault("id", "code_1")
+    assembled["difficulty"] = "easy" if assembled["id"] == "code_1" else "medium"
+    assembled["points"] = 12 if assembled["id"] == "code_1" else 18
+    assembled.setdefault("title", "Coding")
+    assembled["starter_code"] = {}
+    return True, "Validated", assembled
+
+
+def _coding() -> list[dict]:
+    return [
+        {"id": "code_1", "title": "One"},
+        {"id": "code_2", "title": "Two"},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# R1: the static bank has no genuine hard items
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "role_title",
+    [
+        "Cloud DevOps Engineer",
+        "Data Scientist",
+        "AI / ML Engineer",
+        "Cybersecurity Engineer",
+        "Full Stack Developer",
+    ],
+)
+def test_bank_never_promotes_medium_to_hard(role_title):
+    mcqs, _coding_problems = quiz_service._get_fallback_questions(
+        None, role_title, candidate_seed="app-r1"
+    )
+
+    assert len(mcqs) == 18
+    assert sum(1 for q in mcqs if q["difficulty"] == "easy") == 10
+    assert sum(1 for q in mcqs if q["difficulty"] == "medium") == 8
+    assert [q for q in mcqs if q["difficulty"] == "hard"] == []
+
+
+class _RoundClient:
+    """Minimal in-memory application_rounds client for package/status tests."""
+
+    def __init__(self, row: dict | None = None):
+        self.row = row
+        self.writes: list[tuple[str, str, dict]] = []
+
+    def table(self, name: str):
+        return _RoundQuery(self, name)
+
+
+class _RoundQuery:
+    def __init__(self, client: _RoundClient, table_name: str):
+        self.client = client
+        self.table_name = table_name
+        self.action = "select"
+        self.payload = None
+
+    def select(self, *_args, **_kwargs):
+        self.action = "select"
+        return self
+
+    def eq(self, *_args, **_kwargs):
+        return self
+
+    def update(self, payload):
+        self.action = "update"
+        self.payload = payload
+        return self
+
+    def insert(self, payload):
+        self.action = "insert"
+        self.payload = payload
+        return self
+
+    def upsert(self, payload, **_kwargs):
+        self.action = "upsert"
+        self.payload = payload
+        return self
+
+    def execute(self):
+        if self.action == "select":
+            rows = [self.client.row] if self.client.row else []
+            return SimpleNamespace(data=list(rows))
+        self.client.writes.append((self.table_name, self.action, self.payload))
+        if self.action == "upsert":
+            self.client.row = self.payload
+        return SimpleNamespace(data=[])
+
+
+def test_package_build_never_promotes_medium_to_hard(monkeypatch):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+
+    mcqs = [_mcq(index) for index in range(1, 19)]
+    for index, question in enumerate(mcqs[:10], start=1):
+        question["difficulty"] = "easy"
+        question["points"] = 3
+    for question in mcqs[10:18]:
+        question["difficulty"] = "medium"
+        question["points"] = 5
+
+    audit = {
+        "source": "gemini_dynamic",
+        "llm_mcq_count": 18,
+        "bank_mcq_count": 0,
+        "llm_coding_count": 2,
+        "bank_coding_count": 0,
+        "model_used": "test-model",
+        "fallback_records": [],
+        "mcq_quality_gate": {"questions": []},
+    }
+    monkeypatch.setattr(
+        quiz_service,
+        "_generate_dynamic_questions_via_gemini",
+        lambda **_kwargs: (mcqs, _coding(), audit),
+    )
+
+    with pytest.raises(AssessmentGenerationError, match="(?i)retry"):
+        quiz_service._build_or_load_assessment_package(
+            {"id": "app-r1", "candidate_name": "Ada"},
+            {"title": "Cloud DevOps Engineer"},
+        )
+
+    stored = [
+        payload
+        for _table, action, payload in client.writes
+        if action == "upsert" and payload.get("details", {}).get("questions")
+    ]
+    assert stored == []
+    for question in mcqs:
+        assert question["difficulty"] != "hard"
+
+
+def test_package_build_rejects_a_question_without_gate_evidence(monkeypatch):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+
+    mcqs = [_mcq(index) for index in range(1, 19)]
+    audit = {
+        "source": "gemini_dynamic",
+        "llm_mcq_count": 18,
+        "bank_mcq_count": 0,
+        "llm_coding_count": 2,
+        "bank_coding_count": 0,
+        "model_used": "test-model",
+        "fallback_records": [],
+        "mcq_quality_gate": {
+            "questions": [
+                {
+                    "pass": "initial",
+                    "slot": f"q_{index}",
+                    "tier": mcqs[index - 1]["difficulty"],
+                    "accepted": True,
+                }
+                for index in range(1, 18)
+            ]
+        },
+    }
+    monkeypatch.setattr(
+        quiz_service,
+        "_generate_dynamic_questions_via_gemini",
+        lambda **_kwargs: (mcqs, _coding(), audit),
+    )
+
+    with pytest.raises(AssessmentGenerationError, match="(?i)evidence"):
+        quiz_service._build_or_load_assessment_package(
+            {"id": "app-evidence", "candidate_name": "Ada"},
+            {"title": "Cloud DevOps Engineer"},
+        )
+
+    stored = [
+        payload
+        for _table, action, payload in client.writes
+        if action == "upsert" and payload.get("details", {}).get("questions")
+    ]
+    assert stored == []
+
+
+# ---------------------------------------------------------------------------
+# R2: every final MCQ must carry accepted gate evidence
+# ---------------------------------------------------------------------------
+
+
+def _run_generation(rewrite_return, *, bank=None):
+    initial = [_mcq(index) for index in range(1, 19)]
+    # A hard recall question fails the deterministic gate.
+    initial[15] = _mcq(
+        16,
+        difficulty="hard",
+        question="Which command shows which process is listening on a TCP port?",
+    )
+    calls = {"review": 0}
+
+    def review_side_effect(mcqs, *args, **kwargs):
+        calls["review"] += 1
+        return _review_accepts(mcqs)
+
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=_settings()),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=initial),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_blind_answers),
+        patch.object(quiz_generator, "_review_mcqs_call", side_effect=review_side_effect),
+        patch.object(
+            quiz_generator, "_regenerate_mcq_slots_call", return_value=rewrite_return
+        ),
+        patch.object(quiz_generator, "_generate_coding_call", return_value=_coding()),
+        patch.object(quiz_generator, "validate_coding_problem", side_effect=_valid_coding),
+    ):
+        mcqs, final_coding, audit = generate_dynamic_assessment_parallel(
+            role_title="Cloud DevOps Engineer",
+            role_description="Runs cloud infrastructure.",
+            skills_required=["AWS", "Kubernetes"],
+            application_id="app-r2",
+            blueprint={
+                "domain_counts": {"cloud": 15},
+                "core_cs": ["os", "net", "dsa"],
+            },
+            fallback_mcq_provider=lambda *args, **kwargs: (
+                bank if bank is not None else _bank_mcqs(hard=1),
+                [],
+            ),
+            fallback_coding_provider=None,
+        )
+
+    return mcqs, final_coding, audit, calls
+
+
+def test_every_final_mcq_has_gate_evidence():
+    mcqs, _, audit, _ = _run_generation(None)
+
+    evidence = audit["mcq_quality_gate"]["questions"]
+    accepted_slots = {
+        str(record.get("slot"))
+        for record in evidence
+        if record.get("accepted") is True
+    }
+
+    assert len(mcqs) == 18
+    assert {str(q["id"]) for q in mcqs} == accepted_slots
+    assert audit["bank_mcq_count"] == 1
+    assert audit["mcq_quality_gate"]["bank_fallback_count"] == 1
+
+    bank_record = next(
+        record
+        for record in evidence
+        if record.get("slot") == "q_16" and record.get("pass") == "bank"
+    )
+    assert bank_record["accepted"] is True
+    assert bank_record["tier"] == "hard"
+    assert bank_record["blind_match"] is True
+
+
+def test_full_bank_failure_returns_a_clear_retry_error():
+    """A 10-easy/8-medium bank cannot satisfy the three hard slots."""
+
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=_settings()),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=None),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_blind_answers),
+        patch.object(
+            quiz_generator,
+            "_review_mcqs_call",
+            side_effect=lambda mcqs, *a, **k: _review_accepts(mcqs),
+        ),
+        patch.object(quiz_generator, "_generate_coding_call", return_value=_coding()),
+        patch.object(quiz_generator, "validate_coding_problem", side_effect=_valid_coding),
+    ):
+        with pytest.raises(RuntimeError, match="(?i)retry"):
+            generate_dynamic_assessment_parallel(
+                role_title="Cloud DevOps Engineer",
+                role_description="Runs cloud infrastructure.",
+                skills_required=["AWS", "Kubernetes"],
+                application_id="app-no-hard",
+                blueprint={
+                    "domain_counts": {"cloud": 15},
+                    "core_cs": ["os", "net", "dsa"],
+                },
+                fallback_mcq_provider=lambda *args, **kwargs: (_bank_mcqs(), []),
+                fallback_coding_provider=None,
+            )
+
+
+def test_generation_failure_is_stored_as_a_retryable_status(monkeypatch):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Engineer"}
+    )
+    monkeypatch.setattr(
+        quiz_service,
+        "_build_or_load_assessment_package",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssessmentGenerationError(
+                "Round 2 could not produce a fully approved assessment. Retry generation."
+            )
+        ),
+    )
+
+    quiz_service._process_pregeneration("app-failed", {"title": "Engineer"})
+
+    round_writes = [
+        payload
+        for table, action, payload in client.writes
+        if table == "application_rounds" and action == "upsert"
+    ]
+    assert round_writes
+    details = round_writes[-1]["details"]
+    assert details["generation_status"] == "generation_failed"
+    assert details["generation_retryable"] is True
+    assert "retry" in details["generation_error"].lower()
+    assert "questions" not in details
+    assert all(table != "applications" for table, _action, _payload in client.writes)
+
+
+def test_generation_failure_is_retried_only_after_the_cooldown(monkeypatch):
+    failed_at = datetime.now(timezone.utc)
+    client = _RoundClient(
+        {
+            "application_id": "app-cooldown",
+            "round_number": 2,
+            "round_status": "Pending",
+            "details": {
+                "generation_status": "generation_failed",
+                "generation_error": "No approved questions. Retry generation.",
+                "generation_retryable": True,
+                "generation_failed_at": failed_at.isoformat(),
+            },
+        }
+    )
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    enqueued: list[str] = []
+    monkeypatch.setattr(
+        quiz_service,
+        "enqueue_assessment_generation",
+        lambda application_id, *_a, **_k: enqueued.append(application_id) or True,
+    )
+
+    first = quiz_service.get_quiz_status_for_application(
+        "app-cooldown", {"user_id": "cand-1"}
+    )
+
+    assert first["generation_status"] == "generation_failed"
+    assert first["generation_retryable"] is True
+    assert "retry" in first["generation_error"].lower()
+    assert first["is_ready"] is False
+    assert enqueued == []
+
+    client.row["details"]["generation_failed_at"] = (
+        failed_at
+        - timedelta(seconds=quiz_service.GENERATION_RETRY_COOLDOWN_SECONDS + 1)
+    ).isoformat()
+    second = quiz_service.get_quiz_status_for_application(
+        "app-cooldown", {"user_id": "cand-1"}
+    )
+
+    assert second["generation_status"] == "queued"
+    assert enqueued == ["app-cooldown"]
+
+
+def test_quiz_get_returns_a_clear_retry_error_instead_of_an_unapproved_package(
+    monkeypatch,
+):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Engineer"}
+    )
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+    monkeypatch.setattr(
+        quiz_service,
+        "_build_or_load_assessment_package",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssessmentGenerationError(
+                "Round 2 could not produce a fully approved assessment. Retry generation."
+            )
+        ),
+    )
+    enqueued: list[str] = []
+    monkeypatch.setattr(
+        quiz_service,
+        "enqueue_assessment_generation",
+        lambda application_id, *_a, **_k: enqueued.append(application_id),
+    )
+
+    result = quiz_service.get_quiz_for_application(
+        "app-failed", {"user_id": "cand-1"}
+    )
+
+    assert result["is_ready"] is False
+    assert result["generation_status"] == "generation_failed"
+    assert result["generation_retryable"] is True
+    assert "retry" in result["generation_error"].lower()
+    assert result["questions"] == []
+    assert enqueued == []
+
+
+# ---------------------------------------------------------------------------
+# R2 serve-time guard: cached, not-started packages must prove gate evidence
+# ---------------------------------------------------------------------------
+
+
+def _cached_mcq_details(*, evidence: str = "complete") -> dict:
+    """A ready-looking cached package with a configurable gate audit."""
+
+    mcqs = [_mcq(index) for index in range(1, 19)]
+    questions = [
+        {
+            "index": index,
+            "id": question["id"],
+            "type": "mcq",
+            "difficulty": question["difficulty"],
+            "points": question["points"],
+            "topic": question["topic"],
+            "title": question["question"][:60],
+            "description": question["question"],
+            "options": question["options"],
+        }
+        for index, question in enumerate(mcqs, start=1)
+    ]
+    solutions = {
+        question["id"]: {
+            "type": "mcq",
+            "correct_index": question["correct_index"],
+            "explanation": question["explanation"],
+            "points": question["points"],
+        }
+        for question in mcqs
+    }
+    details = {
+        "package_id": "cached-pkg",
+        "questions": questions,
+        "solutions": solutions,
+        "total_questions": len(questions),
+        "generation_status": "ready",
+        "source": "gemini_dynamic",
+        "llm_mcq_count": 18,
+        "bank_mcq_count": 0,
+        "session_locked": True,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "time_limit_minutes": 60,
+        "threshold_score": 80,
+    }
+    if evidence == "complete":
+        details["mcq_quality_gate"] = {
+            "questions": [
+                {
+                    "pass": "initial",
+                    "slot": question["id"],
+                    "tier": question["difficulty"],
+                    "accepted": True,
+                }
+                for question in mcqs
+            ]
+        }
+    elif evidence == "mistiered":
+        # Old promotion path: two medium items were served as hard.
+        details["mcq_quality_gate"] = {
+            "questions": [
+                {
+                    "pass": "initial",
+                    "slot": question["id"],
+                    "tier": (
+                        "medium"
+                        if question["id"] in {"q_16", "q_18"}
+                        else question["difficulty"]
+                    ),
+                    "accepted": True,
+                }
+                for question in mcqs
+            ]
+        }
+    return details
+
+
+def _patch_cached_quiz(monkeypatch, client):
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Engineer"}
+    )
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+
+
+@pytest.mark.parametrize("evidence", ["missing", "mistiered"])
+def test_cached_unevidenced_package_is_not_served_by_get(monkeypatch, evidence):
+    client = _RoundClient(
+        {"round_status": "Pending", "details": _cached_mcq_details(evidence=evidence)}
+    )
+    _patch_cached_quiz(monkeypatch, client)
+
+    result = quiz_service.get_quiz_for_application(
+        "app-cached", {"user_id": "cand-1"}
+    )
+
+    assert result["is_ready"] is False
+    assert result["generation_status"] == "generation_failed"
+    assert result["generation_retryable"] is True
+    assert "retry" in result["generation_error"].lower()
+    assert result["questions"] == []
+    # The stale package is archived, not served again on the next retry.
+    assert "questions" not in client.row["details"]
+    assert client.row["details"]["generation_status"] == "generation_failed"
+    assert client.row["details"]["package_history"][0]["package_id"] == "cached-pkg"
+
+
+@pytest.mark.parametrize("evidence", ["missing", "mistiered"])
+def test_cached_unevidenced_package_is_not_reported_ready(monkeypatch, evidence):
+    client = _RoundClient(
+        {"round_status": "Pending", "details": _cached_mcq_details(evidence=evidence)}
+    )
+    _patch_cached_quiz(monkeypatch, client)
+
+    result = quiz_service.get_quiz_status_for_application(
+        "app-cached", {"user_id": "cand-1"}
+    )
+
+    assert result["is_ready"] is False
+    assert result["generation_status"] == "generation_failed"
+    assert result["generation_retryable"] is True
+    assert "retry" in result["generation_error"].lower()
+
+
+def test_cached_unevidenced_package_cannot_be_started(monkeypatch):
+    client = _RoundClient(
+        {"round_status": "Pending", "details": _cached_mcq_details(evidence="missing")}
+    )
+    _patch_cached_quiz(monkeypatch, client)
+
+    with pytest.raises(HTTPException) as excinfo:
+        quiz_service.start_quiz_for_application(
+            "app-cached", {"user_id": "cand-1"}
+        )
+
+    assert excinfo.value.status_code == 409
+    assert "failed quality verification" in str(excinfo.value.detail).lower()
+    assert "started_at" not in client.row
+
+
+def test_cached_package_with_complete_evidence_is_served(monkeypatch):
+    client = _RoundClient(
+        {"round_status": "Pending", "details": _cached_mcq_details(evidence="complete")}
+    )
+    _patch_cached_quiz(monkeypatch, client)
+
+    result = quiz_service.get_quiz_for_application(
+        "app-cached", {"user_id": "cand-1"}
+    )
+
+    assert result["is_ready"] is True
+    assert result["generation_status"] == "ready"
+    assert len(result["questions"]) == 18
+    assert result["package_id"] == "cached-pkg"
+
+
+def test_package_builder_regenerates_a_cached_unevidenced_package(monkeypatch):
+    client = _RoundClient(
+        {"round_status": "Pending", "details": _cached_mcq_details(evidence="missing")}
+    )
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+
+    generated: list[str] = []
+
+    def fake_dynamic(**_kwargs):
+        generated.append("called")
+        mcqs = [_mcq(index) for index in range(1, 19)]
+        audit = {
+            "source": "gemini_dynamic",
+            "llm_mcq_count": 18,
+            "bank_mcq_count": 0,
+            "llm_coding_count": 2,
+            "bank_coding_count": 0,
+            "model_used": "test-model",
+            "fallback_records": [],
+            "mcq_quality_gate": {
+                "questions": [
+                    {
+                        "pass": "initial",
+                        "slot": question["id"],
+                        "tier": question["difficulty"],
+                        "accepted": True,
+                    }
+                    for question in mcqs
+                ]
+            },
+        }
+        return mcqs, [{**item, "type": "coding"} for item in _coding()], audit
+
+    monkeypatch.setattr(
+        quiz_service, "_generate_dynamic_questions_via_gemini", fake_dynamic
+    )
+
+    result = quiz_service._build_or_load_assessment_package(
+        {"id": "app-cached", "candidate_name": "Ada"},
+        {"title": "Cloud DevOps Engineer"},
+    )
+
+    assert generated == ["called"]
+    assert result["round"]["details"]["generation_status"] == "ready"
+    assert len(result["questions"]) == 20
+    assert (
+        client.row["details"]["mcq_quality_gate"]["questions"][0]["accepted"] is True
+    )
+    archived = client.row["details"]["package_history"]
+    assert any(entry["package_id"] == "cached-pkg" for entry in archived)
+
+
+# ---------------------------------------------------------------------------
+# R9: strict rewrite schema and slot matching
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            # The audit's malformed rewrite: no id, question, options or
+            # difficulty.
+            "correct_index": 1,
+            "explanation": "This is the only field the model returned.",
+        },
+        {
+            "id": "",
+            "difficulty": "medium",
+            "question": "Which command?",
+            "options": ["a", "b", "c", "d"],
+            "correct_index": 1,
+        },
+        {
+            "id": "q_5",
+            "difficulty": "medium",
+            "question": "",
+            "options": ["a", "b", "c", "d"],
+            "correct_index": 1,
+        },
+        {
+            "id": "q_5",
+            "difficulty": "medium",
+            "question": "Which command?",
+            "options": ["a", "b", "c"],
+            "correct_index": 1,
+        },
+        {
+            "id": "q_5",
+            "difficulty": "medium",
+            "question": "Which command?",
+            "options": ["a", "b", "c", "d"],
+            "correct_index": 4,
+        },
+        {
+            "id": "q_5",
+            "question": "Which command?",
+            "options": ["a", "b", "c", "d"],
+            "correct_index": 1,
+        },
+    ],
+)
+def test_rewrite_schema_rejects_incomplete_questions(payload):
+    with pytest.raises(ValidationError):
+        McqQuestionItem.model_validate(payload)
+
+
+def test_rewrite_schema_accepts_a_complete_question():
+    item = McqQuestionItem.model_validate(
+        {
+            "id": "q_5",
+            "difficulty": "Hard",
+            "question": "Which command?",
+            "options": ["a", "b", "c", "d"],
+            "correct_index": 3,
+            "explanation": "Option 3 is the documented command.",
+        }
+    )
+    assert item.id == "q_5"
+    assert item.difficulty == "hard"
+    assert item.options == ["a", "b", "c", "d"]
+
+
+def test_rewrite_parser_drops_malformed_items(monkeypatch):
+    bad = {"correct_index": 1, "explanation": "missing the question"}
+    good = {
+        "id": "q_5",
+        "difficulty": "easy",
+        "question": "Which command lists files?",
+        "options": ["ls", "cd", "pwd", "mv"],
+        "correct_index": 0,
+        "explanation": "ls lists directory contents.",
+    }
+    result = SimpleNamespace(
+        to_dict=lambda: {"mcqs": [bad, good]},
+        model_used="test-model",
+    )
+    monkeypatch.setattr(quiz_generator, "call_llm", lambda **_kwargs: result)
+
+    rewritten = quiz_generator._regenerate_mcq_slots_call(
+        [{"slot": "q_5", "difficulty": "easy", "topic": "Linux", "issues": ["bad"]}],
+        "Engineer",
+        "Builds things",
+        ["Linux"],
+        ["test-model"],
+        "test-key",
+    )
+
+    assert [item["id"] for item in rewritten] == ["q_5"]
+
+
+def test_rewrite_only_fills_the_slots_it_was_asked_to_repair(monkeypatch):
+    """A rewrite for q_5 must not be positional-pasted into q_8."""
+
+    initial = [_mcq(index) for index in range(1, 19)]
+    for index in (5, 8):
+        initial[index - 1] = _mcq(index, question="Tiny?")
+
+    rewrite = [
+        _mcq(5, question="Which Linux command lists directory contents?"),
+        _mcq(99, question="What does a DNS A record map to?"),
+    ]
+
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=_settings()),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=initial),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_blind_answers),
+        patch.object(
+            quiz_generator,
+            "_review_mcqs_call",
+            side_effect=lambda mcqs, *a, **k: _review_accepts(mcqs),
+        ),
+        patch.object(
+            quiz_generator, "_regenerate_mcq_slots_call", return_value=rewrite
+        ),
+        patch.object(quiz_generator, "_generate_coding_call", return_value=_coding()),
+        patch.object(quiz_generator, "validate_coding_problem", side_effect=_valid_coding),
+    ):
+        mcqs, _, audit = generate_dynamic_assessment_parallel(
+            role_title="Cloud DevOps Engineer",
+            role_description="Runs cloud infrastructure.",
+            skills_required=["AWS", "Kubernetes"],
+            application_id="app-rewrite-slot",
+            blueprint={
+                "domain_counts": {"cloud": 15},
+                "core_cs": ["os", "net", "dsa"],
+            },
+            fallback_mcq_provider=lambda *args, **kwargs: (_bank_mcqs(), []),
+            fallback_coding_provider=None,
+        )
+
+    by_id = {q["id"]: q for q in mcqs}
+    assert "DNS A record" not in by_id["q_8"]["question"]
+    assert by_id["q_8"]["question"].startswith("Bank question")
+
+    evidence = audit["mcq_quality_gate"]["questions"]
+    assert not any(
+        record.get("slot") == "q_8" and record.get("pass") == "rewrite"
+        for record in evidence
+    )
+    assert any(
+        record.get("slot") == "q_8"
+        and record.get("pass") == "bank"
+        and record.get("accepted") is True
+        for record in evidence
+    )
+
+
+# ---------------------------------------------------------------------------
+# N1: submit requires a started assessment
+# ---------------------------------------------------------------------------
+
+
+def _started_details(*, started_minutes_ago: int = 5) -> dict:
+    started = datetime.now(timezone.utc) - timedelta(minutes=started_minutes_ago)
+    expires = started + timedelta(minutes=quiz_service.TIME_LIMIT_MINUTES)
+    return {
+        "package_id": "pkg-n1",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(),
+        "assessment_started_at": started.isoformat(),
+        "assessment_expires_at": expires.isoformat(),
+        "questions": [
+            {
+                "id": "q_1",
+                "type": "mcq",
+                "difficulty": "easy",
+                "points": 3,
+                "options": ["right", "wrong", "other", "last"],
+                "index": 1,
+            }
+        ],
+        "solutions": {"q_1": {"correct_index": 0, "explanation": "right"}},
+    }
+
+
+def _patch_submit(monkeypatch, row: dict):
+    client = _RoundClient(row)
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+            "overall_score": 90,
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Engineer"}
+    )
+    monkeypatch.setattr(applications, "_fetch_profile", lambda _user_id: None)
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
+    monkeypatch.setattr(
+        quiz_service, "invalidate_application_list_cache", lambda: None
+    )
+    return client
+
+
+def test_submit_without_start_rejected(monkeypatch):
+    details = _started_details()
+    details.pop("assessment_started_at")
+    details.pop("assessment_expires_at")
+    client = _patch_submit(
+        monkeypatch,
+        {
+            "application_id": "app-n1",
+            "round_number": 2,
+            "round_status": "Pending",
+            "details": details,
+        },
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        quiz_service.submit_quiz_for_application(
+            "app-n1",
+            {"user_id": "cand-1"},
+            {"mcq": {"q_1": 0}},
+        )
+
+    assert excinfo.value.status_code == 409
+    assert "start" in str(excinfo.value.detail).lower()
+    assert client.writes == []
+
+
+def test_submit_after_the_server_deadline_still_rejected(monkeypatch):
+    details = _started_details(started_minutes_ago=quiz_service.TIME_LIMIT_MINUTES + 10)
+    client = _patch_submit(
+        monkeypatch,
+        {
+            "application_id": "app-n1",
+            "round_number": 2,
+            "round_status": "In Progress",
+            "started_at": details["assessment_started_at"],
+            "details": details,
+        },
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        quiz_service.submit_quiz_for_application(
+            "app-n1",
+            {"user_id": "cand-1"},
+            {"mcq": {"q_1": 0}},
+        )
+
+    assert excinfo.value.status_code == 403
+    assert "expired" in str(excinfo.value.detail).lower()
+    assert client.writes == []

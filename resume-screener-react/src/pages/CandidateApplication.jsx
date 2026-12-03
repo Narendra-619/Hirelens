@@ -31,10 +31,11 @@ import { useToast } from '../context/ToastContext';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQuiz, onQuizReady }) => {
-    if (!application) return null;
-
     const genStatus = round2?.details?.generation_status;
     const isGenerating = genStatus === 'generating' || genStatus === 'queued';
+    const isRunnerUnavailable = genStatus === 'runner_unavailable';
+    const isGenerationFailed = genStatus === 'generation_failed';
+    const runnerError = round2?.details?.generation_error;
 
     useEffect(() => {
         if (!isGenerating || !application?.id) return;
@@ -44,6 +45,12 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                 if (res?.is_ready) {
                     clearInterval(interval);
                     if (onQuizReady) onQuizReady();
+                } else if (
+                    res?.generation_status === 'runner_unavailable' ||
+                    res?.generation_status === 'generation_failed'
+                ) {
+                    clearInterval(interval);
+                    if (onQuizReady) onQuizReady();
                 }
             } catch {
                 // ignore transient poll error
@@ -51,6 +58,9 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
         }, 2500);
         return () => clearInterval(interval);
     }, [isGenerating, application?.id, onQuizReady]);
+
+    if (!application) return null;
+
     const copy = {
         Submitted: {
             tone: 'info',
@@ -162,6 +172,24 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                             </>
                         ) : isGenerating ? (
                             <span className="text-xs text-slate-500 font-medium">Generating assessment questions...</span>
+                        ) : isRunnerUnavailable ? (
+                            <div className="flex flex-col gap-1 items-start">
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                    Assessment temporarily unavailable
+                                </span>
+                                <span className="text-xs text-slate-500 max-w-md">
+                                    {runnerError || 'The coding runner is offline. Your application is safe; please check back shortly.'}
+                                </span>
+                            </div>
+                        ) : isGenerationFailed ? (
+                            <div className="flex flex-col gap-1 items-start">
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                    Assessment generation needs a retry
+                                </span>
+                                <span className="text-xs text-slate-500 max-w-md">
+                                    {runnerError || 'The question set could not be fully verified. Your application is safe; open the assessment to retry generation.'}
+                                </span>
+                            </div>
                         ) : round2?.is_expired ? (
                             <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200">
                                 Assessment Window Expired (24h exceeded)

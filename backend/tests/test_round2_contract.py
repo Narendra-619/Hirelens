@@ -71,6 +71,7 @@ def test_infer_signature_from_test_cases_when_starter_missing():
     assert signature["return_type"] == "list[str]"
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_bank_problem_runs_through_real_c_harness():
     problem = _cloud_bank_problem()
     signature = infer_coding_signature(problem)
@@ -116,6 +117,7 @@ char** solution(char** logs, int logsSize, int threshold_ms, int* returnSize) {
     assert result["all_passed"] is True, result["results"]
 
 
+@pytest.mark.usefixtures("require_sandbox")
 @pytest.mark.parametrize("language", ["python", "javascript"])
 def test_declared_function_name_is_required(language):
     signature = {
@@ -219,6 +221,28 @@ def _mcq(index: int) -> dict:
         "points": 3 if index <= 10 else 5,
         "options": [f"A{index}", f"B{index}", f"C{index}", f"D{index}"],
         "correct_index": index % 4,
+        "explanation": (
+            f"Option {index % 4} is the documented answer for question {index}; "
+            "the other options describe unrelated behaviour."
+        ),
+    }
+
+
+def _accepts_blind(mcqs, *args, **kwargs):
+    return {str(q["id"]): int(q["correct_index"]) for q in mcqs}
+
+
+def _accepts_review(mcqs, *args, **kwargs):
+    return {
+        str(q["id"]): {
+            "verdict": "accept",
+            "issue_type": "none",
+            "difficulty_vote": q.get("difficulty"),
+            "minimum_experience_years": 1,
+            "confidence": 0.9,
+            "reason": "",
+        }
+        for q in mcqs
     }
 
 
@@ -261,6 +285,8 @@ def test_rejected_coding_problem_is_retried_before_bank_fallback():
             ),
         ),
         patch.object(quiz_generator, "_generate_mcqs_call", return_value=None),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_accepts_blind),
+        patch.object(quiz_generator, "_review_mcqs_call", side_effect=_accepts_review),
         patch.object(quiz_generator, "_generate_coding_call", side_effect=fake_generate_coding),
         patch.object(quiz_generator, "validate_coding_problem", side_effect=fake_validate),
         patch.object(
@@ -426,6 +452,18 @@ def _dynamic_package():
         "seed": "test-seed",
         "prior_question_count": 0,
         "fallback_records": [],
+        # Every served MCQ must trace to an accepted gate record.
+        "mcq_quality_gate": {
+            "questions": [
+                {
+                    "pass": "initial",
+                    "slot": f"q_{index}",
+                    "tier": _mcq(index)["difficulty"],
+                    "accepted": True,
+                }
+                for index in range(1, 19)
+            ]
+        },
     }
     return [_mcq(i) for i in range(1, 19)], [_coding(1), _coding(2)], audit
 
@@ -433,6 +471,8 @@ def _dynamic_package():
 def test_concurrent_package_builds_return_one_stable_package(monkeypatch):
     client = _MemoryRoundClient()
     monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    # Generation is mocked in this test; only the package lock is under test.
+    monkeypatch.setattr(quiz_service, "ensure_code_execution_available", lambda: None)
 
     generation_calls: list[dict] = []
 
@@ -597,6 +637,7 @@ class _LifecycleSupabase:
         return _LifecycleQuery(self, name)
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_round2_reconduct_lifecycle_scores_the_served_package(monkeypatch):
     old_questions = [
         {

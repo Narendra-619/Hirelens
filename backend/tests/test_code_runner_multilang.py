@@ -4,10 +4,6 @@ import pytest
 from backend.services.code_runner import (
     execute_code_submission,
     SUPPORTED_LANGUAGES,
-    GCC_PATH,
-    JAVAC_PATH,
-    JAVA_PATH,
-    GPP_PATH,
 )
 
 
@@ -19,6 +15,7 @@ def test_supported_languages_includes_all():
     assert "c" in SUPPORTED_LANGUAGES
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_python_execution():
     code = """def solution(nums, target):
     seen = {}
@@ -37,6 +34,7 @@ def test_python_execution():
     assert res["passed_count"] == 2
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_javascript_execution():
     code = """function solution(nums, target) {
     const map = new Map();
@@ -57,7 +55,7 @@ def test_javascript_execution():
     assert res["passed_count"] == 2
 
 
-@pytest.mark.skipif(not (JAVAC_PATH and JAVA_PATH), reason="Java SDK not installed on host")
+@pytest.mark.usefixtures("require_sandbox")
 def test_java_execution():
     code = """import java.util.*;
 
@@ -82,7 +80,7 @@ class Solution {
     assert res["passed_count"] == 2
 
 
-@pytest.mark.skipif(not GPP_PATH, reason="g++ compiler not installed on host")
+@pytest.mark.usefixtures("require_sandbox")
 def test_cpp_execution():
     code = """#include <vector>
 #include <unordered_map>
@@ -110,7 +108,7 @@ public:
     assert res["passed_count"] == 2
 
 
-@pytest.mark.skipif(not GCC_PATH, reason="gcc compiler not installed on host")
+@pytest.mark.usefixtures("require_sandbox")
 def test_c_execution():
     code = r"""
 #include <stdio.h>
@@ -189,20 +187,12 @@ char** filterLogs(char** logs, int logsSize, char* needle, int* returnSize) {
 
 
 def _available_typed_codes() -> dict[str, str]:
-    available = {"python", "javascript"}
-    if JAVAC_PATH and JAVA_PATH:
-        available.add("java")
-    if GPP_PATH:
-        available.add("cpp")
-    if GCC_PATH:
-        available.add("c")
-    return {
-        language: code
-        for language, code in _typed_codes_for_filter_logs().items()
-        if language in available
-    }
+    # The sandbox image installs every supported runtime, so all languages are
+    # exercised rather than skipped based on the API host's compilers.
+    return _typed_codes_for_filter_logs()
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_typed_list_str_return_across_languages():
     signature = {
         "function_name": "filterLogs",
@@ -247,6 +237,7 @@ def _typed_codes_for_echo() -> dict[str, str]:
     }
 
 
+@pytest.mark.usefixtures("require_sandbox")
 def test_typed_str_return_escapes_json_across_languages():
     signature = {
         "function_name": "echoText",
