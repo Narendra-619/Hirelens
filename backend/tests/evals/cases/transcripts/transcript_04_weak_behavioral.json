@@ -1,0 +1,9 @@
+{
+  "id": "transcript_04_weak_behavioral",
+  "category": "behavioral",
+  "question_prompt": "Describe a challenging project or conflict you faced in a team. What was the situation, your specific role, and the outcome?",
+  "duration_sec": 50.0,
+  "description": "Weak behavioral answer displaying blame deflection, lack of ownership, and unprofessional attitude towards teammates",
+  "transcript_text": "Well, we had this project where the deployment completely crashed in production because one of the junior backend guys merged broken code right before the weekend. I had told everyone earlier that their code was messy, but nobody listened to me. When everything broke and alarms went off, my manager asked what happened, and I made sure to show him that it was entirely the other guy's fault and not mine. I didn't write that bug so I didn't feel like staying late to fix it. Eventually the tech lead had to come in and roll it back. The team was pretty mad at each other for a couple of weeks, but honestly if people just knew what they were doing these things wouldn't happen."
+}
+

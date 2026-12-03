@@ -1,0 +1,9 @@
+{
+  "id": "transcript_01_strong_behavioral",
+  "category": "behavioral",
+  "question_prompt": "Describe a challenging project or conflict you faced in a team. What was the situation, your specific role, and the outcome?",
+  "duration_sec": 75.0,
+  "description": "Strong STAR-structured behavioral response with clear accountability, blameless post-mortem, and measurable results",
+  "transcript_text": "In my previous role at Nimbus Systems, our engineering team had a severe disagreement during a major database migration to AWS RDS. The backend team wanted to push the release immediately to hit a quarterly deadline, while I raised concerns that our automated rollback runbook had not been tested under load. Recognizing the tension, I didn't simply block the deployment; instead, I scheduled a collaborative whiteboard session where I demonstrated the specific replication lag risks using Prometheus metrics. I volunteered to lead the creation of an automated canary deployment script over the weekend. We executed the migration with the canary safeguards in place, caught an unindexed query in staging that would have degraded production, and completed the rollout with zero customer downtime. This experience reinforced to me that technical disagreements are best resolved through objective data, empathy, and constructive shared ownership."
+}
+

@@ -1,0 +1,9 @@
+{
+  "id": "transcript_03_strong_intro",
+  "category": "intro",
+  "question_prompt": "Give a 90-second professional overview of your background, key strengths, and what sets you apart.",
+  "duration_sec": 65.0,
+  "description": "Crisp professional introduction highlighting career progression, technical pillars in cloud automation, and clear value proposition",
+  "transcript_text": "Hello, I'm Alex. Over the past five years, I've specialized in Cloud DevOps and site reliability engineering, primarily across AWS and Kubernetes environments. My career started in Linux systems administration, which gave me an intimate understanding of low-level networking and operating system internals before moving into modern cloud automation. My primary technical pillars are declarative Infrastructure as Code using Terraform, resilient container orchestration, and continuous integration pipelines that empower developers to ship safely. What truly sets me apart is my focus on developer experience and observability; I believe robust telemetry and automated rollback safeguards transform engineering velocity. In my last position, I reduced deployment cycle times by 45% while driving down incident resolution times. I'm excited about this opportunity because your team values engineering rigor and automated scalability."
+}
+

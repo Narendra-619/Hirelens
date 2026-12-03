@@ -1,0 +1,479 @@
+import os
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import HTTPException, status
+
+from backend.core.config import get_settings
+from backend.core.logging import get_logger
+from backend.db.client import get_supabase
+
+logger = get_logger(__name__)
+
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".txt": "text/plain",
+}
+MAX_NAME_LENGTH = 60
+TIMESTAMP_FORMAT = "%Y-%m-%d_%H-%M-%SZ"
+UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9]+")
+
+
+def sanitize_candidate_name(name: str | None) -> str:
+    normalized = unicodedata.normalize("NFKD", name or "")
+    ascii_name = normalized.encode("ascii", "ignore").decode("ascii")
+    cleaned = UNSAFE_FILENAME_CHARS.sub("_", ascii_name).strip("_")
+    return cleaned[:MAX_NAME_LENGTH].rstrip("_") or "candidate"
+
+
+def build_resume_filename(
+    candidate_name: str | None,
+    filename: str,
+    uploaded_at: datetime | None = None,
+) -> str:
+    timestamp = uploaded_at or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    else:
+        timestamp = timestamp.astimezone(timezone.utc)
+    suffix = Path(filename or "").suffix.lower()
+    return (
+        f"{sanitize_candidate_name(candidate_name)}_"
+        f"{timestamp.strftime(TIMESTAMP_FORMAT)}{suffix}"
+    )
+
+
+def build_resume_storage_path(
+    candidate_id: str,
+    application_id: str,
+    candidate_name: str | None,
+    filename: str,
+    uploaded_at: datetime | None = None,
+) -> str:
+    return (
+        f"{candidate_id}/{application_id}/"
+        f"{build_resume_filename(candidate_name, filename, uploaded_at)}"
+    )
+
+
+def validate_resume_upload(filename: str, file_bytes: bytes) -> tuple[str, str]:
+    settings = get_settings()
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported file type. Upload a PDF, DOCX, or TXT resume.",
+        )
+    if not file_bytes:
+        raise HTTPException(status_code=422, detail="The uploaded file is empty.")
+    if len(file_bytes) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File is too large. Maximum size is {settings.max_upload_mb} MB.",
+        )
+    if suffix == ".pdf" and not file_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=422, detail="This file is not a valid PDF.")
+    if suffix == ".docx" and not file_bytes.startswith(b"PK"):
+        raise HTTPException(status_code=422, detail="This file is not a valid DOCX.")
+    return suffix, CONTENT_TYPES[suffix]
+
+
+def upload_resume(storage_path: str, file_bytes: bytes, content_type: str) -> None:
+    settings = get_settings()
+    try:
+        get_supabase().storage.from_(settings.resume_bucket).upload(
+            storage_path,
+            file_bytes,
+            {"content-type": content_type, "upsert": "false"},
+        )
+    except Exception as exc:
+        logger.exception("Resume upload failed for %s", storage_path)
+        raise HTTPException(
+            status_code=502,
+            detail="Could not store the resume. Please try again.",
+        ) from exc
+
+
+def delete_resume(storage_path: str) -> None:
+    settings = get_settings()
+    try:
+        get_supabase().storage.from_(settings.resume_bucket).remove([storage_path])
+    except Exception:
+        logger.warning("Could not remove orphaned resume %s", storage_path, exc_info=True)
+
+
+def delete_resume_if_present(storage_path: str) -> bool:
+    settings = get_settings()
+    try:
+        bucket = get_supabase().storage.from_(settings.resume_bucket)
+        if not bucket.exists(storage_path):
+            return False
+        bucket.remove([storage_path])
+        return True
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Resume deletion failed for %s", storage_path)
+        raise HTTPException(status_code=502, detail="Could not delete the resume file.") from exc
+
+
+def create_signed_resume_url(storage_path: str, expires_in: int = 3600) -> str:
+    settings = get_settings()
+    try:
+        result = get_supabase().storage.from_(settings.resume_bucket).create_signed_url(
+            storage_path, expires_in
+        )
+    except Exception as exc:
+        logger.exception("Signed URL creation failed for %s", storage_path)
+        raise HTTPException(status_code=502, detail="Could not open the resume file.") from exc
+
+    url = None
+    if isinstance(result, dict):
+        url = result.get("signedURL") or result.get("signedUrl") or result.get("signed_url")
+    if not url:
+        raise HTTPException(status_code=502, detail="Could not open the resume file.")
+    return url
+
+
+def ensure_bucket_exists(bucket_name: str) -> None:
+    try:
+        supabase = get_supabase()
+        buckets = supabase.storage.list_buckets()
+        existing = {b.name for b in buckets} if hasattr(buckets, "__iter__") else set()
+        if bucket_name not in existing:
+            supabase.storage.create_bucket(bucket_name, options={"public": False})
+    except Exception as exc:
+        logger.warning("Could not auto-create bucket %s: %s", bucket_name, exc)
+
+
+def upload_snapshot(storage_path: str, file_bytes: bytes, content_type: str = "image/jpeg") -> str:
+    settings = get_settings()
+    bucket = settings.hr_snapshots_bucket
+    supabase = get_supabase()
+    try:
+        supabase.storage.from_(bucket).upload(
+            storage_path,
+            file_bytes,
+            {"content-type": content_type, "upsert": "true"},
+        )
+        return storage_path
+    except Exception as exc:
+        logger.warning("Upload to %s failed, trying fallback in resume_bucket: %s", bucket, exc)
+        try:
+            fallback_path = f"snapshots/{storage_path}"
+            supabase.storage.from_(settings.resume_bucket).upload(
+                fallback_path,
+                file_bytes,
+                {"content-type": content_type, "upsert": "true"},
+            )
+            return fallback_path
+        except Exception:
+            logger.exception("Failed to store snapshot %s", storage_path)
+            raise HTTPException(status_code=502, detail="Could not store the proctoring snapshot.") from exc
+
+
+def create_signed_snapshot_url(storage_path: str, expires_in: int = 3600) -> str:
+    if not storage_path:
+        return ""
+    settings = get_settings()
+    bucket = settings.hr_snapshots_bucket
+    supabase = get_supabase()
+    try:
+        result = supabase.storage.from_(bucket).create_signed_url(storage_path, expires_in)
+        if isinstance(result, dict):
+            url = result.get("signedURL") or result.get("signedUrl") or result.get("signed_url")
+            if url:
+                return url
+    except Exception:
+        pass
+
+    try:
+        res = supabase.storage.from_(settings.resume_bucket).create_signed_url(storage_path, expires_in)
+        if isinstance(res, dict):
+            return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url") or ""
+    except Exception as exc:
+        logger.warning("Could not create signed url for snapshot %s: %s", storage_path, exc)
+    return ""
+
+
+def create_signed_snapshot_urls(storage_paths: list[str], expires_in: int = 3600) -> dict[str, str]:
+    """Batch-generates signed URLs for multiple snapshot paths in a single API call."""
+    if not storage_paths:
+        return {}
+    valid_paths = [p for p in storage_paths if p]
+    if not valid_paths:
+        return {}
+    settings = get_settings()
+    bucket = settings.hr_snapshots_bucket
+    supabase = get_supabase()
+    result_map: dict[str, str] = {}
+    try:
+        items = supabase.storage.from_(bucket).create_signed_urls(valid_paths, expires_in)
+        if isinstance(items, list):
+            for it in items:
+                p = it.get("path")
+                url = it.get("signedURL") or it.get("signedUrl")
+                if p and url:
+                    result_map[p] = url
+    except Exception as exc:
+        logger.debug("Batch create_signed_urls failed, falling back: %s", exc)
+
+    # Any path not resolved by batch can fallback
+    for p in valid_paths:
+        if p not in result_map:
+            fallback_url = create_signed_snapshot_url(p, expires_in)
+            if fallback_url:
+                result_map[p] = fallback_url
+    return result_map
+
+
+def create_signed_snapshot_upload_url(storage_path: str, expires_in: int = 900) -> dict:
+    settings = get_settings()
+    bucket = settings.hr_snapshots_bucket
+    supabase = get_supabase()
+    try:
+        result = supabase.storage.from_(bucket).create_signed_upload_url(storage_path)
+        if isinstance(result, dict) and (result.get("signedURL") or result.get("url")):
+            return result
+    except Exception as exc:
+        logger.warning("create_signed_upload_url not available: %s", exc)
+    attempt_id = storage_path.split("/")[0] if "/" in storage_path else "default"
+    return {"url": f"/round3/attempts/{attempt_id}/snapshots", "storage_path": storage_path}
+
+
+def upload_audio(storage_path: str, file_bytes: bytes, content_type: str = "audio/webm") -> str:
+    """Stores candidate spoken response audio with retry and fallback across buckets and local disk."""
+    settings = get_settings()
+    bucket = settings.hr_audio_bucket
+    supabase = get_supabase()
+    clean_content_type = (content_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+
+    # Try hr-audio bucket first with up to 2 attempts
+    for attempt in range(2):
+        try:
+            supabase.storage.from_(bucket).upload(
+                storage_path,
+                file_bytes,
+                {"content-type": clean_content_type, "upsert": "true"},
+            )
+            return storage_path
+        except Exception as exc:
+            logger.warning("Upload attempt %d to audio bucket %s failed: %s", attempt + 1, bucket, exc)
+            if attempt == 0:
+                time.sleep(0.5)
+
+    # Fallback 1: Try hr-snapshots bucket (which allows binary/unrestricted mime types)
+    try:
+        fallback_path = f"audio/{storage_path}"
+        supabase.storage.from_(settings.hr_snapshots_bucket).upload(
+            fallback_path,
+            file_bytes,
+            {"content-type": clean_content_type, "upsert": "true"},
+        )
+        logger.info("Stored audio in fallback bucket %s at %s", settings.hr_snapshots_bucket, fallback_path)
+        return fallback_path
+    except Exception as snap_exc:
+        logger.warning("Fallback to snapshots bucket failed: %s", snap_exc)
+
+    # Fallback 2: Try resumes bucket
+    try:
+        fallback_path = f"audio/{storage_path}"
+        supabase.storage.from_(settings.resume_bucket).upload(
+            fallback_path,
+            file_bytes,
+            {"content-type": "application/octet-stream", "upsert": "true"},
+        )
+        return fallback_path
+    except Exception as resume_exc:
+        logger.warning("Fallback to resumes bucket failed: %s", resume_exc)
+
+    # Fallback 3: Resilient local disk persistence (ensures candidate response audio is NEVER lost)
+    try:
+        import re
+        safe_rel = re.sub(r'[^a-zA-Z0-9_\-\./]', '_', str(storage_path).lstrip("/\\"))
+        local_file = Path("backend/storage/audio") / safe_rel
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_bytes(file_bytes)
+        logger.info("Persisted audio to resilient local disk storage at %s", local_file)
+        return f"local:{safe_rel}"
+    except Exception as local_exc:
+        logger.warning("Local storage path failed, attempting system temp fallback: %s", local_exc)
+        try:
+            import re
+            import tempfile
+            temp_dir = Path(tempfile.gettempdir()) / "hirelens_audio"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', Path(storage_path).name)
+            temp_file = temp_dir / safe_name
+            temp_file.write_bytes(file_bytes)
+            logger.info("Persisted audio to emergency temp storage at %s", temp_file)
+            return f"emergency:{safe_name}"
+        except Exception as emerg_exc:
+            logger.exception("Failed to store audio %s across all candidate buckets and emergency disk", storage_path)
+            raise HTTPException(status_code=502, detail="Could not store the audio recording.") from emerg_exc
+
+
+def purge_candidate_biometric_snapshots(application_id: str, attempt_ids: list[str] = None) -> int:
+    """Deletes all proctoring webcam snapshot files for a candidate upon selection/offer.
+    
+    Protects candidate biometric privacy (GDPR / data minimization) while keeping
+    audit event logs intact.
+    """
+    if not application_id:
+        return 0
+    settings = get_settings()
+    bucket = settings.hr_snapshots_bucket
+    supabase = get_supabase()
+    prefixes_to_clean = [
+        f"tech_{application_id}/snapshots",
+        f"tech_{application_id}",
+        f"{application_id}/snapshots",
+        f"{application_id}",
+    ]
+    if attempt_ids:
+        for att_id in attempt_ids:
+            if att_id:
+                prefixes_to_clean.append(f"{att_id}/snapshots")
+                prefixes_to_clean.append(str(att_id))
+
+    deleted_count = 0
+    for prefix in set(prefixes_to_clean):
+        try:
+            items = supabase.storage.from_(bucket).list(prefix) or []
+            paths_to_remove = []
+            for it in items:
+                name = it.get("name") if isinstance(it, dict) else getattr(it, "name", None)
+                if name:
+                    paths_to_remove.append(f"{prefix}/{name}")
+            if paths_to_remove:
+                supabase.storage.from_(bucket).remove(paths_to_remove)
+                deleted_count += len(paths_to_remove)
+                logger.info("Purged %d snapshot files from %s/%s", len(paths_to_remove), bucket, prefix)
+        except Exception as exc:
+            logger.debug("Snapshot purge for prefix %s encountered: %s", prefix, exc)
+
+    return deleted_count
+
+
+def delete_media_file(storage_path: str) -> bool:
+    """Best-effort removal of an interview audio/snapshot object.
+
+    Uploads fall back across buckets, so deletion must try the same locations.
+    """
+    if not storage_path:
+        return False
+    settings = get_settings()
+    supabase = get_supabase()
+    candidates = [
+        (settings.hr_audio_bucket, storage_path),
+        (settings.hr_snapshots_bucket, storage_path),
+        (settings.resume_bucket, storage_path),
+        (settings.resume_bucket, f"audio/{storage_path}"),
+        (settings.resume_bucket, f"snapshots/{storage_path}"),
+    ]
+    removed = False
+    for bucket, path in candidates:
+        try:
+            supabase.storage.from_(bucket).remove([path])
+            removed = True
+        except Exception:
+            continue
+    if not removed:
+        logger.warning("Could not remove interview media %s from any bucket", storage_path)
+    return removed
+
+
+def create_signed_audio_urls(storage_paths: list[str], expires_in: int = 3600) -> dict[str, str]:
+    """Batch-generates signed audio URLs, preserving local/http path handling.
+
+    Signing each answer separately cost one storage round-trip per recording,
+    which dominated the recruiter report load time for long interviews.
+    """
+    if not storage_paths:
+        return {}
+    result_map: dict[str, str] = {}
+    remote_paths: list[str] = []
+    for path in storage_paths:
+        if not path:
+            continue
+        if path.startswith("local:"):
+            clean_rel = path.replace("local:", "").lstrip("/\\")
+            result_map[path] = f"/round3/audio/{clean_rel}"
+        elif path.startswith("http://") or path.startswith("https://"):
+            result_map[path] = path
+        else:
+            remote_paths.append(path)
+
+    if remote_paths:
+        settings = get_settings()
+        supabase = get_supabase()
+        try:
+            items = supabase.storage.from_(settings.hr_audio_bucket).create_signed_urls(
+                remote_paths, expires_in
+            )
+            if isinstance(items, list):
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    p = it.get("path")
+                    url = it.get("signedURL") or it.get("signedUrl")
+                    if p and url:
+                        result_map[p] = url
+        except Exception as exc:
+            logger.debug("Batch create_signed_urls for audio failed: %s", exc)
+
+        # Resolve leftovers individually so bucket fallbacks still apply.
+        for p in remote_paths:
+            if p not in result_map:
+                url = create_signed_audio_url(p, expires_in)
+                if url:
+                    result_map[p] = url
+    return result_map
+
+
+def create_signed_audio_url(storage_path: str, expires_in: int = 3600) -> str:
+    """Generates a secure temporary playback URL for an HR interview answer audio."""
+    if not storage_path:
+        return ""
+    if storage_path.startswith("local:"):
+        clean_rel = storage_path.replace("local:", "").lstrip("/\\")
+        return f"/round3/audio/{clean_rel}"
+    if storage_path.startswith("http://") or storage_path.startswith("https://"):
+        return storage_path
+
+    settings = get_settings()
+    supabase = get_supabase()
+
+    # Try hr-audio bucket
+    try:
+        result = supabase.storage.from_(settings.hr_audio_bucket).create_signed_url(storage_path, expires_in)
+        if isinstance(result, dict):
+            url = result.get("signedURL") or result.get("signedUrl") or result.get("signed_url")
+            if url:
+                return url
+    except Exception:
+        pass
+
+    # Try hr-snapshots bucket (fallback bucket)
+    try:
+        result = supabase.storage.from_(settings.hr_snapshots_bucket).create_signed_url(storage_path, expires_in)
+        if isinstance(result, dict):
+            url = result.get("signedURL") or result.get("signedUrl") or result.get("signed_url")
+            if url:
+                return url
+    except Exception:
+        pass
+
+    # Try resumes bucket
+    try:
+        res = supabase.storage.from_(settings.resume_bucket).create_signed_url(storage_path, expires_in)
+        if isinstance(res, dict):
+            return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url") or ""
+    except Exception as exc:
+        logger.warning("Could not create signed url for audio %s: %s", storage_path, exc)
+    return ""

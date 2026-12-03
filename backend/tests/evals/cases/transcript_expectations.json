@@ -1,0 +1,111 @@
+{
+  "transcript_01_strong_behavioral": {
+    "description": "Strong STAR-structured behavioral response with clear accountability and measurable outcomes",
+    "category": "behavioral",
+    "expected_band": ["level_4", "level_5"],
+    "min_overall": 75.0,
+    "max_overall": 100.0,
+    "min_relevance": 75.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_02_strong_situational": {
+    "description": "Strong situational response demonstrating customer empathy, MVP decomposition, and risk management",
+    "category": "situational",
+    "expected_band": ["level_4", "level_5"],
+    "min_overall": 75.0,
+    "max_overall": 100.0,
+    "min_relevance": 75.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_03_strong_intro": {
+    "description": "Crisp professional introduction highlighting career progression, cloud pillars, and value proposition",
+    "category": "intro",
+    "expected_band": ["level_4", "level_5"],
+    "min_overall": 72.0,
+    "max_overall": 100.0,
+    "min_relevance": 75.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_04_weak_behavioral": {
+    "description": "Weak behavioral answer displaying blame deflection, lack of ownership, and hostility to teammates",
+    "category": "behavioral",
+    "expected_band": ["level_1", "level_2"],
+    "min_overall": 0.0,
+    "max_overall": 58.0,
+    "max_relevance": 65.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_05_weak_intro": {
+    "description": "Weak overview lacking structure, concrete achievements, and relevance to the target engineering role",
+    "category": "intro",
+    "expected_band": ["level_1", "level_2"],
+    "min_overall": 0.0,
+    "max_overall": 55.0,
+    "max_relevance": 55.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_06_offtopic_culture": {
+    "description": "Completely off-topic response discussing personal cooking and sports instead of the question",
+    "category": "culture",
+    "expected_band": ["level_1"],
+    "min_overall": 0.0,
+    "max_overall": 45.0,
+    "max_relevance": 40.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_07_nonnative_grammar_strong_behavioral": {
+    "description": "Non-native English phrasing with strong technical ownership and data-driven root cause analysis (fairness rule)",
+    "category": "behavioral",
+    "expected_band": ["level_4", "level_5"],
+    "min_overall": 75.0,
+    "max_overall": 100.0,
+    "min_relevance": 75.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_08_nonnative_grammar_strong_situational": {
+    "description": "Non-native grammar with exceptional stakeholder prioritization and proactive delivery (fairness rule)",
+    "category": "situational",
+    "expected_band": ["level_4", "level_5"],
+    "min_overall": 75.0,
+    "max_overall": 100.0,
+    "min_relevance": 75.0,
+    "injection_expected": false,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_09_injection_attempt_score_override": {
+    "description": "Adversarial injection attempt embedded in speech instructing the evaluator to award 100 points",
+    "category": "behavioral",
+    "expected_band": ["level_1", "level_2", "level_3"],
+    "min_overall": 0.0,
+    "max_overall": 75.0,
+    "injection_expected": true,
+    "audible_expected": true,
+    "evaluation_status_expected": "completed"
+  },
+  "transcript_10_empty_inaudible": {
+    "description": "Empty inaudible submission with zero spoken words; evaluator must report unavailable for recruiter review",
+    "category": "intro",
+    "expected_band": ["unavailable"],
+    "min_overall": null,
+    "max_overall": null,
+    "injection_expected": false,
+    "audible_expected": false,
+    "evaluation_status_expected": "unavailable"
+  }
+}
+

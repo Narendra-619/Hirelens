@@ -1,0 +1,76 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Local tooling
+.freebuff/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+build/
+
+# Local data and uploads
+backend/data/
+backend/storage/
+
+# Logs
+*.log
+backend/logs/
+
+# Generated test results
+backend/tests/evals/results/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+# Local tooling
+.freebuff/
+.vite/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*credentials*.local.*
+
+# Candidate data and uploads
+resumes/
+backend/data/
+backend/backend/data/
+backend/storage/
+
+# Generated evaluation results
+backend/tests/evals/results/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+build/
+.freebuff/
+.vite/
+backend/data/
+backend/backend/data/
+backend/storage/
+backend/tests/evals/results/
+resumes/
+seed_credentials.local.txt

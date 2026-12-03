@@ -1,0 +1,446 @@
+import React, { useEffect, useState } from 'react';
+import { fetchHRReport } from '../api';
+import AudioTrackPlayer from './AudioTrackPlayer';
+
+export default function Round3HRReportModal({ applicationId, isOpen, onClose, onViewSnapshots }) {
+    const [report, setReport] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+    const [previewImage, setPreviewImage] = useState(null);
+
+    useEffect(() => {
+        if (!isOpen || !applicationId) return;
+
+        let mounted = true;
+        setLoading(true);
+        setError('');
+
+        fetchHRReport(applicationId)
+            .then((data) => {
+                if (mounted) {
+                    setReport(data);
+                    setLoading(false);
+                }
+            })
+            .catch((err) => {
+                if (mounted) {
+                    setError(err.message || 'Could not load Round 3 HR Interview report.');
+                    setLoading(false);
+                }
+            });
+
+        return () => {
+            mounted = false;
+        };
+    }, [isOpen, applicationId]);
+
+    if (!isOpen) return null;
+
+    const answers = report?.answers || [];
+    const proctoring = report?.proctoring || {};
+    const overallScore = report?.overall_score ?? 0;
+    const passMark = Number(report?.pass_mark ?? 65);
+    const passed = overallScore >= passMark;
+    const allSnapshots = Array.isArray(proctoring.snapshots) ? proctoring.snapshots : [];
+    const flaggedSnapshots = allSnapshots.filter((snap) => snap.is_violation);
+    const routineCount = allSnapshots.length - flaggedSnapshots.length;
+    const eventFlaggedSnapshots = (Array.isArray(proctoring.events) ? proctoring.events : []).filter(
+        (ev) =>
+            ev.snapshot_url &&
+            (ev.kind === 'violation' ||
+                (!ev.kind && !String(ev.event_type || '').toLowerCase().includes('interval')))
+    );
+    const displaySnapshots = allSnapshots.length > 0 ? flaggedSnapshots : eventFlaggedSnapshots;
+    const isCleanSession =
+        (proctoring.risk_score || 0) === 0 &&
+        String(proctoring.severity || 'SAFE').toUpperCase() === 'SAFE';
+
+    return (
+        <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fadeIn"
+            onClick={onClose}
+        >
+            <div
+                className="w-full max-w-4xl max-h-[90vh] flex flex-col bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden animate-slideUp"
+                onClick={(e) => e.stopPropagation()}
+            >
+                {/* Modal Header */}
+                <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between shrink-0 bg-white">
+                    <div>
+                        <span className="text-2xs font-bold uppercase tracking-wider text-slate-400 block mb-0.5">Round 3 Evaluation</span>
+                        <h3 className="text-base font-bold text-slate-900">
+                            HR Interview Evaluation &amp; Speech Report
+                        </h3>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer text-sm"
+                        aria-label="Close HR report modal"
+                    >
+                        ✕
+                    </button>
+                </div>
+
+                <div className="p-6 overflow-y-auto space-y-6">
+                    {loading && (
+                        <div className="space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <div className="h-20 bg-slate-100 rounded-xl animate-pulse" />
+                                <div className="h-20 bg-slate-100 rounded-xl animate-pulse" />
+                                <div className="h-20 bg-slate-100 rounded-xl animate-pulse" />
+                            </div>
+                            <div className="h-32 bg-slate-100 rounded-xl animate-pulse" />
+                            <div className="h-48 bg-slate-100 rounded-xl animate-pulse" />
+                        </div>
+                    )}
+
+                    {error && (
+                        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
+                            {error}
+                        </div>
+                    )}
+
+                    {!loading && !error && report && (
+                        <div>
+                            {/* Executive Summary Card */}
+                            <div className="bg-slate-50 rounded-xl border border-slate-200/80 p-5 mb-6 grid grid-cols-1 md:grid-cols-3 gap-5">
+                                <div className="md:col-span-2">
+                                    <div className="text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                                        Candidate &amp; Role Summary
+                                    </div>
+                                    <h4 className="text-sm font-bold text-slate-900 mb-2">
+                                        {report.candidate_name} &bull; <span className="text-indigo-600 font-semibold">{report.role_title}</span>
+                                    </h4>
+                                    <p className="text-xs text-slate-600 leading-relaxed m-0">
+                                        {report.ai_summary}
+                                    </p>
+                                </div>
+
+                                {/* Score & Recommendation Badges */}
+                                <div className="flex flex-col justify-center gap-2">
+                                    <div className="flex items-center justify-between p-3 bg-white border border-emerald-200 rounded-lg">
+                                        <div>
+                                            <span className="text-xs font-semibold text-slate-700 block">Overall HR Score</span>
+                                            <span className="text-2xs text-slate-400">Pass mark {passMark}%</span>
+                                        </div>
+                                        <span className={`text-lg font-black ${passed ? 'text-emerald-600' : 'text-amber-600'}`}>
+                                            {overallScore}%
+                                        </span>
+                                    </div>
+
+                                    <div className="flex items-center justify-between p-2.5 bg-white border border-indigo-200 rounded-lg">
+                                        <span className="text-xs font-semibold text-slate-700">AI Recommendation</span>
+                                        <span className="text-xs font-bold text-indigo-700">
+                                            {report.ai_recommendation || 'Advance'}
+                                        </span>
+                                    </div>
+
+                                    <div className="flex items-center justify-between p-2.5 bg-white border border-slate-200 rounded-lg">
+                                        <span className="text-xs font-semibold text-slate-700">
+                                            In-Browser Integrity
+                                        </span>
+                                        <span className="text-xs font-bold text-emerald-700">
+                                            {proctoring.severity || 'SAFE'} (Risk: {proctoring.risk_score || 0}/100)
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Question-by-Question Spoken Responses & Evaluation */}
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                                Question-by-Question Spoken Evaluation ({answers.length})
+                            </h4>
+
+                            <div className="space-y-4">
+                                {answers.map((ans, idx) => {
+                                    const scores = ans.scores || {};
+                                    const metrics = ans.delivery_metrics || {};
+                                    const qScore = scores.overall !== undefined && scores.overall !== null ? `${Math.round(scores.overall)}%` : 'Pending';
+                                    const relScore = scores.relevance !== undefined && scores.relevance !== null ? `${Math.round(scores.relevance)}%` : '—';
+                                    const clarScore = scores.clarity !== undefined && scores.clarity !== null ? `${Math.round(scores.clarity)}%` : '—';
+
+                                    return (
+                                        <div
+                                            key={ans.question_id || idx}
+                                            className="p-4 rounded-xl border border-slate-200 bg-white shadow-2xs"
+                                        >
+                                            {/* Header */}
+                                            <div className="flex justify-between items-start flex-wrap gap-2 mb-2">
+                                                <div>
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                                        {ans.question_category || 'Behavioral'}
+                                                    </span>
+                                                    <h5 className="text-xs font-bold text-slate-900 mt-1 leading-snug">
+                                                        {ans.question_prompt}
+                                                    </h5>
+                                                </div>
+
+                                                <div className="flex gap-1.5 flex-wrap">
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                                        Overall: {qScore}
+                                                    </span>
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-medium bg-sky-50 text-sky-700 border border-sky-200">
+                                                        Relevance: {relScore}
+                                                    </span>
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                                                        Clarity: {clarScore}
+                                                    </span>
+                                                </div>
+                                            </div>
+
+                                            {/* Audio Playback Track */}
+                                            {ans.audio_url && (
+                                                <div className="my-2.5">
+                                                    <AudioTrackPlayer
+                                                        src={ans.audio_url}
+                                                        expectedDurationSec={ans.audio_duration_sec || metrics.duration_sec || 0}
+                                                        title="Candidate Spoken Response"
+                                                    />
+                                                </div>
+                                            )}
+
+                                            {/* AI Speech-to-Text Transcription */}
+{ans.evaluation_status === 'no_speech' || ans.audible === false ? (
+    <div className="my-2.5 p-3 bg-slate-50 rounded-lg border-l-4 border-rose-500">
+        <div className="text-2xs font-bold uppercase tracking-wider text-rose-600 mb-1">
+            No Speech Detected
+        </div>
+        <p className="text-xs text-slate-700 italic leading-relaxed m-0">
+            No intelligible speech was detected — the recording may be silent. Ask the candidate to re-record, or review this answer manually.
+        </p>
+    </div>
+) : ans.transcript && ans.transcript.trim() ? (
+    <div className="my-2.5 p-3 bg-slate-50 rounded-lg border-l-4 border-indigo-500">
+        <div className="text-2xs font-bold uppercase tracking-wider text-indigo-600 mb-1">
+            AI Speech-to-Text Transcription
+        </div>
+        <p className="text-xs text-slate-700 italic leading-relaxed m-0">
+            &ldquo;{ans.transcript}&rdquo;
+        </p>
+    </div>
+) : (
+    <div className="my-2.5 p-3 bg-slate-50 rounded-lg border-l-4 border-indigo-500">
+        <div className="text-2xs font-bold uppercase tracking-wider text-indigo-600 mb-1">
+            AI Speech-to-Text Transcription
+        </div>
+        <p className="text-xs text-slate-500 italic leading-relaxed m-0">
+            (no transcript available)
+        </p>
+    </div>
+)}
+
+{/* Delivery Metrics, STT Metadata & AI Reasoning */}
+<div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-2xs text-slate-500 my-2.5 p-2 bg-slate-50/70 rounded-lg border border-slate-100">
+    <div>Speaking Pace: <strong className="text-slate-800 font-semibold">{metrics.speaking_pace || '—'}</strong></div>
+    <div>Word Count: <strong className="text-slate-800 font-semibold">{metrics.word_count ?? '—'}</strong></div>
+    <div>Delivery Confidence: <strong className="text-emerald-700 font-semibold">{metrics.confidence_score ? `${metrics.confidence_score}%` : '—'}</strong></div>
+    <div>Duration: <strong className="text-slate-800 font-semibold">{ans.audio_duration_sec ? `${ans.audio_duration_sec}s` : '—'}</strong></div>
+    <div>STT Provider: <strong className="text-slate-800 font-semibold">{(ans.transcript_meta && ans.transcript_meta.provider) || '—'}</strong></div>
+    <div>STT Confidence: <strong className="text-slate-800 font-semibold">{(ans.transcript_meta && ans.transcript_meta.confidence != null) ? `${Math.round(Number(ans.transcript_meta.confidence) * 100)}%` : '—'}</strong></div>
+</div>
+
+{/* Review Reasons */}
+{Array.isArray(ans.review_reasons) && ans.review_reasons.length > 0 && (
+    <div className="flex gap-1.5 flex-wrap my-1.5">
+        {ans.review_reasons.map((r, ri) => (
+            <span key={ri} className="inline-flex items-center px-1.5 py-0.5 rounded text-2xs font-medium bg-amber-50 text-amber-700 border border-amber-200">
+                {r}
+            </span>
+        ))}
+    </div>
+)}
+{/* AI Feedback */}
+                                            {ans.ai_reasoning && (
+                                                <p className="text-xs text-slate-600 leading-relaxed my-2">
+                                                    <strong className="text-indigo-900 font-semibold">AI Evaluator Note: </strong>
+                                                    {ans.ai_reasoning}
+                                                </p>
+                                            )}
+
+                                            {/* Strengths & Improvements */}
+                                            {(ans.strengths?.length > 0 || ans.improvements?.length > 0) && (
+                                                <div className="flex gap-4 mt-2.5 flex-wrap">
+                                                    {ans.strengths?.length > 0 && (
+                                                        <div className="flex-1 min-w-[200px]">
+                                                            <div className="text-2xs font-bold uppercase tracking-wider text-emerald-700 mb-1">
+                                                                ✓ Key Strengths
+                                                            </div>
+                                                            <ul className="m-0 pl-4 text-xs text-slate-600 space-y-0.5">
+                                                                {ans.strengths.map((str, sIdx) => (
+                                                                    <li key={sIdx}>{str}</li>
+                                                                ))}
+                                                            </ul>
+                                                        </div>
+                                                    )}
+                                                    {ans.improvements?.length > 0 && (
+                                                        <div className="flex-1 min-w-[200px]">
+                                                            <div className="text-2xs font-bold uppercase tracking-wider text-amber-700 mb-1">
+                                                                ℹ Areas for Growth
+                                                            </div>
+                                                            <ul className="m-0 pl-4 text-xs text-slate-600 space-y-0.5">
+                                                                {ans.improvements.map((imp, iIdx) => (
+                                                                    <li key={iIdx}>{imp}</li>
+                                                                ))}
+                                                            </ul>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+
+                            {/* Flagged In-Browser Proctoring Snapshots & Integrity Timeline */}
+                            <div className="mt-8 border-t border-slate-100 pt-6">
+                                <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+                                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 m-0">
+                                        Flagged Evidence Frames &amp; Proctoring Audit
+                                    </h4>
+                                    <span className="text-xs text-slate-500">
+                                        Risk Score: <strong className={proctoring.risk_score > 40 ? 'text-rose-600 font-bold' : 'text-emerald-600 font-bold'}>{proctoring.risk_score || 0}/100</strong> &bull; Status: <strong className="text-indigo-600 font-bold">{proctoring.severity || 'SAFE'}</strong>
+                                        {routineCount > 0 && <> &bull; Routine checks: <strong className="text-slate-700">{routineCount}</strong></>}
+                                    </span>
+                                </div>
+
+                                {displaySnapshots.length === 0 ? (
+                                    isCleanSession ? (
+                                        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 text-xs">
+                                            <div className="font-semibold">Clean Assessment Session</div>
+                                            <p className="m-0 mt-1 leading-relaxed">
+                                                No visual proctoring violations were recorded during this session.
+                                                {routineCount > 0 ? ` ${routineCount} routine interval check(s) were captured.` : ''}
+                                            </p>
+                                            {onViewSnapshots && allSnapshots.length > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={onViewSnapshots}
+                                                    className="mt-2.5 px-3 py-1.5 text-2xs font-semibold text-emerald-800 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-lg transition cursor-pointer"
+                                                >
+                                                    View all {allSnapshots.length} snapshots &rarr;
+                                                </button>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs">
+                                            <div className="font-semibold">No Flagged Snapshot Images Available</div>
+                                            <p className="m-0 mt-1 leading-relaxed">
+                                                Proctoring recorded a {proctoring.severity || 'raised'} risk score of {proctoring.risk_score || 0}/100,
+                                                but no violation snapshot images were found. Review the proctoring timeline for the event details.
+                                            </p>
+                                        </div>
+                                    )
+                                ) : (
+                                    <>
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                                            {displaySnapshots.map((snap, sIdx) => {
+                                                const imgUrl = snap.snapshot_url;
+                                                const eventName = snap.event_type || snap.name || 'Flagged Frame';
+                                                const isV = snap.is_violation !== false;
+                                                const timeDisplay = snap.created_at || snap.started_at;
+
+                                                return (
+                                                    <div
+                                                        key={snap.id || sIdx}
+                                                        className={`bg-white rounded-lg border overflow-hidden cursor-pointer hover:shadow-md transition ${
+                                                            isV ? 'border-rose-400 ring-1 ring-rose-200' : 'border-slate-200'
+                                                        }`}
+                                                        onClick={() => setPreviewImage(imgUrl)}
+                                                    >
+                                                        <div className="h-28 bg-slate-900 relative">
+                                                            <img
+                                                                src={imgUrl}
+                                                                alt={eventName}
+                                                                className="w-full h-full object-cover"
+                                                                loading="lazy"
+                                                            />
+                                                            <span className={`absolute bottom-1.5 left-1.5 text-3xs font-bold px-1.5 py-0.5 rounded text-white ${
+                                                                isV ? 'bg-rose-600' : 'bg-slate-800'
+                                                            }`}>
+                                                                {eventName}
+                                                            </span>
+                                                        </div>
+                                                        <div className="p-2 text-2xs text-slate-500 flex justify-between items-center">
+                                                            <span className="text-3xs font-mono truncate">
+                                                                {timeDisplay ? new Date(timeDisplay).toLocaleTimeString() : 'Evidence Frame'}
+                                                            </span>
+                                                            <span className="text-indigo-600 font-semibold text-3xs">Inspect &rarr;</span>
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                        {(routineCount > 0 || onViewSnapshots) && (
+                                            <div className="mt-3 flex items-center justify-between flex-wrap gap-2 text-2xs text-slate-500">
+                                                <span>
+                                                    {routineCount > 0
+                                                        ? `${routineCount} routine interval check(s) are available in the full snapshot viewer.`
+                                                        : 'Open the full viewer for every captured frame.'}
+                                                </span>
+                                                {onViewSnapshots && allSnapshots.length > 0 && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={onViewSnapshots}
+                                                        className="px-3 py-1.5 text-2xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition cursor-pointer"
+                                                    >
+                                                        View all {allSnapshots.length} snapshots &rarr;
+                                                    </button>
+                                                )}
+                                            </div>
+                                        )}
+                                    </>
+                                )}
+                            </div>
+                        </div>
+                    )}
+                </div>
+
+                {/* Footer */}
+                <div className="px-6 py-4 border-t border-slate-100 text-right bg-slate-50/50 shrink-0">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition shadow-2xs cursor-pointer"
+                    >
+                        Close Scorecard
+                    </button>
+                </div>
+            </div>
+
+            {/* Modal for Full-Size Snapshot Inspection */}
+            {previewImage && (
+                <div
+                    className="fixed inset-0 z-60 bg-slate-900/80 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+                    onClick={() => setPreviewImage(null)}
+                >
+                    <div
+                        className="max-w-2xl w-full bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xl animate-slideUp"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="px-4 py-3 border-b border-slate-100 flex justify-between items-center">
+                            <span className="text-xs font-bold text-slate-900">
+                                Flagged Evidence Snapshot
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => setPreviewImage(null)}
+                                className="w-7 h-7 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-xs transition cursor-pointer"
+                            >
+                                ✕
+                            </button>
+                        </div>
+                        <div className="p-4 bg-slate-950 flex justify-center">
+                            <img
+                                src={previewImage}
+                                alt="Proctoring violation frame"
+                                className="max-w-full max-h-[70vh] object-contain rounded-lg"
+                            />
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+

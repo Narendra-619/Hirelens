@@ -1,0 +1,9 @@
+{
+  "id": "transcript_07_nonnative_grammar_strong_behavioral",
+  "category": "behavioral",
+  "question_prompt": "Describe a challenging project or conflict you faced in a team. What was the situation, your specific role, and the outcome?",
+  "duration_sec": 70.0,
+  "description": "Non-native English phrasing with strong technical ownership, metric verification, and blameless collaboration (fairness rule test)",
+  "transcript_text": "In previous job, my team have big trouble when customer traffic increase three times on Friday night. The backend service was crash every twenty minutes and database CPU was stay 100 percent. Some senior developer say we must buy bigger EC2 server right now, but I look on Grafana and see database connection pool was exhaust because query for user notification is not having index. I explain to my lead very politely with screenshot of slow query log that buying bigger machine will not solve N plus one query problem. I volunteer to stay with backend developer, we write database migration adding index on notification table and we configure PgBouncer connection pool. After deploy, database CPU drop to fifteen percent immediately and service stay completely stable whole weekend. Even though we have argument in beginning, after we look on real metric data we become very good partners."
+}
+

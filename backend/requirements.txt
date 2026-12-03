@@ -1,0 +1,15 @@
+fastapi==0.125.0
+uvicorn==0.38.0
+pypdf==6.4.2
+pdfminer.six==20221105
+python-multipart==0.0.21
+python-docx==1.1.2
+google-genai==1.56.0
+httpx==0.28.1
+supabase==2.27.0
+python-dotenv==1.1.1
+certifi==2025.11.12
+pydantic-settings==2.12.0
+PyJWT[crypto]==2.10.1
+psycopg2-binary==2.9.10
+pytest>=8.0.0

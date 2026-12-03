@@ -1,0 +1,9 @@
+{
+  "id": "transcript_02_strong_situational",
+  "category": "situational",
+  "question_prompt": "Tell me about a time you had to deliver on tight deadlines with ambiguous requirements. How did you prioritize and execute?",
+  "duration_sec": 70.0,
+  "description": "Strong situational response demonstrating customer empathy, MVP decomposition, and proactive risk management",
+  "transcript_text": "Last year our product leadership informed us that a major enterprise customer needed an isolated multi-tenant Kubernetes deployment within three weeks, but the specific network segregation and compliance specifications were undefined. To handle this ambiguity, I scheduled a 30-minute alignment call with the customer solutions architect to extract the non-negotiable security requirements. I then decomposed the deliverable into an MVP phase: first, automated VPC peering and cluster bootstrapping using Terraform, followed by customized network policies. I kept leadership updated daily with a simple kanban board highlighting blockers. By delivering the core infrastructure in modular increments, we provided the customer an environment five days ahead of schedule, allowing them sufficient time to conduct their internal penetration tests with zero compliance findings."
+}
+

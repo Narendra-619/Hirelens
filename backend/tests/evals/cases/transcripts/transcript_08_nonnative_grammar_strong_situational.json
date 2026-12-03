@@ -1,0 +1,9 @@
+{
+  "id": "transcript_08_nonnative_grammar_strong_situational",
+  "category": "situational",
+  "question_prompt": "Tell me about a time you had to deliver on tight deadlines with ambiguous requirements. How did you prioritize and execute?",
+  "duration_sec": 65.0,
+  "description": "Non-native grammar with exceptional stakeholder prioritization and proactive delivery (fairness rule test)",
+  "transcript_text": "One time product manager come to us on Monday and say client want whole Kubernetes cluster in new European region by next week for privacy law, but they do not know what memory or disk size each pod will need. Many people was panic because specification is missing. I tell team we can not wait for perfect document. I make simple spreadsheet with three sizes: small, medium, and big. Then I talk with client tech lead on quick video call, we agree we start with medium size and enable Kubernetes Horizontal Pod Autoscaler so cluster can grow if needed. I write Terraform script to launch AWS EKS in Frankfurt region with automated spot instances. We deliver three days before deadline. Client was very happy and our company save twenty percent on compute budget."
+}
+
