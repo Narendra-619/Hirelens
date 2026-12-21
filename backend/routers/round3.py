@@ -1,17 +1,29 @@
 """Router for Round 3 AI-evaluated HR Interview and Proctoring."""
 
+import copy
 import hashlib
 import json
 import logging
 import math
 import random
 import re
+import threading
 import time
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -34,8 +46,10 @@ from backend.scoring_config import (
     derive_round3_recommendation,
     is_round3_score_near_threshold,
     normalize_round3_status,
+    round3_answers_have_unscored,
 )
 from backend.services.risk_scorer import calculate_proctoring_risk
+from backend.services.proctoring_config import derive_event_severity
 from backend.services.stt import STTError, transcribe_audio
 from backend.services.storage import (
     create_signed_audio_url,
@@ -43,6 +57,8 @@ from backend.services.storage import (
     create_signed_snapshot_upload_url,
     create_signed_snapshot_url,
     create_signed_snapshot_urls,
+    delete_media_file,
+    download_audio,
     upload_audio,
     upload_snapshot,
 )
@@ -504,18 +520,29 @@ def select_round3_questions(
     application_id: Optional[str] = None,
     job_role_id: Optional[str] = None,
     db_rows: Optional[List[Dict[str, Any]]] = None,
+    exclude_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Builds the six questions a candidate sees: one fixed practice question
     plus one scored question per category.
 
-    The draw is seeded by job role, not by candidate, so everyone applying to
-    the same role is asked the same five scored questions and their scores stay
-    comparable. Applications without a resolved role fall back to an
-    application-seeded draw.
+    The draw is seeded by application, so two candidates applying to the same
+    role receive different category-balanced sets while one application sees a
+    stable set across reloads. The draw is saved in the round details at
+    attempt start. Role scoping still limits which questions are eligible, and
+    applications without an id fall back to a role-seeded draw.
+
+    ``exclude_ids`` is used after a reconduct: scored questions the candidate
+    already saw are removed from the draw when an alternative exists. The
+    practice question is intentionally reused because it is never scored.
     """
-    seed_key = job_role_id or application_id or "round3-default"
+    seed_key = application_id or job_role_id or "round3-default"
     seed_int = int(hashlib.sha256(str(seed_key).encode("utf-8")).hexdigest()[:8], 16)
     rng = random.Random(seed_int)
+    excluded = {
+        str(value).strip()
+        for value in (exclude_ids or [])
+        if str(value).strip()
+    }
 
     selected: List[Dict[str, Any]] = []
 
@@ -531,6 +558,13 @@ def select_round3_questions(
         )
         if not candidates:
             continue
+        if excluded:
+            fresh = [
+                q for q in candidates
+                if str(q.get("id") or "") not in excluded
+            ]
+            if fresh:
+                candidates = fresh
         chosen = candidates[rng.randrange(len(candidates))]
         selected.append(_normalize_question(chosen, category, len(selected)))
 
@@ -538,18 +572,163 @@ def select_round3_questions(
 
 # Simple in-memory rate limiter: attempt_id -> list of unix timestamps
 _RATE_LIMIT_STORE: Dict[str, List[float]] = {}
+_ANSWER_RATE_LIMIT_STORE: Dict[str, List[float]] = {}
 MAX_BATCHES_PER_MINUTE = 60  # At most 1 batch/sec on average
+MAX_ANSWER_UPLOADS_PER_MINUTE = 15  # Allows 6 questions + retries; blocks quota abuse
 MAX_STORED_PROCTOR_EVENTS = 500
 MAX_RATE_LIMIT_KEYS = 5000
-# hr_attempts is optional in some deployments. Once a lookup fails because the
-# table is missing, stop paying for the failing round-trip on every report
-# request (it was adding seconds to each proctoring load).
-_HR_ATTEMPTS_AVAILABLE: Optional[bool] = None
 # Same idea for the optional proctoring table; a missing table otherwise costs
-# one failing request every time a report is opened.
+# one failing request every time a report is opened. Only a confirmed missing
+# relation disables it; a transient error must be retried on the next request.
 _PROCTOR_EVENTS_AVAILABLE: Optional[bool] = None
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 _RATE_LIMIT_LAST_SWEEP = 0.0
+_ATTEMPT_LOOKUP_RETRY_DELAY_SECONDS = 0.05
+ATTEMPT_LOOKUP_CACHE_TTL_SECONDS = 5.0
+_MAX_ATTEMPT_LOOKUP_CACHE_KEYS = 2000
+_ATTEMPT_LOOKUP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_ATTEMPT_LOOKUP_CACHE_LOCK = threading.Lock()
+
+
+def _clear_attempt_lookup_cache() -> None:
+    """Clears all cached attempt resolutions (used by tests and resets)."""
+    with _ATTEMPT_LOOKUP_CACHE_LOCK:
+        _ATTEMPT_LOOKUP_CACHE.clear()
+
+
+def _invalidate_attempt_lookup_cache(*identifiers: Optional[str]) -> None:
+    """Drops cached entries matching any of the given attempt/application ids."""
+    targets = {str(item) for item in identifiers if item}
+    if not targets:
+        return
+    with _ATTEMPT_LOOKUP_CACHE_LOCK:
+        for key, (_ts, payload) in list(_ATTEMPT_LOOKUP_CACHE.items()):
+            if (
+                key in targets
+                or str(payload.get("id") or "") in targets
+                or str(payload.get("application_id") or "") in targets
+            ):
+                _ATTEMPT_LOOKUP_CACHE.pop(key, None)
+
+
+def _get_cached_attempt(attempt_id: str) -> Optional[Dict[str, Any]]:
+    now = time.monotonic()
+    with _ATTEMPT_LOOKUP_CACHE_LOCK:
+        entry = _ATTEMPT_LOOKUP_CACHE.get(attempt_id)
+        if not entry:
+            return None
+        cached_at, payload = entry
+        if now - cached_at >= ATTEMPT_LOOKUP_CACHE_TTL_SECONDS:
+            _ATTEMPT_LOOKUP_CACHE.pop(attempt_id, None)
+            return None
+        return copy.deepcopy(payload)
+
+
+def _set_cached_attempt(attempt_id: str, payload: Dict[str, Any]) -> None:
+    now = time.monotonic()
+    snapshot = copy.deepcopy(payload)
+    with _ATTEMPT_LOOKUP_CACHE_LOCK:
+        if len(_ATTEMPT_LOOKUP_CACHE) >= _MAX_ATTEMPT_LOOKUP_CACHE_KEYS:
+            expired = [
+                k
+                for k, (ts, _v) in _ATTEMPT_LOOKUP_CACHE.items()
+                if now - ts >= ATTEMPT_LOOKUP_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                _ATTEMPT_LOOKUP_CACHE.pop(k, None)
+            if len(_ATTEMPT_LOOKUP_CACHE) >= _MAX_ATTEMPT_LOOKUP_CACHE_KEYS:
+                oldest_key = min(
+                    _ATTEMPT_LOOKUP_CACHE,
+                    key=lambda k: _ATTEMPT_LOOKUP_CACHE[k][0],
+                )
+                _ATTEMPT_LOOKUP_CACHE.pop(oldest_key, None)
+        _ATTEMPT_LOOKUP_CACHE[attempt_id] = (now, snapshot)
+
+
+def _select_preferred_attempt_row(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Prefers an active in_progress attempt when resolving by application_id."""
+    for row in rows:
+        if (
+            isinstance(row, dict)
+            and str(row.get("status") or "").strip().lower() == "in_progress"
+        ):
+            return row
+    return rows[0]
+
+
+class _AttemptLookupUnavailable(Exception):
+    """Raised when an attempt lookup cannot be completed authoritatively."""
+
+    def __init__(self, stage: str, attempt_id: str, cause: BaseException, *, missing_relation: bool = False):
+        super().__init__(f"{stage} lookup failed for {attempt_id}: {cause}")
+        self.stage = stage
+        self.attempt_id = attempt_id
+        self.cause = cause
+        self.missing_relation = missing_relation
+
+
+def _is_missing_relation_error(exc: BaseException) -> bool:
+    """True when PostgREST says the table/function is not deployed.
+
+    A missing optional table is safe to fall back from. A timeout or connection
+    reset is not: the row may exist, so the caller must retry or return 503.
+    """
+    code = str(getattr(exc, "code", "") or "").upper()
+    text = str(exc).lower()
+    return (
+        code in {"42P01", "PGRST202", "PGRST204", "PGRST205"}
+        or "could not find the table" in text
+        or "could not find the function" in text
+        or "schema cache" in text
+        or ("relation" in text and "does not exist" in text)
+    )
+
+
+def _lookup_with_retry(
+    attempt_id: str,
+    stage: str,
+    query: Any,
+) -> Any:
+    """Runs one authoritative lookup, retrying a transient failure once.
+
+    The original code swallowed the first exception, disabled the attempt table
+    process-wide, and returned 404. That turned a temporary database outage into
+    a permanent false "attempt not found" for every later request.
+    """
+    last_exc: Optional[BaseException] = None
+    for attempt_index in range(2):
+        try:
+            return query()
+        except Exception as exc:
+            last_exc = exc
+            missing_relation = _is_missing_relation_error(exc)
+            will_retry = attempt_index == 0 and not missing_relation
+            logger.warning(json.dumps({
+                "event": "round3_attempt_lookup_failed",
+                "attempt_id": attempt_id,
+                "stage": stage,
+                "exception_type": type(exc).__name__,
+                "error": str(exc)[:300],
+                "missing_relation": missing_relation,
+                "retry": will_retry,
+            }))
+            if will_retry:
+                time.sleep(_ATTEMPT_LOOKUP_RETRY_DELAY_SECONDS)
+                continue
+            raise _AttemptLookupUnavailable(
+                stage,
+                attempt_id,
+                exc,
+                missing_relation=missing_relation,
+            ) from exc
+    raise _AttemptLookupUnavailable(stage, attempt_id, last_exc or RuntimeError("lookup failed"))
+
+
+def _attempt_lookup_unavailable(exc: _AttemptLookupUnavailable) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not verify your interview session. Please retry.",
+    )
 
 
 def _store_proctor_events_in_round(
@@ -630,7 +809,11 @@ def _load_proctor_events(
             if rows:
                 return rows
         except Exception as exc:
-            _PROCTOR_EVENTS_AVAILABLE = False
+            # A transient read failure must not disable the dedicated store for
+            # the rest of the process. Only a confirmed missing relation is
+            # safe to skip on later requests.
+            if _is_missing_relation_error(exc):
+                _PROCTOR_EVENTS_AVAILABLE = False
             logger.debug("proctor_events unavailable for %s: %s", attempt_id, exc)
 
     if details is None:
@@ -661,48 +844,79 @@ def _load_proctor_events(
     return legacy if isinstance(legacy, list) else []
 
 
+def _prune_rate_limit_buckets(store: Dict[str, List[float]], now: float) -> None:
+    stale = [
+        key
+        for key, history in store.items()
+        if not history or now - history[-1] >= RATE_LIMIT_WINDOW_SECONDS
+    ]
+    for key in stale:
+        store.pop(key, None)
+    overflow = len(store) - MAX_RATE_LIMIT_KEYS
+    if overflow > 0:
+        oldest = sorted(
+            store.items(),
+            key=lambda item: item[1][-1] if item[1] else 0.0,
+        )[:overflow]
+        for key, _history in oldest:
+            store.pop(key, None)
+
+
 def _prune_rate_limit_store(now: float) -> None:
     """Drops idle buckets so the limiter cannot grow one entry per attempt."""
     global _RATE_LIMIT_LAST_SWEEP
     if now - _RATE_LIMIT_LAST_SWEEP < RATE_LIMIT_WINDOW_SECONDS:
         return
     _RATE_LIMIT_LAST_SWEEP = now
-    stale = [
-        key
-        for key, history in _RATE_LIMIT_STORE.items()
-        if not history or now - history[-1] >= RATE_LIMIT_WINDOW_SECONDS
-    ]
-    for key in stale:
-        _RATE_LIMIT_STORE.pop(key, None)
-    overflow = len(_RATE_LIMIT_STORE) - MAX_RATE_LIMIT_KEYS
-    if overflow > 0:
-        oldest = sorted(
-            _RATE_LIMIT_STORE.items(),
-            key=lambda item: item[1][-1] if item[1] else 0.0,
-        )[:overflow]
-        for key, _history in oldest:
-            _RATE_LIMIT_STORE.pop(key, None)
+    _prune_rate_limit_buckets(_RATE_LIMIT_STORE, now)
+    _prune_rate_limit_buckets(_ANSWER_RATE_LIMIT_STORE, now)
 
 
-def _check_rate_limit(attempt_id: str) -> None:
+def _check_sliding_rate_limit(
+    store: Dict[str, List[float]],
+    attempt_id: str,
+    limit: int,
+    event_name: str,
+    detail: str,
+) -> None:
     now = time.time()
     _prune_rate_limit_store(now)
-    history = _RATE_LIMIT_STORE.get(attempt_id, [])
+    history = store.get(attempt_id, [])
     # Keep only timestamps within the last 60 seconds
     valid_history = [t for t in history if now - t < 60.0]
-    if len(valid_history) >= MAX_BATCHES_PER_MINUTE:
-        _RATE_LIMIT_STORE[attempt_id] = valid_history
+    if len(valid_history) >= limit:
+        store[attempt_id] = valid_history
         logger.warning(json.dumps({
-            "event": "proctor_rate_limited",
+            "event": event_name,
             "attempt_id": attempt_id,
             "requests_in_window": len(valid_history),
         }))
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many proctoring event batches sent. Rate limit exceeded.",
+            detail=detail,
         )
     valid_history.append(now)
-    _RATE_LIMIT_STORE[attempt_id] = valid_history
+    store[attempt_id] = valid_history
+
+
+def _check_rate_limit(attempt_id: str) -> None:
+    _check_sliding_rate_limit(
+        _RATE_LIMIT_STORE,
+        attempt_id,
+        MAX_BATCHES_PER_MINUTE,
+        "proctor_rate_limited",
+        "Too many proctoring event batches sent. Rate limit exceeded.",
+    )
+
+
+def _check_answer_rate_limit(attempt_id: str) -> None:
+    _check_sliding_rate_limit(
+        _ANSWER_RATE_LIMIT_STORE,
+        attempt_id,
+        MAX_ANSWER_UPLOADS_PER_MINUTE,
+        "answer_upload_rate_limited",
+        "Too many answer uploads in a short period. Please wait a moment and try again.",
+    )
 
 
 def _require_application_access(
@@ -798,7 +1012,7 @@ def _merge_round3_state(supabase, attempt: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(attempt)
     merged["status"] = "completed"
     merged["completed_at"] = row.get("completed_at") or attempt.get("completed_at")
-    if merged.get("overall_score") is None:
+    if row.get("score") is not None:
         merged["overall_score"] = row.get("score")
     details = row.get("details") or {}
     proctoring = details.get("proctoring") or {}
@@ -809,90 +1023,222 @@ def _merge_round3_state(supabase, attempt: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def _get_attempt_or_404(attempt_id: str) -> Dict[str, Any]:
-    supabase = get_supabase()
+def _get_attempt_or_404(attempt_id: str, *, use_cache: bool = False) -> Dict[str, Any]:
+    if use_cache:
+        cached = _get_cached_attempt(attempt_id)
+        if cached is not None:
+            return cached
+
+    try:
+        supabase = get_supabase()
+    except Exception as exc:
+        logger.warning(json.dumps({
+            "event": "round3_attempt_lookup_failed",
+            "attempt_id": attempt_id,
+            "stage": "supabase_client",
+            "exception_type": type(exc).__name__,
+            "error": str(exc)[:300],
+        }))
+        raise _attempt_lookup_unavailable(
+            _AttemptLookupUnavailable("supabase_client", attempt_id, exc)
+        ) from exc
+
     # 0. Support for Round 2 Technical Assessment proctoring attempts (prefixed with 'tech_')
     if attempt_id.startswith("tech_"):
         app_id = attempt_id[5:]
         try:
-            app_res = supabase.table("applications").select("id, candidate_id, current_stage, decision_status").eq("id", app_id).limit(1).execute()
-            if app_res.data:
-                app_row = app_res.data[0]
-                r2_res = supabase.table("application_rounds").select("*").eq("application_id", app_id).eq("round_number", 2).limit(1).execute()
-                r2_data = r2_res.data[0] if r2_res.data else {}
-                details = r2_data.get("details") or {}
-                is_done = bool(r2_data.get("completed_at")) or r2_data.get("round_status") in (
-                    "Completed",
-                    "Under Review",
-                    "Passed",
-                    "Failed",
-                )
-                return {
-                    "id": attempt_id,
-                    "application_id": app_id,
-                    "candidate_id": app_row.get("candidate_id"),
-                    "status": "completed" if is_done else "in_progress",
-                    "overall_score": r2_data.get("score"),
-                    "proctoring_risk_score": (details.get("proctoring") or {}).get("risk_score", 0),
-                    "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
-                    "details": details,
-                    # Already fetched parent row; reused by the access check so the
-                    # report does not repeat the same application query.
-                    "_app_row": app_row,
-                }
-        except Exception as tech_err:
-            logger.debug("Tech attempt lookup error: %s", tech_err)
-
-    # 1. Direct match by attempt id in hr_attempts
-    global _HR_ATTEMPTS_AVAILABLE
-    if _HR_ATTEMPTS_AVAILABLE is not False:
-        try:
-            res = supabase.table("hr_attempts").select("*").eq("id", attempt_id).limit(1).execute()
-            _HR_ATTEMPTS_AVAILABLE = True
-            rows = res.data or []
-            if rows:
-                return _merge_round3_state(supabase, rows[0])
-        except Exception:
-            _HR_ATTEMPTS_AVAILABLE = False
-
-    # 2. Match if attempt_id is an application_id in hr_attempts
-    if _HR_ATTEMPTS_AVAILABLE is not False:
-        try:
-            res_app = supabase.table("hr_attempts").select("*").eq("application_id", attempt_id).order("created_at", desc=True).limit(1).execute()
-            app_rows = res_app.data or []
-            if app_rows:
-                return _merge_round3_state(supabase, app_rows[0])
-        except Exception:
-            _HR_ATTEMPTS_AVAILABLE = False
-
-    # 3. Direct application lookup fallback (works even without hr_attempts table in Supabase)
-    try:
-        app_res = supabase.table("applications").select("id, candidate_id, current_stage, decision_status").eq("id", attempt_id).limit(1).execute()
-        if app_res.data:
-            app_row = app_res.data[0]
-            r3_res = supabase.table("application_rounds").select("*").eq("application_id", attempt_id).eq("round_number", 3).limit(1).execute()
-            r3_data = r3_res.data[0] if r3_res.data else {}
-            details = r3_data.get("details") or {}
-            is_done = bool(r3_data.get("completed_at")) or r3_data.get("round_status") in (
-                "Completed",
-                "Under Review",
-                "Passed",
-                "Failed",
+            app_rows = _lookup_with_retry(
+                attempt_id,
+                "tech_application",
+                lambda: (
+                    supabase.table("applications")
+                    .select("id, candidate_id, current_stage, decision_status")
+                    .eq("id", app_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                ),
             )
-            return {
-                "id": attempt_id,
-                "application_id": attempt_id,
-                "candidate_id": app_row.get("candidate_id"),
-                "status": "completed" if is_done else "in_progress",
-                "overall_score": r3_data.get("score"),
-                "proctoring_risk_score": (details.get("proctoring") or {}).get("risk_score", 0),
-                "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
-                "details": details,
-                "_app_row": app_row,
-            }
-    except Exception as app_lookup_err:
-        logger.debug("Application lookup fallback error: %s", app_lookup_err)
+        except _AttemptLookupUnavailable as exc:
+            raise _attempt_lookup_unavailable(exc) from exc
 
+        if not app_rows:
+            raise HTTPException(status_code=404, detail="HR Interview attempt not found.")
+
+        app_row = app_rows[0]
+        try:
+            r2_rows = _lookup_with_retry(
+                attempt_id,
+                "tech_round2",
+                lambda: (
+                    supabase.table("application_rounds")
+                    .select("*")
+                    .eq("application_id", app_id)
+                    .eq("round_number", 2)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                ),
+            )
+        except _AttemptLookupUnavailable as exc:
+            raise _attempt_lookup_unavailable(exc) from exc
+
+        r2_data = r2_rows[0] if r2_rows else {}
+        details = r2_data.get("details") or {}
+        is_done = bool(r2_data.get("completed_at")) or r2_data.get("round_status") in (
+            "Completed",
+            "Under Review",
+            "Passed",
+            "Failed",
+        )
+        resolved_tech = {
+            "id": attempt_id,
+            "application_id": app_id,
+            "candidate_id": app_row.get("candidate_id"),
+            "status": "completed" if is_done else "in_progress",
+            "overall_score": r2_data.get("score"),
+            "proctoring_risk_score": (details.get("proctoring") or {}).get("risk_score", 0),
+            "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
+            "details": details,
+            # Already fetched parent row; reused by the access check so the
+            # report does not repeat the same application query.
+            "_app_row": app_row,
+        }
+        if use_cache:
+            _set_cached_attempt(attempt_id, resolved_tech)
+        return resolved_tech
+
+    # 1. Direct match by attempt id in hr_attempts.
+    # 2. Match if attempt_id is an application_id in hr_attempts.
+    # Both are retried once. A transient failure is never cached process-wide.
+    transient_failure = False
+    missing_relation = False
+    lookups = (
+        (
+            "hr_attempts_by_id",
+            lambda: (
+                supabase.table("hr_attempts")
+                .select("*")
+                .eq("id", attempt_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            ),
+        ),
+        (
+            "hr_attempts_by_application",
+            lambda: (
+                supabase.table("hr_attempts")
+                .select("*")
+                .eq("application_id", attempt_id)
+                .order("created_at", desc=True)
+                .limit(10)
+                .execute()
+                .data
+                or []
+            ),
+        ),
+    )
+    for stage, query in lookups:
+        try:
+            rows = _lookup_with_retry(attempt_id, stage, query)
+        except _AttemptLookupUnavailable as exc:
+            if exc.missing_relation:
+                missing_relation = True
+            else:
+                transient_failure = True
+            continue
+        if rows:
+            chosen = _select_preferred_attempt_row(rows)
+            resolved_hr = _merge_round3_state(supabase, chosen)
+            if use_cache:
+                _set_cached_attempt(attempt_id, resolved_hr)
+            return resolved_hr
+
+    # A transient lookup failure means the attempt may exist even though we
+    # could not read it. Falling back to the application row here would return
+    # a different id and let a write target the wrong record.
+    if transient_failure:
+        raise _attempt_lookup_unavailable(
+            _AttemptLookupUnavailable(
+                "hr_attempts",
+                attempt_id,
+                RuntimeError("transient attempt lookup failure"),
+            )
+        )
+
+    # 3. Direct application lookup fallback (works when the optional
+    # hr_attempts table is not deployed). Only reachable after an authoritative
+    # "no rows" result or a confirmed missing relation.
+    try:
+        app_rows = _lookup_with_retry(
+            attempt_id,
+            "application_fallback",
+            lambda: (
+                supabase.table("applications")
+                .select("id, candidate_id, current_stage, decision_status")
+                .eq("id", attempt_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            ),
+        )
+    except _AttemptLookupUnavailable as exc:
+        raise _attempt_lookup_unavailable(exc) from exc
+
+    if app_rows:
+        app_row = app_rows[0]
+        try:
+            r3_rows = _lookup_with_retry(
+                attempt_id,
+                "round3_fallback",
+                lambda: (
+                    supabase.table("application_rounds")
+                    .select("*")
+                    .eq("application_id", attempt_id)
+                    .eq("round_number", 3)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                ),
+            )
+        except _AttemptLookupUnavailable as exc:
+            raise _attempt_lookup_unavailable(exc) from exc
+
+        r3_data = r3_rows[0] if r3_rows else {}
+        details = r3_data.get("details") or {}
+        is_done = bool(r3_data.get("completed_at")) or r3_data.get("round_status") in (
+            "Completed",
+            "Under Review",
+            "Passed",
+            "Failed",
+        )
+        resolved_fallback = {
+            "id": attempt_id,
+            "application_id": attempt_id,
+            "candidate_id": app_row.get("candidate_id"),
+            "status": "completed" if is_done else "in_progress",
+            "overall_score": r3_data.get("score"),
+            "proctoring_risk_score": (details.get("proctoring") or {}).get("risk_score", 0),
+            "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
+            "details": details,
+            "_app_row": app_row,
+        }
+        if use_cache:
+            _set_cached_attempt(attempt_id, resolved_fallback)
+        return resolved_fallback
+
+    if missing_relation:
+        logger.info(
+            "hr_attempts table is not deployed; application fallback found no "
+            "attempt for %s",
+            attempt_id,
+        )
     raise HTTPException(status_code=404, detail="HR Interview attempt not found.")
 
 
@@ -900,6 +1246,8 @@ def _require_attempt_access(
     attempt_id: str,
     user: Dict[str, Any],
     recruiter_ok: bool = True,
+    *,
+    use_cache: bool = False,
 ) -> Dict[str, Any]:
     """Validates authorization to access an attempt row.
 
@@ -908,7 +1256,7 @@ def _require_attempt_access(
     attempt id *is* the application id and therefore has no candidate_id of
     its own.
     """
-    attempt = _get_attempt_or_404(attempt_id)
+    attempt = _get_attempt_or_404(attempt_id, use_cache=use_cache) if use_cache else _get_attempt_or_404(attempt_id)
     app_id = str(attempt.get("application_id") or "")
     user_id = str(user.get("user_id") or user.get("id") or "")
     user_role = str(user.get("role") or "candidate").lower()
@@ -950,6 +1298,73 @@ def _require_attempt_access(
         )
 
     return attempt
+
+
+def _find_latest_hr_attempt(
+    supabase: Any, application_id: str
+) -> Optional[Dict[str, Any]]:
+    """Returns the newest attempt row for an application, regardless of status."""
+    try:
+        rows = (
+            supabase.table("hr_attempts")
+            .select("*")
+            .eq("application_id", application_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.debug("Could not read the latest HR attempt for %s: %s", application_id, exc)
+        return None
+    return rows[0] if rows else None
+
+
+def _find_active_hr_attempt(
+    supabase: Any, application_id: str
+) -> Optional[Dict[str, Any]]:
+    """Returns the current in_progress attempt, if one exists."""
+    try:
+        rows = (
+            supabase.table("hr_attempts")
+            .select("*")
+            .eq("application_id", application_id)
+            .eq("status", "in_progress")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        ).data or []
+    except Exception:
+        return None
+    if rows and str(rows[0].get("status") or "") == "in_progress":
+        return rows[0]
+    return None
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """True when the database rejected an insert for a unique constraint."""
+    code = str(getattr(exc, "code", "") or "")
+    text = str(exc).lower()
+    return (
+        code == "23505"
+        or "23505" in text
+        or "duplicate key" in text
+        or "unique constraint" in text
+    )
+
+
+def _round3_reconducted_after_attempt(
+    details: Dict[str, Any], attempt: Dict[str, Any]
+) -> bool:
+    """Whether a recruiter reconducted after the attempt was disqualified."""
+    reconducted_at = _parse_iso_utc((details or {}).get("reconducted_at"))
+    if reconducted_at is None:
+        return False
+    disqualified_at = _parse_iso_utc(
+        attempt.get("completed_at")
+        or attempt.get("updated_at")
+        or attempt.get("started_at")
+    )
+    return disqualified_at is None or reconducted_at >= disqualified_at
 
 
 @router.post("/applications/{application_id}/start")
@@ -999,6 +1414,14 @@ def start_or_get_hr_attempt(
         or r3_rows[0].get("round_status") in {"Completed", "Under Review", "Passed", "Failed"}
     ):
         details = r3_rows[0].get("details") or {}
+        latest_attempt = _find_latest_hr_attempt(supabase, application_id)
+        if latest_attempt:
+            _backfill_hr_answers(
+                supabase,
+                str(latest_attempt.get("id") or application_id),
+                application_id,
+                details,
+            )
         return {
             "id": application_id,
             "application_id": application_id,
@@ -1009,13 +1432,67 @@ def start_or_get_hr_attempt(
             "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
         }
 
+    # Persist the served-question snapshot on the Round 3 row before the
+    # attempt can accept answers. Signature verification and submission both
+    # read this snapshot, so a bank change cannot alter an active attempt.
+    round_details = dict((r3_rows[0].get("details") or {}) if r3_rows else {})
+    round_details.setdefault("answers", {})
+    round_details["started_at"] = round_details.get("started_at") or now_str
+    round_details.setdefault("proctoring_risk_score", 0)
+    round_details.setdefault("proctoring_severity", "SAFE")
+
+    # A disqualified round is terminal for the candidate. Only a recruiter
+    # reconduct recorded after the disqualification can reopen it. The normal
+    # reconduct path changes every attempt to abandoned, so this timestamp
+    # comparison is the safety net when that status write did not succeed.
+    latest_attempt = _find_latest_hr_attempt(supabase, application_id)
+    if latest_attempt and str(latest_attempt.get("status") or "") == "disqualified":
+        if not _round3_reconducted_after_attempt(round_details, latest_attempt):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This interview was disqualified. A recruiter must reconduct "
+                    "Round 3 before a new attempt can be started."
+                ),
+            )
+
+    _served_questions, round_details = _ensure_round3_question_set(
+        supabase, application_id, round_details
+    )
     try:
-        res = supabase.table("hr_attempts").select("*").eq("application_id", application_id).order("created_at", desc=True).limit(1).execute()
-        rows = res.data or []
-        if rows:
-            return rows[0]
-    except Exception:
-        pass
+        if r3_rows:
+            supabase.table("application_rounds").update({
+                "round_status": "In Progress",
+                "pass_mark": ROUND3_PASS_MARK,
+                "started_at": round_details["started_at"],
+                "details": round_details,
+            }).eq("application_id", application_id).eq("round_number", 3).execute()
+        else:
+            supabase.table("application_rounds").insert({
+                "application_id": application_id,
+                "round_number": 3,
+                "round_type": "HR Interview",
+                "round_status": "In Progress",
+                "pass_mark": ROUND3_PASS_MARK,
+                "started_at": round_details["started_at"],
+                "details": round_details,
+            }).execute()
+    except Exception as round_exc:
+        logger.warning("Could not initialize round 3 in application_rounds: %s", round_exc)
+
+    existing_attempt = _find_active_hr_attempt(supabase, application_id)
+    if existing_attempt:
+        existing_attempt_id = str(existing_attempt.get("id") or application_id)
+        _invalidate_attempt_lookup_cache(
+            existing_attempt_id, application_id
+        )
+        _backfill_hr_answers(
+            supabase,
+            existing_attempt_id,
+            application_id,
+            round_details,
+        )
+        return existing_attempt
 
     new_attempt = {
         "application_id": application_id,
@@ -1027,41 +1504,33 @@ def start_or_get_hr_attempt(
     try:
         inserted = supabase.table("hr_attempts").insert(new_attempt).execute()
         if inserted.data:
+            _invalidate_attempt_lookup_cache(
+                str(inserted.data[0].get("id") or ""), application_id
+            )
             return inserted.data[0]
     except Exception as exc:
+        if _is_unique_violation(exc):
+            # Two /start requests can both miss the initial lookup. The partial
+            # unique index lets one insert win; the loser must return the winner
+            # instead of creating a second session or falling back to the
+            # application id.
+            existing_attempt = _find_active_hr_attempt(supabase, application_id)
+            if existing_attempt:
+                _invalidate_attempt_lookup_cache(
+                    str(existing_attempt.get("id") or ""), application_id
+                )
+                return existing_attempt
+            logger.error(
+                "Unique conflict while starting HR attempt for %s but no "
+                "in_progress row could be read back: %s",
+                application_id,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not start the interview session. Please retry.",
+            ) from exc
         logger.info("hr_attempts table not found in schema cache, using application_rounds: %s", exc)
-
-    # Fallback: update the existing Round 3 row without clobbering its details.
-    try:
-        if r3_rows:
-            details = dict(r3_rows[0].get("details") or {})
-            details.setdefault("answers", {})
-            details["started_at"] = details.get("started_at") or now_str
-            details.setdefault("proctoring_risk_score", 0)
-            details.setdefault("proctoring_severity", "SAFE")
-            supabase.table("application_rounds").update({
-                "round_status": "In Progress",
-                "pass_mark": ROUND3_PASS_MARK,
-                "started_at": now_str,
-                "details": details,
-            }).eq("application_id", application_id).eq("round_number", 3).execute()
-        else:
-            supabase.table("application_rounds").insert({
-                "application_id": application_id,
-                "round_number": 3,
-                "round_type": "HR Interview",
-                "round_status": "In Progress",
-                "pass_mark": ROUND3_PASS_MARK,
-                "started_at": now_str,
-                "details": {
-                    "started_at": now_str,
-                    "answers": {},
-                    "proctoring_risk_score": 0,
-                    "proctoring_severity": "SAFE",
-                },
-            }).execute()
-    except Exception as round_exc:
-        logger.warning("Could not initialize round 3 in application_rounds: %s", round_exc)
 
     return {
         "id": application_id,
@@ -1070,6 +1539,7 @@ def start_or_get_hr_attempt(
         "started_at": now_str,
         "proctoring_risk_score": 0,
         "proctoring_severity": "SAFE",
+        "served_questions": _served_questions,
     }
 
 
@@ -1107,6 +1577,7 @@ def load_round3_questions(
     supabase: Any,
     application_id: Optional[str],
     role_id: Optional[str] = None,
+    exclude_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Loads a candidate's question set from the approved DB bank or the
     built-in one.
@@ -1138,7 +1609,61 @@ def load_round3_questions(
         application_id=application_id,
         job_role_id=job_role_id,
         db_rows=db_rows,
+        exclude_ids=exclude_ids,
     )
+
+
+def _ensure_round3_question_set(
+    supabase: Any,
+    application_id: Optional[str],
+    details: Optional[Dict[str, Any]] = None,
+) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Returns the question set already saved for this attempt, drawing once.
+
+    The draw is written into the Round 3 ``details`` payload at attempt start.
+    Re-reading it afterwards keeps an in-progress attempt stable even if the
+    question bank changes, and lets a reconduct exclude every prior question.
+    """
+    cleaned = dict(details or {})
+    saved = cleaned.get("served_questions")
+    if isinstance(saved, list) and saved:
+        return saved, cleaned
+
+    excluded = cleaned.get("excluded_question_ids") or []
+    served = load_round3_questions(
+        supabase,
+        application_id,
+        exclude_ids=excluded if isinstance(excluded, list) else [],
+    )
+    cleaned["served_questions"] = served
+    cleaned["served_questions_saved_at"] = datetime.now(timezone.utc).isoformat()
+    return served, cleaned
+
+
+def _load_saved_round3_question_set(
+    supabase: Any,
+    application_id: Optional[str],
+) -> Optional[List[Dict[str, Any]]]:
+    """Reads the question snapshot saved when the attempt started, if any."""
+    if supabase is None or not application_id:
+        return None
+    try:
+        rows = (
+            supabase.table("application_rounds")
+            .select("details")
+            .eq("application_id", application_id)
+            .eq("round_number", 3)
+            .limit(1)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.warning("Could not read the saved Round 3 question set: %s", exc)
+        return None
+    details = rows[0].get("details") if rows else None
+    saved = details.get("served_questions") if isinstance(details, dict) else None
+    if isinstance(saved, list) and saved:
+        return saved
+    return None
 
 
 @router.get("/questions")
@@ -1150,8 +1675,9 @@ def get_hr_questions(
     """Returns the six questions this candidate is asked.
 
     One practice question plus five scored ones (intro, behavioral, situational,
-    culture, goals). The scored set is drawn once per job role from the approved
-    bank so every applicant to the same role is compared on the same questions.
+    culture, goals). The scored set is drawn once per application from the
+    approved bank, so candidates for the same role get different questions
+    while a single application keeps a stable set.
     """
     job_role_id: Optional[str] = None
     if role_id:
@@ -1166,6 +1692,11 @@ def get_hr_questions(
         supabase = get_supabase()
     except Exception as exc:
         logger.warning("Supabase unavailable for hr_questions, using built-in bank: %s", exc)
+
+    # An in-progress attempt must keep the set it started with.
+    saved = _load_saved_round3_question_set(supabase, application_id)
+    if saved:
+        return saved
 
     return load_round3_questions(supabase, application_id, role_id=job_role_id)
 
@@ -1226,6 +1757,7 @@ def transcribe_spoken_audio(
     mime_type: str,
     *,
     timeout: float = 60.0,
+    max_attempts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Audio -> verbatim transcript using the dedicated STT provider.
 
@@ -1262,7 +1794,12 @@ def transcribe_spoken_audio(
         }
 
     try:
-        result = transcribe_audio(audio_bytes, mime_type, timeout=timeout)
+        result = transcribe_audio(
+            audio_bytes,
+            mime_type,
+            timeout=timeout,
+            max_attempts=max_attempts,
+        )
     except STTError as exc:
         logger.warning("Round 3 transcription failed: %s", exc)
         return {
@@ -1302,6 +1839,23 @@ def transcribe_spoken_audio(
         }
     )
     return data
+
+
+def _round3_stt_budget(
+    settings: Any = None, *, max_attempts: Optional[int] = None
+) -> Tuple[float, int]:
+    """Shared Round 3 STT timeout/attempt budget from settings.
+
+    Practice, calibration and scored answers must stay inside one bounded
+    budget so an STT outage cannot hold an interactive request open for the
+    provider's default retry window.
+    """
+    settings = settings if settings is not None else get_settings()
+    timeout = max(0.25, float(getattr(settings, "round3_stt_timeout_seconds", 12.0)))
+    attempts = max(1, int(getattr(settings, "round3_stt_max_attempts", 2)))
+    if max_attempts is not None:
+        attempts = max(1, min(attempts, int(max_attempts)))
+    return timeout, attempts
 
 
 def _count_matched_words(expected_sentence: str, transcript: str) -> int:
@@ -1365,7 +1919,13 @@ async def verify_audio_calibration(
             message="No audio signal detected from your microphone. Please check your mic connection and unmute.",
         )
 
-    stt = transcribe_spoken_audio(audio_bytes, content_type, timeout=45.0)
+    stt_timeout, stt_attempts = _round3_stt_budget()
+    stt = transcribe_spoken_audio(
+        audio_bytes,
+        content_type,
+        timeout=stt_timeout,
+        max_attempts=stt_attempts,
+    )
     if stt["status"] != "ok":
         # Fail closed: if the grader cannot transcribe now, it will not be able
         # to score the interview either, so do not let the candidate proceed.
@@ -1418,6 +1978,140 @@ async def verify_audio_calibration(
     )
 
 
+_PROCTOR_MIN_VALID_YEAR = 2020
+_PROCTOR_FUTURE_SKEW_SECONDS = 300
+_PROCTOR_PAST_SKEW_SECONDS = 60
+
+
+def _parse_iso_utc(value: Any) -> Optional[datetime]:
+    """Parses an ISO timestamp, normalizing it to UTC. Returns None if invalid."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _sanitize_proctor_timestamp(
+    raw_timestamp: Any,
+    *,
+    now: datetime,
+    attempt_started_at: Any = None,
+) -> Tuple[str, bool]:
+    """Returns a trusted timestamp and whether the client value was rejected.
+
+    Client clocks are untrusted. The old rule engine emitted 1970 timestamps
+    when it accidentally fed a monotonic clock into ``Date``; those records
+    cannot be ordered or deduped. Invalid, pre-session or far-future values are
+    replaced with the server receipt time and flagged for audit.
+    """
+    parsed = _parse_iso_utc(raw_timestamp)
+    if parsed is None or parsed.year < _PROCTOR_MIN_VALID_YEAR:
+        return now.isoformat(), True
+    if parsed > now + timedelta(seconds=_PROCTOR_FUTURE_SKEW_SECONDS):
+        return now.isoformat(), True
+    started = _parse_iso_utc(attempt_started_at)
+    if started and parsed < started - timedelta(seconds=_PROCTOR_PAST_SKEW_SECONDS):
+        return now.isoformat(), True
+    return parsed.isoformat(), False
+
+
+def _mark_proctoring_evidence_incomplete(attempt_id: str, reason: str) -> bool:
+    """Best-effort durable marker that telemetry may be missing for an attempt.
+
+    The marker lives at the top level of ``application_rounds.details`` because
+    final submission replaces ``details["proctoring"]`` with a fresh summary.
+    """
+    try:
+        supabase = get_supabase()
+    except Exception as exc:
+        logger.warning("Could not open Supabase to mark evidence gap for %s: %s", attempt_id, exc)
+        return False
+
+    application_id = attempt_id
+    try:
+        rows = (
+            supabase.table("hr_attempts")
+            .select("application_id")
+            .eq("id", attempt_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if rows and rows[0].get("application_id"):
+            application_id = str(rows[0]["application_id"])
+    except Exception as exc:
+        # The same outage that broke the lookup may also block this read. Fall
+        # back to the legacy attempt id (which is the application id).
+        logger.warning("Could not resolve application for evidence gap %s: %s", attempt_id, exc)
+
+    try:
+        rows = (
+            supabase.table("application_rounds")
+            .select("details")
+            .eq("application_id", application_id)
+            .eq("round_number", 3)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if not rows:
+            return False
+        details = dict(rows[0].get("details") or {})
+        details["proctoring_evidence_incomplete"] = True
+        gap = details.get("proctoring_evidence_gap")
+        if not isinstance(gap, dict):
+            gap = {}
+        gap.update({
+            "attempt_id": attempt_id,
+            "reason": str(reason)[:500],
+            "detected_at": datetime.now(timezone.utc).isoformat(),
+        })
+        details["proctoring_evidence_gap"] = gap
+        (
+            supabase.table("application_rounds")
+            .update({"details": details})
+            .eq("application_id", application_id)
+            .eq("round_number", 3)
+            .execute()
+        )
+        logger.warning(json.dumps({
+            "event": "proctoring_evidence_incomplete",
+            "attempt_id": attempt_id,
+            "application_id": application_id,
+            "reason": str(reason)[:300],
+        }))
+        return True
+    except Exception as exc:
+        logger.warning("Could not mark proctoring evidence incomplete for %s: %s", attempt_id, exc)
+        return False
+
+
+@router.get("/attempts/{attempt_id}/status")
+def get_hr_attempt_status(
+    attempt_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Authoritative status check for an attempt (bypasses lookup cache)."""
+    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=True)
+    attempt_status = str(attempt.get("status") or "in_progress")
+    return {
+        "attempt_id": str(attempt.get("id") or attempt_id),
+        "application_id": str(attempt.get("application_id") or ""),
+        "status": attempt_status,
+        "terminal": attempt_status != "in_progress",
+    }
+
+
 @router.post("/attempts/{attempt_id}/events")
 def ingest_proctoring_events(
     attempt_id: str,
@@ -1433,7 +2127,17 @@ def ingest_proctoring_events(
     4. Structured JSON logging is emitted.
     """
     _check_rate_limit(attempt_id)
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    try:
+        attempt = _require_attempt_access(
+            attempt_id, user, recruiter_ok=False, use_cache=True
+        )
+    except TypeError:
+        # Support test doubles that patch _require_attempt_access with a 3-arg signature.
+        attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            _mark_proctoring_evidence_incomplete(attempt_id, str(exc.detail))
+        raise
     real_attempt_id = str(attempt["id"])
 
     # Reject events for attempts that are not in_progress
@@ -1450,25 +2154,44 @@ def ingest_proctoring_events(
         )
 
     supabase = get_supabase()
-    now_str = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_str = now_dt.isoformat()
     rows_to_insert = []
     types_count: Dict[str, int] = {}
 
     for item in payload.events:
         event_type = item.event_type.strip().upper()
+        kind = (item.kind or "violation").strip().lower()
         types_count[event_type] = types_count.get(event_type, 0) + 1
+
+        server_severity = derive_event_severity(event_type, kind)
+        timestamp, timestamp_rejected = _sanitize_proctor_timestamp(
+            item.started_at,
+            now=now_dt,
+            attempt_started_at=attempt.get("started_at"),
+        )
+        metadata = dict(item.meta or {})
+        if item.is_update:
+            metadata["is_update"] = True
+        if timestamp_rejected:
+            metadata["client_timestamp_rejected"] = True
+            if item.started_at:
+                metadata["client_timestamp"] = str(item.started_at)[:120]
+        client_severity = str(item.severity or "").strip().upper()
+        if client_severity and client_severity != server_severity:
+            metadata["client_severity"] = client_severity
 
         rows_to_insert.append({
             "attempt_id": real_attempt_id,
             "question_id": item.question_id,
             "event_type": event_type,
-            "severity": item.severity,
+            "severity": server_severity,
             "duration_seconds": item.duration_seconds,
             "confidence": item.confidence,
-            "kind": item.kind,
-            "timestamp": item.started_at or now_str,
+            "kind": kind,
+            "timestamp": timestamp,
             "offset_seconds": item.offset_seconds,
-            "metadata": item.meta or {},
+            "metadata": metadata,
             "snapshot_storage_path": item.snapshot_path,
         })
 
@@ -1491,6 +2214,11 @@ def ingest_proctoring_events(
                 len(rows_to_insert),
                 event_round,
                 app_id,
+            )
+        else:
+            _mark_proctoring_evidence_incomplete(
+                attempt_id,
+                "proctoring event persistence failed",
             )
 
     # Structured JSON logging for monitoring and audit
@@ -1517,7 +2245,17 @@ async def get_snapshot_upload_url(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Generates a secure upload location for a proctoring evidence frame."""
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    try:
+        try:
+            attempt = _require_attempt_access(
+                attempt_id, user, recruiter_ok=False, use_cache=True
+            )
+        except TypeError:
+            attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            _mark_proctoring_evidence_incomplete(attempt_id, str(exc.detail))
+        raise
     if attempt.get("status") != "in_progress":
         raise HTTPException(status_code=409, detail="This interview attempt is no longer active.")
     real_attempt_id = str(attempt["id"])
@@ -1540,7 +2278,17 @@ async def direct_upload_snapshot(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Fallback endpoint: directly stores a webcam evidence snapshot if direct client upload is unavailable."""
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    try:
+        try:
+            attempt = _require_attempt_access(
+                attempt_id, user, recruiter_ok=False, use_cache=True
+            )
+        except TypeError:
+            attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            _mark_proctoring_evidence_incomplete(attempt_id, str(exc.detail))
+        raise
     if attempt.get("status") != "in_progress":
         raise HTTPException(status_code=409, detail="This interview attempt is no longer active.")
     real_attempt_id = str(attempt["id"])
@@ -1556,7 +2304,13 @@ async def direct_upload_snapshot(
     clean_event = "".join(c for c in event_type if c.isalnum() or c in ("_", "-"))
     storage_path = f"{real_attempt_id}/snapshots/{clean_event}_{timestamp}.jpg"
 
-    actual_path = upload_snapshot(storage_path, content, content_type=file.content_type or "image/jpeg")
+    try:
+        actual_path = upload_snapshot(storage_path, content, content_type=file.content_type or "image/jpeg")
+    except Exception as exc:
+        _mark_proctoring_evidence_incomplete(
+            real_attempt_id, f"snapshot upload failed: {type(exc).__name__}"
+        )
+        raise
 
     # Record in media table
     try:
@@ -1771,8 +2525,10 @@ async def get_attempt_proctoring_report(
                 a_item = dict(ans)
                 q_id = a_item.get("question_id")
                 matched_q = ALL_HR_QUESTIONS_FLAT.get(q_id) or next((q for q in STANDARD_HR_QUESTIONS if q["id"] == q_id), None)
-                a_item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
-                a_item["question_category"] = matched_q["category"] if matched_q else "behavioral"
+                if not a_item.get("question_prompt"):
+                    a_item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
+                if not a_item.get("question_category"):
+                    a_item["question_category"] = matched_q["category"] if matched_q else "behavioral"
                 decorated_answers.append(a_item)
         else:
             try:
@@ -1781,8 +2537,10 @@ async def get_attempt_proctoring_report(
                     a_item = dict(ans)
                     q_id = ans.get("question_id")
                     matched_q = ALL_HR_QUESTIONS_FLAT.get(q_id) or next((q for q in STANDARD_HR_QUESTIONS if q["id"] == q_id), None)
-                    a_item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
-                    a_item["question_category"] = matched_q["category"] if matched_q else "behavioral"
+                    if not a_item.get("question_prompt"):
+                        a_item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
+                    if not a_item.get("question_category"):
+                        a_item["question_category"] = matched_q["category"] if matched_q else "behavioral"
                     decorated_answers.append(a_item)
             except Exception as exc:
                 logger.warning("Could not fetch candidate answers from hr_answers: %s", exc)
@@ -1824,9 +2582,9 @@ async def get_attempt_proctoring_report(
             _path = _a.get("audio_storage_path")
             _a["audio_url"] = _audio_urls.get(_path) if _path else None
 
-    overall_score = attempt.get("overall_score")
+    overall_score = round_row.get("score")
     if overall_score is None:
-        overall_score = round_row.get("score")
+        overall_score = attempt.get("overall_score")
     if overall_score is None and not is_technical_attempt:
         overall_score = round_details.get("overall_score") or round_details.get("score")
 
@@ -1851,7 +2609,9 @@ async def get_attempt_proctoring_report(
         }
         ai_recommendation = derive_round3_recommendation(overall_score, answers_by_qid)
 
-    return {
+    evidence_incomplete = bool(round_details.get("proctoring_evidence_incomplete"))
+    evidence_gap = round_details.get("proctoring_evidence_gap")
+    report = {
         "attempt_id": attempt["id"],
         "overall_score": overall_score,
         "pass_mark": pass_mark,
@@ -1859,17 +2619,29 @@ async def get_attempt_proctoring_report(
         "ai_recommendation": ai_recommendation,
         "proctoring_risk_score": risk_score,
         "proctoring_severity": severity,
+        "proctoring_evidence_incomplete": evidence_incomplete,
+        "proctoring_evidence_gap": evidence_gap,
         "total_flags": summary["total_flags"],
         "breakdown": summary["breakdown"],
         "precheck_data": attempt.get("precheck_data") or {},
         "events": decorated_events,
         "snapshots": stored_snapshots,
         "answers": decorated_answers,
+        "review_summary": {
+            "report_scope": "aggregate",
+            "risk_score": risk_score,
+            "severity": severity,
+            "total_flags": summary["total_flags"],
+            "events_count": len(decorated_events),
+            "answers_count": len(decorated_answers),
+            "breakdown": summary["breakdown"],
+        },
         "disclaimer": (
             "Flags are automated and may be wrong; low light, glasses, and camera angle affect results. "
             "Proctoring signals are informational - review before acting."
         ),
     }
+    return _strip_candidate_identity(report)
 
 
 CATEGORY_RUBRICS: Dict[str, str] = {
@@ -2073,6 +2845,9 @@ def evaluate_hr_answer_transcript(
     category: str,
     duration_sec: float = 60.0,
     api_key: Optional[str] = None,
+    *,
+    timeout: float = 30.0,
+    max_models: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluates a text transcript for Round 3 (used by evaluation harness and testing)."""
     settings = get_settings()
@@ -2146,6 +2921,8 @@ Scoring Scale (convert rubric level to 0-100 dimension score):
 Return valid JSON adhering to SpokenHREvaluationOutput."""
 
         unique_models = settings.gemini_model_list
+        if max_models is not None and int(max_models) > 0:
+            unique_models = unique_models[: int(max_models)]
 
         result = call_llm(
             prompt=prompt,
@@ -2155,6 +2932,10 @@ Return valid JSON adhering to SpokenHREvaluationOutput."""
             purpose="round3_hr_evaluation",
             prompt_version=ROUND3_PROMPT_VERSION,
             api_key=key,
+            # Candidate-facing latency budget: one pass over the model chain.
+            # The caller passes the time left in the answer deadline.
+            timeout=max(0.25, float(timeout)),
+            max_retry_passes=1,
         )
         parsed = result.to_dict()
         if not isinstance(parsed, dict):
@@ -2171,6 +2952,74 @@ Return valid JSON adhering to SpokenHREvaluationOutput."""
             "AI evaluation could not be completed. The recording was saved for recruiter review.",
             duration_sec=duration_sec,
         )
+
+
+# ---------------------------------------------------------------------------
+# Evaluator circuit breaker
+# ---------------------------------------------------------------------------
+#
+# A provider outage used to cost the full model budget on every answer. After
+# two consecutive exhausted evaluations the breaker opens: one short probe is
+# allowed, and every other answer is saved with its transcript for recruiter
+# review immediately. The state is process-local because it only protects this
+# worker from a known-bad upstream.
+_EVALUATOR_BREAKER_LOCK = threading.Lock()
+_EVALUATOR_BREAKER: Dict[str, Any] = {
+    "consecutive_failures": 0,
+    "opened_at": None,
+    "probe_used": False,
+}
+
+
+def _reset_evaluator_breaker() -> None:
+    """Resets breaker state. Used by tests and after a successful probe."""
+    with _EVALUATOR_BREAKER_LOCK:
+        _EVALUATOR_BREAKER["consecutive_failures"] = 0
+        _EVALUATOR_BREAKER["opened_at"] = None
+        _EVALUATOR_BREAKER["probe_used"] = False
+
+
+def _record_evaluator_success() -> None:
+    _reset_evaluator_breaker()
+
+
+def _record_evaluator_failure(settings: Any, *, probe: bool) -> None:
+    threshold = max(
+        1, int(getattr(settings, "round3_evaluator_breaker_failures", 2))
+    )
+    with _EVALUATOR_BREAKER_LOCK:
+        _EVALUATOR_BREAKER["consecutive_failures"] += 1
+        if _EVALUATOR_BREAKER["consecutive_failures"] >= threshold:
+            _EVALUATOR_BREAKER["opened_at"] = time.monotonic()
+            # A failed probe must wait for the cooldown. A normal failure that
+            # opens the breaker leaves one probe available immediately.
+            _EVALUATOR_BREAKER["probe_used"] = bool(probe)
+
+
+def _evaluator_breaker_mode(settings: Any) -> str:
+    """Returns ``normal``, ``probe`` or ``skip`` for the next evaluation."""
+    threshold = max(
+        1, int(getattr(settings, "round3_evaluator_breaker_failures", 2))
+    )
+    cooldown = max(
+        0.0,
+        float(getattr(settings, "round3_evaluator_breaker_cooldown_seconds", 60.0)),
+    )
+    now = time.monotonic()
+    with _EVALUATOR_BREAKER_LOCK:
+        if (
+            _EVALUATOR_BREAKER["consecutive_failures"] < threshold
+            or _EVALUATOR_BREAKER["opened_at"] is None
+        ):
+            return "normal"
+        if now - _EVALUATOR_BREAKER["opened_at"] >= cooldown:
+            _EVALUATOR_BREAKER["opened_at"] = now
+            _EVALUATOR_BREAKER["probe_used"] = True
+            return "probe"
+        if not _EVALUATOR_BREAKER["probe_used"]:
+            _EVALUATOR_BREAKER["probe_used"] = True
+            return "probe"
+        return "skip"
 
 
 def _evaluate_answer_with_ai(
@@ -2205,7 +3054,20 @@ def _evaluate_answer_with_ai(
             reason_code="too_short",
         )
 
-    stt = transcribe_spoken_audio(audio_bytes, mime_type)
+    # One deadline covers transcription and scoring. Each stage may only use
+    # the time that remains, so a provider outage cannot hold the request open
+    # for the sum of every stage's retry budget.
+    budget = max(1.0, float(getattr(settings, "round3_answer_budget_seconds", 60.0)))
+    deadline = time.monotonic() + budget
+    stt_timeout_setting, stt_max_attempts = _round3_stt_budget(settings)
+    remaining = max(0.25, deadline - time.monotonic())
+    stt_timeout = max(0.25, min(stt_timeout_setting, remaining / stt_max_attempts))
+    stt = transcribe_spoken_audio(
+        audio_bytes,
+        mime_type,
+        timeout=stt_timeout,
+        max_attempts=stt_max_attempts,
+    )
     effective_duration = float(stt.get("duration_sec") or duration_sec or 0.0)
     transcript_meta = {
         "source": "audio_stt",
@@ -2247,13 +3109,84 @@ def _evaluate_answer_with_ai(
             reason_code="insufficient_words",
         )
     else:
-        result = evaluate_hr_answer_transcript(
-            stt["transcript"],
-            question_prompt,
-            category,
-            duration_sec=effective_duration,
-            api_key=api_key,
-        )
+        breaker_mode = _evaluator_breaker_mode(settings)
+        if breaker_mode == "skip":
+            # The upstream evaluator is known-bad. Save the recording and the
+            # transcript immediately instead of paying the model budget again.
+            result = _make_hr_unavailable(
+                "AI evaluation is temporarily unavailable. The recording and "
+                "transcript were saved for recruiter review.",
+                duration_sec=effective_duration,
+                status="unavailable",
+                reason_code="evaluator_unavailable",
+            )
+        else:
+            is_probe = breaker_mode == "probe"
+            llm_timeout_setting = max(
+                0.25, float(getattr(settings, "round3_llm_timeout_seconds", 10.0))
+            )
+            if is_probe:
+                llm_timeout_setting = max(
+                    0.25,
+                    float(
+                        getattr(settings, "round3_evaluator_probe_timeout_seconds", 8.0)
+                    ),
+                )
+                max_models = 1
+            else:
+                max_models = max(
+                    1, int(getattr(settings, "round3_llm_max_models", 2))
+                )
+
+            def _evaluate_once() -> Dict[str, Any]:
+                remaining = max(0.25, deadline - time.monotonic())
+                return evaluate_hr_answer_transcript(
+                    stt["transcript"],
+                    question_prompt,
+                    category,
+                    duration_sec=effective_duration,
+                    api_key=api_key,
+                    timeout=min(llm_timeout_setting, remaining),
+                    max_models=max_models,
+                )
+
+            result = _evaluate_once()
+            # A transient evaluator failure gets bounded retries on the same
+            # transcript (default 1 retry). The recording is not re-uploaded or
+            # re-transcribed, so this stays bounded and cannot create a
+            # duplicate. A probe is intentionally a single cheap call.
+            max_llm_retries = (
+                0
+                if is_probe
+                else max(0, int(getattr(settings, "round3_llm_max_retries", 1)))
+            )
+            retries_left = max_llm_retries
+            while (
+                retries_left > 0
+                and result.get("evaluation_status") == "unavailable"
+                and str(result.get("reason_code") or "") == "evaluator_unavailable"
+                and (deadline - time.monotonic()) > 0.25
+            ):
+                logger.warning(
+                    "Round 3 evaluator unavailable for category %s; retrying the "
+                    "same transcript (%d retry left)",
+                    category,
+                    retries_left,
+                )
+                retries_left -= 1
+                retry = _evaluate_once()
+                if retry.get("evaluation_status") != "unavailable":
+                    result = retry
+                    break
+
+            if result.get("evaluation_status") == "completed":
+                _record_evaluator_success()
+            elif (
+                str(result.get("reason_code") or "") == "evaluator_unavailable"
+                and result.get("evaluation_status") == "unavailable"
+            ):
+                _record_evaluator_failure(settings, probe=is_probe)
+
         if result.get("evaluation_status") == "completed":
             review_reasons = list(result.get("review_reasons") or [])
             confidence = float(stt.get("confidence") or 0.0)
@@ -2269,12 +3202,271 @@ def _evaluate_answer_with_ai(
                 result["review_reasons"] = sorted(set(review_reasons))
 
     # Store the transcript even when scoring failed: the recruiter must always
-    # be able to read what the candidate actually said.
+    # be able to read what the candidate actually said. If speech was heard,
+    # the answer is audible even when the evaluator could not score it.
     result["transcript"] = stt.get("transcript") or ""
+    if stt.get("status") == "ok" and result["transcript"].strip():
+        result["audible"] = True
     result["transcript_meta"] = transcript_meta
     result.setdefault("reason_code", stt.get("reason_code") or "")
     result.setdefault("retryable", bool(stt.get("retryable")))
     return result
+
+
+_HR_ROW_ONLY_KEYS = frozenset({"id", "attempt_id", "created_at", "started_at"})
+_TEXT_ANSWER_FIELDS = frozenset(
+    {"transcript", "question_prompt", "question_category", "ai_reasoning"}
+)
+
+
+def _merge_answer_records(
+    full_answer: Optional[Dict[str, Any]],
+    table_row: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Merges a trimmed ``hr_answers`` row into its full details record.
+
+    The optional ``hr_answers`` table is authoritative for transcript, scores
+    and delivery metrics, but it does not store ``evaluation_status``,
+    ``question_category``, ``is_practice``, evidence or review flags. Those
+    live in ``application_rounds.details["answers"]`` and must survive the
+    merge; replacing the full record makes every scored answer look unscored.
+    """
+    if not isinstance(full_answer, dict):
+        # No details record: the table row is all there is.
+        merged = {}
+    elif _answer_is_pending(full_answer):
+        # A queued/leased record has no evaluation yet. Any existing table row
+        # is from a superseded recording and must not be merged over it.
+        return dict(full_answer)
+    else:
+        merged = dict(full_answer)
+    for key, value in (table_row or {}).items():
+        if key in _HR_ROW_ONLY_KEYS or value is None:
+            continue
+        if key in _TEXT_ANSWER_FIELDS and isinstance(value, str) and not value.strip():
+            continue
+        merged[key] = value
+    return merged
+
+
+def _enrich_answer_record(
+    answer: Dict[str, Any],
+    question: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Fills metadata that older answers may be missing from the served set."""
+    if not isinstance(answer, dict) or not isinstance(question, dict):
+        return answer
+    if not answer.get("question_id"):
+        answer["question_id"] = question.get("id")
+    if not answer.get("question_prompt"):
+        answer["question_prompt"] = question.get("prompt")
+    if not answer.get("question_category"):
+        answer["question_category"] = question.get("category")
+    if answer.get("is_practice") is None:
+        answer["is_practice"] = bool(
+            question.get("is_practice")
+            or str(question.get("category") or "").lower() == "practice"
+        )
+    return answer
+
+
+def _has_overall_score(answer: Dict[str, Any]) -> bool:
+    if not isinstance(answer, dict):
+        return False
+    scores = answer.get("scores")
+    if not isinstance(scores, dict):
+        return False
+    overall = scores.get("overall")
+    if overall is None or isinstance(overall, bool):
+        return False
+    try:
+        return math.isfinite(float(overall))
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_durable_audio_path(path: Any) -> bool:
+    """True when a recording was actually persisted to interview storage.
+
+    ``emergency/`` and ``practice/`` are client-visible fallback markers used
+    when storage upload failed; there is no retrievable recording behind them.
+    """
+    cleaned = str(path or "").strip()
+    return bool(cleaned) and not cleaned.startswith(("emergency/", "practice/"))
+
+
+_PRACTICE_QUESTION_IDS = frozenset({"q0", "q0_2", "q0_3", "practice_1"})
+
+
+def _looks_like_practice_question(
+    question_id: Any, answer: Optional[Dict[str, Any]] = None
+) -> bool:
+    if isinstance(answer, dict):
+        if answer.get("is_practice") is True:
+            return True
+        if str(answer.get("question_category") or "").strip().lower() == "practice":
+            return True
+        if str(answer.get("evaluation_status") or "").strip().lower() == "practice":
+            return True
+    qid = str(question_id or "").strip().lower()
+    return qid in _PRACTICE_QUESTION_IDS or qid.startswith("practice_")
+
+
+def _normalize_answer_record(
+    answer: Dict[str, Any],
+    question: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Returns a consistent candidate/report view of one stored answer.
+
+    Legacy records may be missing ``evaluation_status``, practice metadata or a
+    numeric overall score because the trimmed ``hr_answers`` table does not
+    store those fields. Normalize them once so retries, GET responses and final
+    submission agree about whether an answer is scored, practice, or reviewable.
+    """
+    if not isinstance(answer, dict):
+        return answer
+    record = dict(answer)
+    if isinstance(question, dict):
+        _enrich_answer_record(record, question)
+
+    is_practice = _looks_like_practice_question(
+        record.get("question_id") or (question or {}).get("id"),
+        record,
+    )
+    record["is_practice"] = bool(is_practice)
+    if is_practice and not record.get("question_category"):
+        record["question_category"] = "practice"
+
+    status = str(record.get("evaluation_status") or "").strip().lower()
+    if is_practice:
+        if not status:
+            if record.get("audible") is False:
+                record["evaluation_status"] = "no_speech"
+            elif str(record.get("transcript") or "").strip():
+                record["evaluation_status"] = "practice"
+        elif status == "completed":
+            # Practice answers are never scored. A generic completed status
+            # from an older deployment still means the mic check passed.
+            record["evaluation_status"] = "practice"
+    else:
+        if status == "completed" and not _has_overall_score(record):
+            if _is_durable_audio_path(record.get("audio_storage_path")):
+                # A recording was saved but no score was persisted. Keep it
+                # reviewable instead of asking for a re-record loop.
+                record["evaluation_status"] = MANUAL_REVIEW_STATUS
+                record["needs_human_review"] = True
+                record["retryable"] = False
+                reasons = list(record.get("review_reasons") or [])
+                if not reasons:
+                    reasons = ["evaluation_missing"]
+                record["review_reasons"] = reasons
+            else:
+                record["evaluation_status"] = "unavailable"
+                record["reason_code"] = record.get("reason_code") or "evaluator_unavailable"
+                record["retryable"] = True
+    return record
+
+
+def _load_attempt_answers(
+    supabase: Any,
+    attempt_id: str,
+    application_id: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """Loads the full answer records for one attempt.
+
+    ``application_rounds.details["answers"]`` holds the complete record while
+    ``hr_answers`` holds a trimmed row. Reading either one alone gives an
+    incomplete view, so both are merged here and callers share the result.
+    """
+    if details is None:
+        details = {}
+        try:
+            rows = (
+                supabase.table("application_rounds")
+                .select("details")
+                .eq("application_id", application_id)
+                .eq("round_number", 3)
+                .limit(1)
+                .execute()
+            ).data or []
+            if rows:
+                details = rows[0].get("details") or {}
+        except Exception as exc:
+            logger.warning(
+                "Could not fetch Round 3 details for %s: %s", application_id, exc
+            )
+    details = details if isinstance(details, dict) else {}
+
+    answers: Dict[str, Dict[str, Any]] = {}
+    stored_answers = details.get("answers")
+    if isinstance(stored_answers, dict):
+        for qid, answer in stored_answers.items():
+            if isinstance(answer, dict):
+                record = dict(answer)
+                record.setdefault("question_id", str(qid))
+                answers[str(qid)] = record
+
+    try:
+        rows = (
+            supabase.table("hr_answers")
+            .select("*")
+            .eq("attempt_id", attempt_id)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.warning("Could not fetch hr_answers rows for %s: %s", attempt_id, exc)
+        rows = []
+
+    served = details.get("served_questions")
+    if isinstance(served, list) and served:
+        served_ids: Optional[set] = {
+            str(q.get("id"))
+            for q in served
+            if isinstance(q, dict) and q.get("id")
+        }
+    elif details.get("reconducted_at") and not details.get("served_questions"):
+        # A reconduct clears served_questions/started_at until the new attempt
+        # starts. Do not resurrect rows from the archived attempt in that gap.
+        served_ids = set()
+    else:
+        served_ids = None
+
+    reconducted_at = _parse_iso_utc(details.get("reconducted_at"))
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        qid = str(row.get("question_id") or "")
+        if not qid:
+            continue
+        # ``hr_answers`` has no attempt-round column. When the optional
+        # hr_attempts table is missing the fallback attempt id is the
+        # application id, which can be reused across a recruiter reconduct.
+        # Never merge rows for questions outside this attempt's served set.
+        if served_ids is not None and qid not in served_ids:
+            continue
+        if reconducted_at is not None:
+            row_ts = _parse_iso_utc(row.get("submitted_at") or row.get("created_at"))
+            if row_ts is None or row_ts < reconducted_at:
+                # Rows written before the latest reconduct belong to the
+                # archived attempt even if their id was reused.
+                continue
+        answers[qid] = _merge_answer_records(answers.get(qid), row)
+
+    questions_by_id = (
+        {
+            str(q.get("id") or ""): q
+            for q in served
+            if isinstance(q, dict) and q.get("id")
+        }
+        if isinstance(served, list)
+        else {}
+    )
+    for qid, answer in list(answers.items()):
+        answers[qid] = _normalize_answer_record(
+            answer, questions_by_id.get(qid)
+        )
+    return details, answers
 
 
 def _find_stored_answer(
@@ -2283,295 +3475,428 @@ def _find_stored_answer(
     application_id: str,
     question_id: str,
 ) -> Optional[Dict[str, Any]]:
-    """Returns an already-recorded answer row for this attempt/question, if any."""
-    try:
-        rows = (
-            supabase.table("hr_answers")
-            .select("*")
-            .eq("attempt_id", attempt_id)
-            .eq("question_id", question_id)
-            .limit(1)
-            .execute()
-        ).data
-        if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("audio_storage_path"):
-            return rows[0]
-    except Exception:
-        pass
+    """Returns an already-recorded answer for this attempt/question, if any.
 
+    The returned record is merged with the full details answer so metadata the
+    optional ``hr_answers`` table does not store is still available.
+    """
     try:
-        rows = (
-            supabase.table("application_rounds")
-            .select("details")
-            .eq("application_id", application_id)
-            .eq("round_number", 3)
-            .limit(1)
-            .execute()
-        ).data
-        details = (rows[0].get("details") or {}) if isinstance(rows, list) and rows else {}
-        answer_map = details.get("answers") if isinstance(details, dict) else {}
-        answer = (answer_map or {}).get(question_id) if isinstance(answer_map, dict) else None
-        if isinstance(answer, dict) and answer.get("audio_storage_path"):
-            return answer
+        _details, answers = _load_attempt_answers(
+            supabase, attempt_id, application_id
+        )
     except Exception:
-        pass
+        return None
+    answer = answers.get(str(question_id))
+    if isinstance(answer, dict) and answer.get("audio_storage_path"):
+        return answer
     return None
 
 
+MANUAL_REVIEW_STATUS = "manual_review"
+# New answers are durably stored as ``received`` and picked up by the
+# background worker. The old synchronous path used ``processing`` as a crash
+# marker; both values are treated as pending work by the queue.
+ACCEPTED_ANSWER_STATUS = "received"
+PROCESSING_ANSWER_STATUS = "processing"
+PENDING_ANSWER_STATUSES = frozenset(
+    {ACCEPTED_ANSWER_STATUS, PROCESSING_ANSWER_STATUS}
+)
+
+# A server-side evaluation failure is not something the candidate can fix by
+# recording again. The recording is kept and a recruiter reviews it.
+_MANUAL_REVIEW_REASON_CODES = frozenset(
+    {
+        "stt_unavailable",
+        "evaluator_unavailable",
+        "ai_unavailable",
+        "not_configured",
+    }
+)
+
 def _answer_is_final(answer: Dict[str, Any]) -> bool:
-    """True once an answer was successfully transcribed and scored."""
+    """True once an answer was successfully transcribed and evaluated.
+
+    A stored ``evaluation_status`` is authoritative when present. The optional
+    ``hr_answers`` table does not have that column, so a transcript plus a
+    numeric overall score is accepted as the equivalent proof.
+    """
+    if not isinstance(answer, dict):
+        return False
     if not str(answer.get("transcript") or "").strip():
         return False
-    return str(answer.get("evaluation_status") or "").lower() == "completed"
+
+    status = str(answer.get("evaluation_status") or "").strip().lower()
+    if status:
+        return status == "completed"
+
+    scores = answer.get("scores")
+    if not isinstance(scores, dict):
+        return False
+    overall = scores.get("overall")
+    if overall is None or isinstance(overall, bool):
+        return False
+    try:
+        float(overall)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
-def _stored_answer_response(answer: Dict[str, Any]) -> Dict[str, Any]:
-    path = answer.get("audio_storage_path")
+def _answer_is_pending(answer: Dict[str, Any]) -> bool:
+    """True while an answer is durably queued or leased for evaluation."""
+    if not isinstance(answer, dict):
+        return False
+    status = str(answer.get("evaluation_status") or "").strip().lower()
+    return status in PENDING_ANSWER_STATUSES
+
+
+def _answer_is_terminal(answer: Dict[str, Any]) -> bool:
+    """True once the background evaluator has nothing left to do for an answer."""
+    if not isinstance(answer, dict):
+        return False
+    return not _answer_is_pending(answer)
+
+
+def _answer_needs_manual_review(answer: Dict[str, Any]) -> bool:
+    """True when a saved recording is reviewable but cannot be auto-scored.
+
+    Only server-side failures qualify. Silence, short clips and low word counts
+    remain re-recordable because the candidate can fix those. An emergency
+    storage path means the upload never reached storage, so there is nothing
+    for a recruiter to review.
+    """
+    if not isinstance(answer, dict):
+        return False
+    if answer.get("is_practice"):
+        return False
+    if str(answer.get("question_category") or "").lower() == "practice":
+        return False
+
+    path = str(answer.get("audio_storage_path") or "").strip()
+    if not _is_durable_audio_path(path):
+        return False
+
+    status = str(answer.get("evaluation_status") or "").strip().lower()
+    if status == MANUAL_REVIEW_STATUS:
+        return True
+    if status != "unavailable":
+        return False
+
+    reason = str(answer.get("reason_code") or "").strip().lower()
+    return reason in _MANUAL_REVIEW_REASON_CODES
+
+
+def _stored_answer_is_final(answer: Dict[str, Any], *, is_practice: bool) -> bool:
+    """True when a retry may safely return the stored answer.
+
+    Scored answers use the normal completed/score proof. A reviewable
+    server-side failure is also final for retry purposes: re-sending the clip
+    would only overwrite the saved recording and repeat the same failure. A
+    practice answer is final once speech was heard; a silent or unavailable
+    practice clip must remain re-recordable so the candidate can fix their
+    microphone.
+    """
+    if not isinstance(answer, dict):
+        return False
+    if not is_practice:
+        return _answer_is_final(answer) or _answer_needs_manual_review(answer)
+
+    transcript = str(answer.get("transcript") or "").strip()
+    if not transcript or answer.get("audible") is False:
+        return False
+    status = str(answer.get("evaluation_status") or "").strip().lower()
+    if status:
+        return status == "practice"
+    # Legacy practice rows predate evaluation_status; a transcript plus an
+    # audible flag is the strongest proof available.
+    return True
+
+
+def _mark_evaluation_for_manual_review(
+    result: Dict[str, Any],
+    *,
+    audio_storage_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Turns a persistent server-side evaluation failure into a reviewable one.
+
+    The recording is already saved. Asking the candidate to re-record cannot
+    fix a provider outage and only risks losing a valid answer, so the answer is
+    stored unscored with an explicit manual-review status. Candidate-fixable
+    failures (silence, short clips) and failed storage uploads (no retrievable
+    recording) are deliberately left untouched.
+    """
+    if not isinstance(result, dict):
+        return result
+    if audio_storage_path is not None and not _is_durable_audio_path(
+        audio_storage_path
+    ):
+        return result
+
+    status = str(result.get("evaluation_status") or "").strip().lower()
+    reason = str(result.get("reason_code") or "").strip().lower()
+    if status != "unavailable" or reason not in _MANUAL_REVIEW_REASON_CODES:
+        return result
+
+    marked = dict(result)
+    marked["evaluation_status"] = MANUAL_REVIEW_STATUS
+    marked["retryable"] = False
+    marked["needs_human_review"] = True
+    reasons = list(marked.get("review_reasons") or [])
+    if reason and reason not in reasons:
+        reasons.append(reason)
+    marked["review_reasons"] = reasons
+    return marked
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hr_answer_row_from_record(
+    attempt_id: str,
+    question_id: str,
+    record: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Maps a full ``details["answers"]`` record onto the trimmed table row."""
+    if not isinstance(record, dict):
+        return None
+    audio_path = record.get("audio_storage_path")
+    transcript = record.get("transcript")
+    # A queued answer has no evaluation yet. Do not create a half-empty row;
+    # the worker upserts the complete row once transcription/scoring finishes.
+    if _answer_is_pending(record) and not str(transcript or "").strip():
+        return None
+    if not audio_path and not str(transcript or "").strip():
+        return None
     return {
-        "status": "ok",
-        "question_id": answer.get("question_id"),
-        "audio_url": create_signed_audio_url(path) if path else None,
-        "evaluation": {
-            "transcript": answer.get("transcript") or "",
-            "audible": answer.get("audible", True),
-            "evidence_quotes": answer.get("evidence_quotes") or [],
-            "scores": answer.get("scores") or {},
-            "delivery_metrics": answer.get("delivery_metrics") or {},
-            "ai_reasoning": answer.get("ai_reasoning") or "",
-            "strengths": answer.get("strengths") or [],
-            "improvements": answer.get("improvements") or [],
-            "evaluation_status": answer.get("evaluation_status") or "completed",
-            "needs_human_review": answer.get("needs_human_review", False),
-            "review_reasons": answer.get("review_reasons") or [],
-            "reason_code": answer.get("reason_code") or "",
-            "retryable": bool(answer.get("retryable")),
-            "transcript_meta": answer.get("transcript_meta") or {},
-            "injection_attempt": answer.get("injection_attempt", False),
-        },
-        "duplicate": True,
+        "attempt_id": attempt_id,
+        "question_id": str(question_id),
+        "audio_storage_path": audio_path,
+        "audio_duration_sec": _optional_float(record.get("audio_duration_sec")),
+        "transcript": transcript or "",
+        "scores": record.get("scores") if isinstance(record.get("scores"), dict) else {},
+        "delivery_metrics": (
+            record.get("delivery_metrics")
+            if isinstance(record.get("delivery_metrics"), dict)
+            else {}
+        ),
+        "ai_reasoning": record.get("ai_reasoning") or "",
+        "submitted_at": record.get("submitted_at") or None,
     }
 
 
-@router.post("/attempts/{attempt_id}/answers")
-def submit_hr_answer(
+def _backfill_hr_answers(
+    supabase: Any,
     attempt_id: str,
-    question_id: str = Form(...),
-    duration_sec: float = Form(0.0),
-    audio: UploadFile = File(...),
-    user: Dict[str, Any] = Depends(get_current_user),
-) -> Dict[str, Any]:
-    """Records a candidate's audio answer, generates AI transcription and scoring, and updates attempt score."""
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
-    if attempt.get("status") != "in_progress":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This interview attempt has already been submitted.",
-        )
+    application_id: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Inserts only missing ``hr_answers`` rows. Never updates an existing row.
 
-    real_attempt_id = str(attempt["id"])
-    target_app_id = str(attempt.get("application_id") or attempt_id)
-    supabase = get_supabase()
+    The live incident left ``q1_4`` in ``details["answers"]`` but not in the
+    per-question table. This repairs that split without ever rewriting an
+    existing evaluation.
+    """
+    if not attempt_id or not application_id:
+        return 0
 
-    question_id = (question_id or "").strip()
-    if not question_id:
-        raise HTTPException(status_code=422, detail="A question id is required.")
-
-    content = audio.file.read(MAX_ANSWER_AUDIO_BYTES + 1) if hasattr(audio, "file") else b""
-    if not content:
-        raise HTTPException(status_code=400, detail="Audio file is empty.")
-    if len(content) > MAX_ANSWER_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio answer file exceeds 25MB limit.")
-    if not str(audio.content_type or "").lower().startswith("audio/"):
-        raise HTTPException(status_code=415, detail="Answer upload must be an audio file.")
-
-    if not math.isfinite(duration_sec) or duration_sec < 0:
-        raise HTTPException(status_code=422, detail="The answer duration is invalid.")
-    duration_sec = min(float(duration_sec), MAX_ANSWER_DURATION_SEC)
-
-    # 1. Match the question before storing anything. Unknown questions must be
-    # rejected so a candidate cannot create arbitrary scored answer records.
-    matched_q = ALL_HR_QUESTIONS_FLAT.get(question_id) or next((q for q in STANDARD_HR_QUESTIONS if q["id"] == question_id), None)
-    prompt_text = matched_q["prompt"] if matched_q else ""
-    category_text = matched_q["category"] if matched_q else "behavioral"
-    is_practice = bool(
-        (matched_q and (matched_q.get("is_practice") or category_text == "practice"))
-        or "practice" in str(question_id).lower()
-        or question_id in ("q0", "q0_2", "q0_3")
-        or (prompt_text and "practice" in prompt_text.lower())
-    )
-
-    if not matched_q:
+    if details is None:
         try:
-            db_q = (
-                supabase.table("hr_questions")
-                .select("prompt, category")
-                .eq("id", question_id)
-                .eq("is_active", True)
+            rows = (
+                supabase.table("application_rounds")
+                .select("details")
+                .eq("application_id", application_id)
+                .eq("round_number", 3)
                 .limit(1)
                 .execute()
+                .data
+                or []
             )
-            if db_q.data:
-                prompt_text = db_q.data[0].get("prompt") or ""
-                category_text = db_q.data[0].get("category") or "behavioral"
-                is_practice = category_text == "practice" or "practice" in prompt_text.lower()
-        except Exception as q_err:
-            logger.warning("Could not validate question %s: %s", question_id, q_err)
+            details = (rows[0].get("details") or {}) if rows else {}
+        except Exception as exc:
+            logger.warning(
+                "Could not read Round 3 details for hr_answers backfill %s: %s",
+                attempt_id,
+                exc,
+            )
+            return 0
 
-    if not prompt_text:
-        raise HTTPException(status_code=422, detail="Unknown or inactive interview question.")
+    answers = (details or {}).get("answers")
+    if not isinstance(answers, dict) or not answers:
+        return 0
 
-    # A scored question may only be answered once. A re-upload of the same
-    # question is treated as a retry: if the stored answer already produced a
-    # transcript, the original evaluation is returned instead of being
-    # overwritten (which would let a candidate re-record until the score rose).
-    # Unscored/failed recordings (silence, STT outage) may still be redone.
-    if not is_practice:
-        stored_answer = _find_stored_answer(supabase, real_attempt_id, target_app_id, question_id)
-        if stored_answer and _answer_is_final(stored_answer):
-            return _stored_answer_response(stored_answer)
-
-    # 2. Upload audio to storage
-    timestamp = int(time.time() * 1000)
-    clean_q_id = "".join(c for c in question_id if c.isalnum() or c in ("_", "-"))
-    storage_path = f"{real_attempt_id}/audio/{clean_q_id}_{timestamp}.webm"
     try:
-        actual_audio_path = upload_audio(storage_path, content, content_type=audio.content_type or "audio/webm")
-    except Exception as upload_err:
-        if is_practice:
-            logger.warning("Practice question audio upload failed, proceeding gracefully: %s", upload_err)
-            actual_audio_path = f"practice/{clean_q_id}.webm"
-        else:
-            logger.warning("Audio upload fallback failed, recording emergency path: %s", upload_err)
-            actual_audio_path = f"emergency/{clean_q_id}_{timestamp}.webm"
-
-    # 3. AI evaluation. Practice questions are intentionally never scored.
-    if is_practice:
-        # The practice question is a real microphone check: it is transcribed so
-        # a dead/muted mic is caught before the scored questions begin. It is
-        # never scored, but silence still forces a re-record.
-        stt = transcribe_spoken_audio(content, audio.content_type or "audio/webm")
-        practice_meta = {
-            "source": "audio_stt",
-            "provider": stt.get("provider") or "deepgram",
-            "model": stt.get("model") or "",
-            "prompt_version": TRANSCRIPTION_PROMPT_VERSION,
-            "language": stt.get("language") or "unknown",
-            "audio_quality": stt.get("audio_quality") or "unknown",
-            "confidence": stt.get("confidence"),
-            "duration_sec": stt.get("duration_sec"),
-            "word_count": stt.get("word_count"),
-            "wpm": stt.get("wpm"),
-            "unclear_ratio": stt.get("unclear_ratio"),
-            "request_id": stt.get("request_id"),
-            "notes": stt.get("notes") or "",
-            "reason_code": stt.get("reason_code") or "",
-        }
-        speech_ok = (
-            stt.get("status") == "ok"
-            and bool(stt.get("audible"))
-            and int(stt.get("word_count") or 0) >= ROUND3_MIN_WORD_COUNT
-        )
-        if not speech_ok:
-            reason_code = (
-                stt.get("reason_code")
-                or ("stt_unavailable" if stt.get("status") != "ok" else "no_speech")
-            )
-            eval_result = _make_hr_unavailable(
-                stt.get("reason")
-                or "We couldn't hear any speech in your practice answer. Please check your microphone and record again.",
-                duration_sec=float(stt.get("duration_sec") or duration_sec or 0.0),
-                status="no_speech" if reason_code != "stt_unavailable" else "unavailable",
-                reason_code=reason_code if reason_code != "stt_unavailable" else "stt_unavailable",
-            )
-        else:
-            eval_result = {
-                "transcript": stt.get("transcript") or "",
-                "audible": True,
-                "evidence_quotes": [],
-                "scores": {},
-                "delivery_metrics": {
-                    "duration_sec": round(float(stt.get("duration_sec") or duration_sec or 0.0), 1),
-                    "word_count": int(stt.get("word_count") or 0),
-                    "wpm": float(stt.get("wpm") or 0.0),
-                    "speaking_pace": "Practice",
-                    "confidence_score": round(float(stt.get("confidence") or 0.0) * 100, 1),
-                },
-                "ai_reasoning": "Practice question - not scored (microphone check passed).",
-                "strengths": [],
-                "improvements": [],
-                "evaluation_status": "practice",
-                "reason_code": "",
-                "retryable": False,
-                "needs_human_review": False,
-                "injection_attempt": False,
-            }
-        eval_result["transcript_meta"] = practice_meta
-    else:
-        eval_result = _evaluate_answer_with_ai(
-            content,
-            audio.content_type or "audio/webm",
-            prompt_text,
-            category_text,
-            duration_sec,
-        )
-
-    now_str = datetime.now(timezone.utc).isoformat()
-    answer_record = {
-        "question_id": question_id,
-        "question_prompt": prompt_text,
-        "question_category": category_text,
-        "is_practice": is_practice,
-        "evaluation_status": eval_result.get("evaluation_status"),
-        "audio_storage_path": actual_audio_path,
-        "audio_duration_sec": round(duration_sec, 2),
-        "transcript": eval_result["transcript"],
-        "transcript_meta": eval_result.get("transcript_meta") or {},
-        "audible": eval_result.get("audible", True),
-        "evidence_quotes": eval_result.get("evidence_quotes", []),
-        "evidence_quotes_dropped": eval_result.get("evidence_quotes_dropped", 0),
-        "scores": eval_result["scores"],
-        "delivery_metrics": eval_result["delivery_metrics"],
-        "ai_reasoning": eval_result["ai_reasoning"],
-        "strengths": eval_result.get("strengths") or [],
-        "improvements": eval_result.get("improvements") or [],
-        "injection_attempt": eval_result.get("injection_attempt", False),
-        "needs_human_review": eval_result.get("needs_human_review", False),
-        "review_reasons": eval_result.get("review_reasons") or [],
-        "reason_code": eval_result.get("reason_code") or "",
-        "retryable": bool(eval_result.get("retryable")),
-        "speech_detected": bool(eval_result.get("audible")),
-        "submitted_at": now_str,
-    }
-
-    # 4. Persist the per-question row when the optional table exists.
-    try:
-        existing = (
+        existing_rows = (
             supabase.table("hr_answers")
-            .select("id")
-            .eq("attempt_id", real_attempt_id)
-            .eq("question_id", question_id)
-            .limit(1)
+            .select("question_id")
+            .eq("attempt_id", attempt_id)
             .execute()
+            .data
+            or []
         )
-        hr_answer_row = {
-            "attempt_id": real_attempt_id,
-            "question_id": question_id,
-            "audio_storage_path": actual_audio_path,
-            "audio_duration_sec": round(duration_sec, 2),
-            "transcript": eval_result["transcript"],
-            "scores": eval_result["scores"],
-            "delivery_metrics": eval_result["delivery_metrics"],
-            "ai_reasoning": eval_result["ai_reasoning"],
-            "submitted_at": now_str,
-        }
-        if existing.data:
-            supabase.table("hr_answers").update(hr_answer_row).eq("id", existing.data[0]["id"]).execute()
-        else:
-            supabase.table("hr_answers").insert(hr_answer_row).execute()
     except Exception as exc:
-        logger.warning("Could not persist hr_answers row: %s", exc)
+        logger.warning("Could not read hr_answers for backfill %s: %s", attempt_id, exc)
+        return 0
 
-    # 5. Sync into application_rounds.details["answers"] and recompute the
-    # running average from scored, non-practice answers only.
+    existing_ids = {
+        str(row.get("question_id"))
+        for row in existing_rows
+        if isinstance(row, dict) and row.get("question_id") is not None
+    }
+    missing = []
+    for qid, record in answers.items():
+        qid_str = str(qid)
+        if qid_str in existing_ids:
+            continue
+        row = _hr_answer_row_from_record(attempt_id, qid_str, record)
+        if row:
+            missing.append(row)
+
+    if not missing:
+        return 0
+
+    try:
+        supabase.table("hr_answers").insert(missing).execute()
+        logger.info(
+            "Backfilled %d missing hr_answers row(s) for attempt %s",
+            len(missing),
+            attempt_id,
+        )
+        return len(missing)
+    except Exception as exc:
+        if _is_unique_violation(exc):
+            # A concurrent request inserted the same row(s) first. Insert-only
+            # semantics are preserved: do not overwrite either copy.
+            logger.info(
+                "hr_answers backfill raced with another writer for attempt %s",
+                attempt_id,
+            )
+            return 0
+        logger.warning("Could not backfill hr_answers for %s: %s", attempt_id, exc)
+        return 0
+
+
+def _is_missing_rpc_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return (
+        "pgrst202" in text
+        or "could not find the function" in text
+        or "round3_merge_answer" in text and "not found" in text
+    )
+
+
+def _merge_answer_into_details(
+    supabase: Any,
+    application_id: str,
+    question_id: str,
+    answer_record: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Atomically merges one answer into ``details["answers"]`` via RPC.
+
+    Returns the updated details on success. ``None`` means the caller should
+    use the legacy read-modify-write fallback (pre-migration deployments).
+    """
+    rpc = getattr(supabase, "rpc", None)
+    if not callable(rpc):
+        return None
+
+    for attempt_index in range(2):
+        try:
+            result = rpc(
+                "round3_merge_answer",
+                {
+                    "p_application_id": application_id,
+                    "p_question_id": question_id,
+                    "p_answer": answer_record,
+                },
+            ).execute()
+            data = getattr(result, "data", None)
+            if isinstance(data, dict):
+                return data
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                return data[0]
+            return None
+        except Exception as exc:
+            if _is_missing_rpc_error(exc):
+                logger.warning(
+                    "Atomic Round 3 answer merge is not deployed; using legacy "
+                    "read-modify-write for application %s: %s",
+                    application_id,
+                    exc,
+                )
+                return None
+            if attempt_index == 0:
+                logger.warning(
+                    "Atomic Round 3 answer merge failed, retrying for %s: %s",
+                    application_id,
+                    exc,
+                )
+                time.sleep(_ATTEMPT_LOOKUP_RETRY_DELAY_SECONDS)
+                continue
+            logger.warning(
+                "Atomic Round 3 answer merge failed; using legacy "
+                "read-modify-write for %s: %s",
+                application_id,
+                exc,
+            )
+            return None
+    return None
+
+
+def _compute_running_score(
+    answers_map: Dict[str, Any],
+) -> Tuple[Optional[float], str]:
+    """Computes the running average and recommendation from full answers."""
+    scored_vals = []
+    has_unscored_required = False
+    for answer in answers_map.values():
+        if not isinstance(answer, dict) or answer.get("is_practice"):
+            continue
+        if str(answer.get("question_category") or "").lower() == "practice":
+            continue
+        score_obj = answer.get("scores")
+        if isinstance(score_obj, dict) and score_obj.get("overall") is not None:
+            try:
+                scored_vals.append(float(score_obj["overall"]))
+            except (TypeError, ValueError):
+                has_unscored_required = True
+        elif answer.get("audio_storage_path") or answer.get("evaluation_status") in {
+            "no_speech",
+            "unavailable",
+            MANUAL_REVIEW_STATUS,
+            ACCEPTED_ANSWER_STATUS,
+            PROCESSING_ANSWER_STATUS,
+        }:
+            # A recorded-but-unscored required answer (queued, in-flight, no
+            # speech, STT or evaluator outage) must never be silently averaged
+            # away.
+            has_unscored_required = True
+
+    if not scored_vals:
+        return None, "Hold"
+    avg_score = round(sum(scored_vals) / len(scored_vals), 1)
+    if has_unscored_required:
+        return avg_score, "Hold"
+    if avg_score >= ROUND3_DECISION_THRESHOLDS["advance"]:
+        return avg_score, "Advance"
+    if avg_score >= ROUND3_DECISION_THRESHOLDS["hold"]:
+        return avg_score, "Hold"
+    return avg_score, "Reject"
+
+
+def _legacy_sync_answer_to_details(
+    supabase: Any,
+    target_app_id: str,
+    question_id: str,
+    answer_record: Dict[str, Any],
+    now_str: str,
+) -> Tuple[Optional[float], str]:
+    """Pre-migration fallback. The RPC path above is the atomic default."""
     avg_score = None
     rec = "Hold"
     try:
@@ -2590,39 +3915,8 @@ def submit_hr_answer(
         existing_details["answers"] = answers_map
         existing_details.setdefault("started_at", now_str)
 
-        scored_vals = []
-        has_unscored_required = False
-        for answer in answers_map.values():
-            if not isinstance(answer, dict) or answer.get("is_practice"):
-                continue
-            if str(answer.get("question_category") or "").lower() == "practice":
-                continue
-            score_obj = answer.get("scores")
-            if isinstance(score_obj, dict) and score_obj.get("overall") is not None:
-                try:
-                    scored_vals.append(float(score_obj["overall"]))
-                except (TypeError, ValueError):
-                    has_unscored_required = True
-            elif answer.get("audio_storage_path") or answer.get("evaluation_status") in {
-                "no_speech",
-                "unavailable",
-            }:
-                # A recorded-but-unscored required answer (no speech, STT or
-                # evaluator outage) must never be silently averaged away.
-                has_unscored_required = True
-
-        if scored_vals:
-            avg_score = round(sum(scored_vals) / len(scored_vals), 1)
-            if has_unscored_required:
-                rec = "Hold"
-            else:
-                rec = (
-                    "Advance"
-                    if avg_score >= ROUND3_DECISION_THRESHOLDS["advance"]
-                    else "Hold"
-                    if avg_score >= ROUND3_DECISION_THRESHOLDS["hold"]
-                    else "Reject"
-                )
+        avg_score, rec = _compute_running_score(answers_map)
+        if avg_score is not None:
             existing_details["overall_score"] = avg_score
             existing_details["ai_recommendation"] = rec
 
@@ -2643,36 +3937,885 @@ def submit_hr_answer(
             supabase.table("application_rounds").insert(round_payload).execute()
     except Exception as r3_err:
         logger.warning("Could not sync answer to application_rounds: %s", r3_err)
+    return avg_score, rec
 
+
+def _persist_answer_record_strict(
+    supabase: Any,
+    application_id: str,
+    question_id: str,
+    answer_record: Dict[str, Any],
+    now_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Durably writes one answer record into ``details["answers"]``.
+
+    Prefers the atomic merge RPC. When the migration is not deployed, falls
+    back to a strict read-modify-write that raises on failure instead of
+    logging and continuing: the ingest endpoint and worker must not report
+    success for a record that was never persisted.
+    """
+    merged = _merge_answer_into_details(
+        supabase, application_id, question_id, answer_record
+    )
+    if isinstance(merged, dict):
+        return merged
+
+    now_value = now_str or datetime.now(timezone.utc).isoformat()
+    try:
+        r3_res = (
+            supabase.table("application_rounds")
+            .select("details, score")
+            .eq("application_id", application_id)
+            .eq("round_number", 3)
+            .limit(1)
+            .execute()
+        )
+        r3_rows = r3_res.data or []
+        existing_details = (r3_rows[0].get("details") or {}) if r3_rows else {}
+        if not isinstance(existing_details, dict):
+            existing_details = {}
+        answers_map = existing_details.get("answers")
+        if not isinstance(answers_map, dict):
+            answers_map = {}
+        answers_map[question_id] = answer_record
+        existing_details["answers"] = answers_map
+        existing_details.setdefault("started_at", now_value)
+
+        round_payload = {
+            "application_id": application_id,
+            "round_number": 3,
+            "round_type": "HR Interview",
+            "round_status": "In Progress",
+            "pass_mark": ROUND3_PASS_MARK,
+            "score": r3_rows[0].get("score") if r3_rows else None,
+            "details": existing_details,
+        }
+        if r3_rows:
+            supabase.table("application_rounds").update(round_payload).eq(
+                "application_id", application_id
+            ).eq("round_number", 3).execute()
+        else:
+            supabase.table("application_rounds").insert(round_payload).execute()
+        return existing_details
+    except Exception as exc:
+        logger.error(
+            "Could not persist Round 3 answer %s/%s for application %s: %s",
+            question_id,
+            answer_record.get("evaluation_status"),
+            application_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save your answer. Please retry.",
+        ) from exc
+
+
+def _write_hr_answer_row(supabase: Any, row: Dict[str, Any]) -> None:
+    """Upserts one answer row, retrying once, and fails loudly if still broken."""
+    last_exc: Optional[BaseException] = None
+    for attempt_index in range(2):
+        try:
+            (
+                supabase.table("hr_answers")
+                .upsert(row, on_conflict="attempt_id,question_id")
+                .execute()
+            )
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt_index == 0:
+                logger.warning(
+                    "hr_answers upsert failed for attempt=%s question=%s, retrying: %s",
+                    row.get("attempt_id"),
+                    row.get("question_id"),
+                    exc,
+                )
+                time.sleep(_ATTEMPT_LOOKUP_RETRY_DELAY_SECONDS)
+    logger.error(
+        "Could not persist hr_answers row for attempt=%s question=%s: %s",
+        row.get("attempt_id"),
+        row.get("question_id"),
+        last_exc,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not save your answer. Please retry.",
+    ) from last_exc
+
+
+_CANDIDATE_HIDDEN_EVAL_KEYS = frozenset(
+    {
+        "ai_reasoning",
+        "strengths",
+        "improvements",
+        "evidence_quotes",
+        "evidence_quotes_dropped",
+    }
+)
+
+
+def _candidate_safe_answer_evaluation(evaluation: Dict[str, Any]) -> Dict[str, Any]:
+    """Strips internal AI feedback/reasoning from candidate answer upload responses."""
+    if not isinstance(evaluation, dict):
+        return {}
+    return {
+        key: value
+        for key, value in evaluation.items()
+        if key not in _CANDIDATE_HIDDEN_EVAL_KEYS
+    }
+
+
+def _audio_extension_for_upload(
+    content_type: Optional[str],
+    filename: Optional[str] = None,
+) -> str:
+    """Derives the storage file extension from the uploaded audio MIME type."""
+    mime = str(content_type or "").split(";")[0].strip().lower()
+    if mime in {"audio/mp4", "audio/x-m4a", "audio/aac"}:
+        if filename and str(filename).lower().endswith(".m4a"):
+            return ".m4a"
+        return ".mp4"
+    if mime in {"audio/wav", "audio/x-wav", "audio/wave"}:
+        return ".wav"
+    if mime in {"audio/ogg", "application/ogg"}:
+        return ".ogg"
+    if mime in {"audio/mpeg", "audio/mp3"}:
+        return ".mp3"
+    return ".webm"
+
+
+def _audio_mime_for_path(audio_path: str) -> str:
+    suffix = Path(str(audio_path or "")).suffix.lower()
+    return {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".mp4": "audio/mp4",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+    }.get(suffix, "audio/webm")
+
+
+def _cleanup_orphaned_audio(
+    previous_path: Optional[str],
+    new_path: Optional[str],
+) -> None:
+    """Best-effort removal of a superseded recording after a replacement succeeds."""
+    old_path = str(previous_path or "").strip()
+    if (
+        not old_path
+        or old_path == str(new_path or "").strip()
+        or old_path.startswith(("practice/", "emergency/"))
+    ):
+        return
+    try:
+        if old_path.startswith("local:"):
+            rel = old_path.replace("local:", "").lstrip("/\\")
+            base_dir = Path("backend/storage/audio").resolve()
+            target = (base_dir / rel).resolve()
+            if target != base_dir and base_dir in target.parents and target.is_file():
+                target.unlink(missing_ok=True)
+            return
+        if old_path.startswith("emergency:"):
+            return
+        delete_media_file(old_path)
+    except Exception as exc:
+        logger.debug("Could not clean up superseded audio %s: %s", old_path, exc)
+
+
+def _resolve_round3_question_for_answer(
+    supabase: Any,
+    question_id: str,
+) -> Tuple[str, str, bool]:
+    """Resolves (prompt, category, is_practice), preferring live DB hr_questions.
+
+    DB edits and ``is_active = false`` flags must take precedence over the
+    built-in fallback bank so deactivated or updated standard questions cannot
+    silently bypass recruiter edits.
+    """
+    prompt_text = ""
+    category_text = "behavioral"
+    db_found_row: Optional[Dict[str, Any]] = None
+
+    try:
+        db_q = (
+            supabase.table("hr_questions")
+            .select("prompt, category, is_active")
+            .eq("id", question_id)
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(db_q, "data", None)
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            db_found_row = rows[0]
+    except Exception as q_err:
+        logger.warning("Could not validate question %s: %s", question_id, q_err)
+
+    if db_found_row is not None:
+        if db_found_row.get("is_active") is False:
+            raise HTTPException(
+                status_code=422, detail="Unknown or inactive interview question."
+            )
+        prompt_text = str(db_found_row.get("prompt") or "")
+        category_text = str(db_found_row.get("category") or "behavioral")
+    else:
+        matched_q = ALL_HR_QUESTIONS_FLAT.get(question_id) or next(
+            (q for q in STANDARD_HR_QUESTIONS if q["id"] == question_id), None
+        )
+        if matched_q:
+            prompt_text = str(matched_q.get("prompt") or "")
+            category_text = str(matched_q.get("category") or "behavioral")
+
+    is_practice = bool(
+        category_text == "practice"
+        or "practice" in str(question_id).lower()
+        or question_id in ("q0", "q0_2", "q0_3")
+        or (prompt_text and "practice" in prompt_text.lower())
+    )
+    return prompt_text, category_text, is_practice
+
+
+def _reconcile_processing_answers(
+    supabase: Any,
+    attempt_id: str,
+    application_id: str,
+    details: Optional[Dict[str, Any]] = None,
+    *,
+    min_age_seconds: float = 0.0,
+) -> Dict[str, Any]:
+    """Reconciles answers stuck in ``processing`` after a worker restart/timeout."""
+    if not attempt_id or not application_id:
+        return dict(details or {})
+
+    current_details = dict(details or {})
+    answers = current_details.get("answers")
+    if not isinstance(answers, dict) or not answers:
+        return current_details
+
+    now = datetime.now(timezone.utc)
+    updated_any = False
+
+    for qid, record in list(answers.items()):
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("evaluation_status") or "").strip().lower() != "processing":
+            continue
+        if record.get("is_practice") or str(record.get("question_category") or "").lower() == "practice":
+            continue
+        audio_path = str(record.get("audio_storage_path") or "").strip()
+        if not audio_path or audio_path.startswith(("emergency/", "practice/")):
+            continue
+
+        if min_age_seconds > 0:
+            started = _parse_iso_utc(
+                record.get("processing_started_at") or record.get("submitted_at")
+            )
+            if started and (now - started).total_seconds() < min_age_seconds:
+                continue
+
+        try:
+            audio_bytes = download_audio(audio_path)
+        except Exception as exc:
+            logger.warning(
+                "Could not download processing audio %s for reconciliation: %s",
+                audio_path,
+                exc,
+            )
+            continue
+
+        prompt_text = (
+            record.get("question_prompt")
+            or (ALL_HR_QUESTIONS_FLAT.get(str(qid)) or {}).get("prompt")
+            or ""
+        )
+        category_text = (
+            record.get("question_category")
+            or (ALL_HR_QUESTIONS_FLAT.get(str(qid)) or {}).get("category")
+            or "behavioral"
+        )
+        duration_sec = _optional_float(record.get("audio_duration_sec")) or 0.0
+        eval_result = _evaluate_answer_with_ai(
+            audio_bytes,
+            _audio_mime_for_path(audio_path),
+            prompt_text,
+            category_text,
+            duration_sec,
+        )
+        eval_result = _mark_evaluation_for_manual_review(
+            eval_result, audio_storage_path=audio_path
+        )
+
+        now_str = datetime.now(timezone.utc).isoformat()
+        reconciled = dict(record)
+        reconciled.update(
+            {
+                "question_id": str(qid),
+                "question_prompt": prompt_text,
+                "question_category": category_text,
+                "is_practice": False,
+                "evaluation_status": eval_result.get("evaluation_status"),
+                "transcript": eval_result.get("transcript") or "",
+                "transcript_meta": eval_result.get("transcript_meta") or {},
+                "audible": eval_result.get("audible", True),
+                "evidence_quotes": eval_result.get("evidence_quotes") or [],
+                "evidence_quotes_dropped": eval_result.get("evidence_quotes_dropped", 0),
+                "scores": eval_result.get("scores") or {},
+                "delivery_metrics": eval_result.get("delivery_metrics") or {},
+                "ai_reasoning": eval_result.get("ai_reasoning") or "",
+                "strengths": eval_result.get("strengths") or [],
+                "improvements": eval_result.get("improvements") or [],
+                "injection_attempt": eval_result.get("injection_attempt", False),
+                "needs_human_review": eval_result.get("needs_human_review", False),
+                "review_reasons": eval_result.get("review_reasons") or [],
+                "reason_code": eval_result.get("reason_code") or "",
+                "retryable": bool(eval_result.get("retryable")),
+                "speech_detected": bool(eval_result.get("audible")),
+                "submitted_at": now_str,
+            }
+        )
+        hr_row = _hr_answer_row_from_record(attempt_id, str(qid), reconciled)
+        if hr_row:
+            try:
+                _write_hr_answer_row(supabase, hr_row)
+            except Exception as write_exc:
+                logger.warning(
+                    "Reconciliation could not persist hr_answers row for %s/%s: %s",
+                    attempt_id,
+                    qid,
+                    write_exc,
+                )
+        merged = _merge_answer_into_details(supabase, application_id, str(qid), reconciled)
+        if merged is None:
+            _legacy_sync_answer_to_details(
+                supabase, application_id, str(qid), reconciled, now_str
+            )
+            current_details = dict(current_details)
+            next_answers = dict(current_details.get("answers") or {})
+            next_answers[str(qid)] = reconciled
+            current_details["answers"] = next_answers
+        else:
+            current_details = merged
+        updated_any = True
+
+    if updated_any:
+        answers_map = current_details.get("answers")
+        if isinstance(answers_map, dict):
+            avg_score, _rec = _compute_running_score(answers_map)
+            if avg_score is not None:
+                try:
+                    (
+                        supabase.table("application_rounds")
+                        .update({"score": avg_score})
+                        .eq("application_id", application_id)
+                        .eq("round_number", 3)
+                        .execute()
+                    )
+                except Exception:
+                    pass
+    return current_details
+
+
+def _practice_transcript_meta(stt: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "source": "audio_stt",
+        "provider": stt.get("provider") or "deepgram",
+        "model": stt.get("model") or "",
+        "prompt_version": TRANSCRIPTION_PROMPT_VERSION,
+        "language": stt.get("language") or "unknown",
+        "audio_quality": stt.get("audio_quality") or "unknown",
+        "confidence": stt.get("confidence"),
+        "duration_sec": stt.get("duration_sec"),
+        "word_count": stt.get("word_count"),
+        "wpm": stt.get("wpm"),
+        "unclear_ratio": stt.get("unclear_ratio"),
+        "request_id": stt.get("request_id"),
+        "notes": stt.get("notes") or "",
+        "reason_code": stt.get("reason_code") or "",
+    }
+
+
+def _practice_eval_from_stt(
+    stt: Dict[str, Any],
+    duration_sec: float,
+) -> Dict[str, Any]:
+    """Builds the practice (unscored mic-check) evaluation from STT output."""
+    stt = stt if isinstance(stt, dict) else {}
+    practice_meta = _practice_transcript_meta(stt)
+    speech_ok = (
+        stt.get("status") == "ok"
+        and bool(stt.get("audible"))
+        and int(stt.get("word_count") or 0) >= ROUND3_MIN_WORD_COUNT
+    )
+    if not speech_ok:
+        reason_code = (
+            stt.get("reason_code")
+            or ("stt_unavailable" if stt.get("status") != "ok" else "no_speech")
+        )
+        eval_result = _make_hr_unavailable(
+            stt.get("reason")
+            or "We couldn't hear any speech in your practice answer. Please check your microphone and record again.",
+            duration_sec=float(stt.get("duration_sec") or duration_sec or 0.0),
+            status="no_speech" if reason_code != "stt_unavailable" else "unavailable",
+            reason_code=reason_code,
+        )
+    else:
+        eval_result = {
+            "transcript": stt.get("transcript") or "",
+            "audible": True,
+            "evidence_quotes": [],
+            "scores": {},
+            "delivery_metrics": {
+                "duration_sec": round(
+                    float(stt.get("duration_sec") or duration_sec or 0.0), 1
+                ),
+                "word_count": int(stt.get("word_count") or 0),
+                "wpm": float(stt.get("wpm") or 0.0),
+                "speaking_pace": "Practice",
+                "confidence_score": round(
+                    float(stt.get("confidence") or 0.0) * 100, 1
+                ),
+            },
+            "ai_reasoning": "Practice question - not scored (microphone check passed).",
+            "strengths": [],
+            "improvements": [],
+            "evaluation_status": "practice",
+            "reason_code": "",
+            "retryable": False,
+            "needs_human_review": False,
+            "injection_attempt": False,
+        }
+    eval_result["transcript_meta"] = practice_meta
+    eval_result["is_practice"] = True
+    return eval_result
+
+
+def _run_practice_stt_check(
+    audio_bytes: bytes,
+    mime_type: str,
+    duration_sec: float,
+    *,
+    timeout: float,
+    max_attempts: int = 1,
+) -> Dict[str, Any]:
+    """Bounded STT-only microphone check for a practice answer."""
+    try:
+        stt = transcribe_spoken_audio(
+            audio_bytes,
+            mime_type,
+            timeout=max(0.25, float(timeout)),
+            max_attempts=max(1, int(max_attempts)),
+        )
+        if not isinstance(stt, dict):
+            raise STTError("Speech provider returned no result.")
+    except Exception as exc:
+        logger.warning("Practice transcription check failed: %s", exc)
+        stt = {
+            "status": "error",
+            "reason_code": "stt_unavailable",
+            "reason": "Speech provider unavailable.",
+            "audible": False,
+            "word_count": 0,
+            "transcript": "",
+            "duration_sec": float(duration_sec or 0.0),
+        }
+    return _practice_eval_from_stt(stt, duration_sec)
+
+
+def _apply_eval_to_record(
+    record: Dict[str, Any],
+    eval_result: Dict[str, Any],
+    *,
+    now_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Merges a completed evaluation result into a stored answer record."""
+    updated = dict(record or {})
+    now_value = now_str or datetime.now(timezone.utc).isoformat()
+    updated.update(
+        {
+            "evaluation_status": eval_result.get("evaluation_status"),
+            "transcript": eval_result.get("transcript") or "",
+            "transcript_meta": eval_result.get("transcript_meta") or {},
+            "audible": eval_result.get("audible", True),
+            "evidence_quotes": eval_result.get("evidence_quotes") or [],
+            "evidence_quotes_dropped": eval_result.get("evidence_quotes_dropped", 0),
+            "scores": eval_result.get("scores") or {},
+            "delivery_metrics": eval_result.get("delivery_metrics") or {},
+            "ai_reasoning": eval_result.get("ai_reasoning") or "",
+            "strengths": eval_result.get("strengths") or [],
+            "improvements": eval_result.get("improvements") or [],
+            "injection_attempt": eval_result.get("injection_attempt", False),
+            "needs_human_review": eval_result.get("needs_human_review", False),
+            "review_reasons": eval_result.get("review_reasons") or [],
+            "reason_code": eval_result.get("reason_code") or "",
+            "retryable": bool(eval_result.get("retryable")),
+            "speech_detected": bool(eval_result.get("audible")),
+            "evaluated_at": now_value,
+        }
+    )
+    updated.pop("evaluation_claimed_at", None)
+    updated.pop("evaluation_claimed_by", None)
+    updated["recording_saved"] = _is_durable_audio_path(
+        updated.get("audio_storage_path")
+    )
+    return updated
+
+
+def _answer_response_from_record(
+    answer: Dict[str, Any],
+    *,
+    duplicate: bool,
+    response_status: str = "ok",
+) -> Dict[str, Any]:
+    # The answer response intentionally omits a signed audio URL. The candidate
+    # just recorded the clip; recruiters get signed URLs from the report
+    # endpoint. Signing here adds a storage round-trip to every retry.
+    normalized = _normalize_answer_record(answer)
+    is_practice = bool(normalized.get("is_practice"))
+    needs_review = _answer_needs_manual_review(normalized)
+    stored_status = str(normalized.get("evaluation_status") or "").strip().lower()
+    if needs_review:
+        status = MANUAL_REVIEW_STATUS
+    elif is_practice:
+        status = (
+            "practice"
+            if stored_status == "practice"
+            else (stored_status or "practice")
+        )
+        if status == ACCEPTED_ANSWER_STATUS:
+            # The API presents a queued practice check as "processing" so
+            # clients continue the interview instead of treating it as silence.
+            status = PROCESSING_ANSWER_STATUS
+    elif stored_status:
+        status = stored_status
+    elif _has_overall_score(normalized):
+        status = "completed"
+    else:
+        status = "unavailable"
+    recording_saved = _is_durable_audio_path(normalized.get("audio_storage_path"))
+    evaluation = {
+        "transcript": normalized.get("transcript") or "",
+        "audible": normalized.get("audible", True),
+        "scores": normalized.get("scores") or {},
+        "delivery_metrics": normalized.get("delivery_metrics") or {},
+        "evaluation_status": status,
+        "is_practice": is_practice,
+        "recording_saved": recording_saved,
+        "needs_human_review": needs_review
+        or bool(normalized.get("needs_human_review", False)),
+        "review_reasons": normalized.get("review_reasons") or [],
+        "reason_code": normalized.get("reason_code") or "",
+        "retryable": False if needs_review else bool(normalized.get("retryable")),
+        "transcript_meta": normalized.get("transcript_meta") or {},
+        "injection_attempt": normalized.get("injection_attempt", False),
+    }
+    return {
+        "status": response_status,
+        "question_id": normalized.get("question_id"),
+        "client_answer_id": normalized.get("client_answer_id"),
+        "evaluation": _candidate_safe_answer_evaluation(evaluation),
+        "duplicate": duplicate,
+    }
+
+
+def _stored_answer_response(answer: Dict[str, Any]) -> Dict[str, Any]:
+    return _answer_response_from_record(answer, duplicate=True)
+
+
+def _apply_answer_side_effects(
+    supabase: Any,
+    real_attempt_id: str,
+    target_app_id: str,
+    avg_score: Optional[float],
+    rec: str,
+    now_str: str,
+    media_row: Dict[str, Any],
+) -> None:
+    """Writes score/media metadata after the answer response is sent.
+
+    The critical writes (``hr_answers`` and the atomic details merge) have
+    already succeeded before this runs. A failure here is logged and must not
+    turn a saved answer into an error the candidate would retry.
+    """
     if avg_score is not None:
         try:
-            supabase.table("hr_attempts").update({
-                "overall_score": avg_score,
-                "ai_recommendation": rec,
-                "updated_at": now_str,
-            }).eq("id", real_attempt_id).execute()
+            (
+                supabase.table("application_rounds")
+                .update({"score": avg_score})
+                .eq("application_id", target_app_id)
+                .eq("round_number", 3)
+                .execute()
+            )
+        except Exception as score_err:
+            logger.warning(
+                "Could not update the running Round 3 score for %s: %s",
+                target_app_id,
+                score_err,
+            )
+
+        try:
+            (
+                supabase.table("hr_attempts")
+                .update(
+                    {
+                        "overall_score": avg_score,
+                        "ai_recommendation": rec,
+                        "updated_at": now_str,
+                    }
+                )
+                .eq("id", real_attempt_id)
+                .execute()
+            )
+        except Exception as attempt_err:
+            logger.warning(
+                "Could not update the running attempt score for %s: %s",
+                real_attempt_id,
+                attempt_err,
+            )
+
+    try:
+        supabase.table("media").insert(media_row).execute()
+    except Exception as media_err:
+        logger.warning(
+            "Could not record the media row for attempt %s: %s",
+            real_attempt_id,
+            media_err,
+        )
+
+
+@router.post(
+    "/attempts/{attempt_id}/answers",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def submit_hr_answer(
+    attempt_id: str,
+    question_id: str = Form(...),
+    duration_sec: float = Form(0.0),
+    client_answer_id: Optional[str] = Form(None),
+    audio: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(get_current_user),
+    background_tasks: BackgroundTasks = None,
+) -> Dict[str, Any]:
+    """Durably ingests a candidate answer clip and queues it for evaluation.
+
+    The request only uploads the clip once to primary object storage and writes
+    the answer record with ``evaluation_status="received"``. STT and LLM
+    evaluation run in the background worker, so moving between questions never
+    waits on the AI providers. A ``client_answer_id`` makes retries idempotent
+    and lets a re-record supersede a stale in-flight evaluation.
+    """
+    _check_answer_rate_limit(attempt_id)
+    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    if attempt.get("status") != "in_progress":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This interview attempt has already been submitted.",
+        )
+
+    real_attempt_id = str(attempt["id"])
+    target_app_id = str(attempt.get("application_id") or attempt_id)
+    supabase = get_supabase()
+
+    question_id = (question_id or "").strip()
+    if not question_id:
+        raise HTTPException(status_code=422, detail="A question id is required.")
+    client_answer_id = str(client_answer_id or "").strip() or None
+
+    content = audio.file.read(MAX_ANSWER_AUDIO_BYTES + 1) if hasattr(audio, "file") else b""
+    if not content:
+        raise HTTPException(status_code=400, detail="Audio file is empty.")
+    if len(content) > MAX_ANSWER_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio answer file exceeds 25MB limit.")
+    if not str(audio.content_type or "").lower().startswith("audio/"):
+        raise HTTPException(status_code=415, detail="Answer upload must be an audio file.")
+
+    if not math.isfinite(duration_sec) or duration_sec < 0:
+        raise HTTPException(status_code=422, detail="The answer duration is invalid.")
+    duration_sec = min(float(duration_sec), MAX_ANSWER_DURATION_SEC)
+
+    # 1. Match the question before storing anything. Live DB edits and
+    # deactivation flags take precedence over the built-in fallback bank.
+    prompt_text, category_text, is_practice = _resolve_round3_question_for_answer(
+        supabase, question_id
+    )
+    if not prompt_text:
+        raise HTTPException(status_code=422, detail="Unknown or inactive interview question.")
+
+    # 2. Idempotency and retry rules. The same client capture always returns
+    # the stored answer's current state without uploading again. A final answer
+    # (scored, manual review, or passed practice mic check) also cannot be
+    # overwritten by re-uploading; a new client_answer_id only supersedes a
+    # queued/in-progress or candidate-fixable (silent/outage) recording.
+    stored_answer = _find_stored_answer(
+        supabase, real_attempt_id, target_app_id, question_id
+    )
+    stored_client_id = None
+    if isinstance(stored_answer, dict):
+        stored_client_id = str(stored_answer.get("client_answer_id") or "").strip() or None
+        same_client_capture = bool(client_answer_id) and client_answer_id == stored_client_id
+        if same_client_capture or _stored_answer_is_final(
+            stored_answer, is_practice=is_practice
+        ):
+            return _stored_answer_response(stored_answer)
+    previous_audio_path = (
+        stored_answer.get("audio_storage_path")
+        if isinstance(stored_answer, dict)
+        else None
+    )
+
+    # 3. Single bounded upload to primary object storage. A failure returns 503
+    # without touching the queued record so the browser's durable queue retries
+    # the exact same clip later instead of losing it.
+    timestamp = int(time.time() * 1000)
+    clean_q_id = "".join(c for c in question_id if c.isalnum() or c in ("_", "-"))
+    audio_ext = _audio_extension_for_upload(
+        audio.content_type, getattr(audio, "filename", None)
+    )
+    storage_path = (
+        f"{real_attempt_id}/audio/{clean_q_id}_{timestamp}_{uuid.uuid4().hex[:8]}{audio_ext}"
+    )
+    content_type = audio.content_type or "audio/webm"
+    try:
+        actual_audio_path = upload_audio(
+            storage_path,
+            content,
+            content_type=content_type,
+            fast=True,
+        )
+    except Exception as upload_err:
+        logger.warning(
+            "Fast audio upload failed for attempt=%s question=%s: %s",
+            real_attempt_id,
+            question_id,
+            upload_err,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save your answer. Please retry.",
+        ) from upload_err
+    if not _is_durable_audio_path(actual_audio_path):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save your answer. Please retry.",
+        )
+
+    now_str = datetime.now(timezone.utc).isoformat()
+    answer_record: Dict[str, Any] = {
+        "attempt_id": real_attempt_id,
+        "question_id": question_id,
+        "question_prompt": prompt_text,
+        "question_category": category_text,
+        "is_practice": bool(is_practice),
+        "evaluation_status": ACCEPTED_ANSWER_STATUS,
+        "audio_storage_path": actual_audio_path,
+        "audio_duration_sec": round(duration_sec, 2),
+        "client_answer_id": client_answer_id,
+        "recording_saved": True,
+        "submitted_at": now_str,
+        "evaluation_attempts": 0,
+    }
+
+    # 4. Persist the durable queue entry before doing any optional work. If this
+    # write fails the browser retries the upload; remove the orphaned object.
+    try:
+        _persist_answer_record_strict(
+            supabase, target_app_id, question_id, answer_record, now_str
+        )
+    except HTTPException:
+        try:
+            if _is_durable_audio_path(actual_audio_path):
+                delete_media_file(actual_audio_path)
         except Exception:
             pass
+        raise
 
-    # 6. Record the audio in the media tracker.
-    try:
-        supabase.table("media").insert({
-            "attempt_id": real_attempt_id,
-            "media_type": "audio",
-            "storage_path": actual_audio_path,
-            "mime_type": audio.content_type or "audio/webm",
-            "size_bytes": len(content),
-        }).execute()
-    except Exception:
-        pass
+    # 5. Practice question: bounded inline STT-only microphone check. Confirmed
+    # speech or silence is stored immediately and returned. A provider outage
+    # leaves the already-stored ``received`` record queued for the worker and
+    # returns "processing" so the candidate can continue without waiting.
+    if is_practice:
+        settings = get_settings()
+        practice_timeout = float(
+            getattr(settings, "round3_practice_check_timeout_seconds", 8.0) or 8.0
+        )
+        eval_result = _run_practice_stt_check(
+            content,
+            content_type,
+            duration_sec,
+            timeout=practice_timeout,
+            max_attempts=1,
+        )
+        eval_status = str(eval_result.get("evaluation_status") or "").strip().lower()
+        if eval_status in {"practice", "no_speech"}:
+            final_record = _apply_eval_to_record(
+                answer_record, eval_result, now_str=datetime.now(timezone.utc).isoformat()
+            )
+            try:
+                _persist_answer_record_strict(
+                    supabase,
+                    target_app_id,
+                    question_id,
+                    final_record,
+                    final_record.get("evaluated_at"),
+                )
+            except HTTPException:
+                try:
+                    if _is_durable_audio_path(actual_audio_path):
+                        delete_media_file(actual_audio_path)
+                except Exception:
+                    pass
+                logger.warning(
+                    "Practice check result could not be persisted for %s/%s",
+                    real_attempt_id,
+                    question_id,
+                )
+                raise
+            answer_record = final_record
+        # Outage/timeout: leave the stored record in "received" for the worker.
 
-    signed_audio_url = create_signed_audio_url(actual_audio_path)
-    return {
-        "status": "ok",
-        "question_id": question_id,
-        "audio_url": signed_audio_url,
-        "evaluation": eval_result,
+    # 6. Non-critical bookkeeping (media row, score bookkeeping, orphan
+    # cleanup). The recording and answer record are already durable.
+    media_row = {
+        "attempt_id": real_attempt_id,
+        "media_type": "audio",
+        "storage_path": actual_audio_path,
+        "mime_type": content_type,
+        "size_bytes": len(content),
     }
+    if background_tasks is not None:
+        background_tasks.add_task(
+            _apply_answer_side_effects,
+            supabase,
+            real_attempt_id,
+            target_app_id,
+            None,
+            "Hold",
+            now_str,
+            media_row,
+        )
+        if previous_audio_path and previous_audio_path != actual_audio_path:
+            background_tasks.add_task(
+                _cleanup_orphaned_audio,
+                previous_audio_path,
+                actual_audio_path,
+            )
+    else:
+        _apply_answer_side_effects(
+            supabase,
+            real_attempt_id,
+            target_app_id,
+            None,
+            "Hold",
+            now_str,
+            media_row,
+        )
+        if previous_audio_path and previous_audio_path != actual_audio_path:
+            _cleanup_orphaned_audio(previous_audio_path, actual_audio_path)
+
+    return _answer_response_from_record(
+        answer_record,
+        duplicate=False,
+        response_status="accepted",
+    )
 
 
 @router.get("/attempts/{attempt_id}/answers")
@@ -2686,35 +4829,346 @@ def get_attempt_answers(
     target_app_id = str(attempt.get("application_id") or attempt_id)
     supabase = get_supabase()
 
+    _backfill_hr_answers(supabase, real_attempt_id, target_app_id)
+    details = {}
     try:
-        ans_res = supabase.table("hr_answers").select("*").eq("attempt_id", real_attempt_id).order("created_at", desc=False).execute()
-        raw_answers = ans_res.data or []
-    except Exception:
-        raw_answers = []
-
-    # Fallback to application_rounds
-    if not raw_answers:
-        try:
-            r3_res = supabase.table("application_rounds").select("details").eq("application_id", target_app_id).eq("round_number", 3).limit(1).execute()
-            r3_data = r3_res.data[0] if r3_res.data else {}
-            ans_map = (r3_data.get("details") or {}).get("answers") or {}
-            raw_answers = list(ans_map.values())
-        except Exception:
-            raw_answers = []
+        details_rows = (
+            supabase.table("application_rounds")
+            .select("details")
+            .eq("application_id", target_app_id)
+            .eq("round_number", 3)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if details_rows:
+            details = details_rows[0].get("details") or {}
+    except Exception as exc:
+        logger.warning(
+            "Could not fetch Round 3 details for answer load %s: %s",
+            target_app_id,
+            exc,
+        )
+    # Pending answers are evaluated by the background worker; reads never run
+    # STT/LLM inline. The stored record carries evaluation_status ("received",
+    # "processing", "completed", ...) for the client to display.
+    _backfill_hr_answers(supabase, real_attempt_id, target_app_id, details=details)
+    _details, answers_map = _load_attempt_answers(
+        supabase, real_attempt_id, target_app_id, details=details
+    )
+    raw_answers = list(answers_map.values())
 
     decorated = []
     for ans in raw_answers:
-        item = dict(ans)
-        path = ans.get("audio_storage_path")
+        q_id = ans.get("question_id")
+        matched_q = ALL_HR_QUESTIONS_FLAT.get(q_id) or next(
+            (q for q in STANDARD_HR_QUESTIONS if q["id"] == q_id), None
+        )
+        item = _normalize_answer_record(ans, matched_q)
+        path = item.get("audio_storage_path")
         item["audio_url"] = create_signed_audio_url(path) if path else None
 
-        q_id = ans.get("question_id")
-        matched_q = ALL_HR_QUESTIONS_FLAT.get(q_id) or next((q for q in STANDARD_HR_QUESTIONS if q["id"] == q_id), None)
-        item["question_prompt"] = matched_q["prompt"] if matched_q else (ans.get("question_prompt") or f"Question {q_id}")
-        item["question_category"] = matched_q["category"] if matched_q else (ans.get("question_category") or "behavioral")
+        if not item.get("question_prompt"):
+            item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
+        if not item.get("question_category"):
+            item["question_category"] = matched_q["category"] if matched_q else "behavioral"
         decorated.append(item)
 
     return decorated
+
+
+def _require_recruiter_user(user: Dict[str, Any]) -> None:
+    """Defense-in-depth check for direct calls that bypass the dependency."""
+    role = str((user or {}).get("role") or "").strip().lower()
+    if role not in {"recruiter", "admin"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a recruiter can re-score an answer.",
+        )
+
+
+def _rescore_stt_meta(stt: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "source": "audio_stt",
+        "provider": stt.get("provider") or "deepgram",
+        "model": stt.get("model") or "",
+        "prompt_version": TRANSCRIPTION_PROMPT_VERSION,
+        "language": stt.get("language") or "unknown",
+        "audio_quality": stt.get("audio_quality") or "unknown",
+        "confidence": stt.get("confidence"),
+        "duration_sec": stt.get("duration_sec"),
+        "word_count": stt.get("word_count"),
+        "wpm": stt.get("wpm"),
+        "unclear_ratio": stt.get("unclear_ratio"),
+        "request_id": stt.get("request_id"),
+        "notes": stt.get("notes") or "",
+        "reason_code": stt.get("reason_code") or "",
+    }
+
+
+@router.post("/attempts/{attempt_id}/answers/{question_id}/rescore")
+def rescore_hr_answer(
+    attempt_id: str,
+    question_id: str,
+    user: Dict[str, Any] = Depends(require_recruiter),
+) -> Dict[str, Any]:
+    """Re-runs scoring for one stored answer without changing its recording.
+
+    A recruiter may re-score an answer whose evaluation failed. The stored
+    transcript is reused when present; otherwise the saved recording is
+    transcribed again. The original answer, including every previous score and
+    reason code, is retained in ``rescore_history``.
+    """
+    _require_recruiter_user(user)
+
+    question_id = str(question_id or "").strip()
+    if not question_id:
+        raise HTTPException(status_code=422, detail="A question id is required.")
+
+    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=True)
+    real_attempt_id = str(attempt["id"])
+    target_app_id = str(attempt.get("application_id") or attempt_id)
+    supabase = get_supabase()
+
+    details, answers_map = _load_attempt_answers(
+        supabase, real_attempt_id, target_app_id
+    )
+    answer = answers_map.get(question_id)
+    if not isinstance(answer, dict):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No stored answer was found for this question.",
+        )
+
+    if answer.get("is_practice") or str(
+        answer.get("question_category") or ""
+    ).lower() == "practice":
+        raise HTTPException(
+            status_code=400,
+            detail="Practice answers are not scored.",
+        )
+
+    if _answer_is_final(answer):
+        scores = answer.get("scores") if isinstance(answer.get("scores"), dict) else {}
+        return {
+            "status": "already_scored",
+            "question_id": question_id,
+            "overall_score": scores.get("overall"),
+            "ai_recommendation": derive_round3_recommendation(
+                _optional_float(scores.get("overall")), answers_map
+            ),
+            "review_required": False,
+        }
+
+    transcript = str(answer.get("transcript") or "").strip()
+    audio_path = str(answer.get("audio_storage_path") or "").strip()
+    can_transcribe = bool(audio_path) and not audio_path.startswith(
+        ("emergency/", "practice/")
+    )
+    if not transcript and not can_transcribe:
+        raise HTTPException(
+            status_code=400,
+            detail="This answer has no transcript and no stored recording to re-score.",
+        )
+
+    settings = get_settings()
+    question_prompt = (
+        answer.get("question_prompt")
+        or (ALL_HR_QUESTIONS_FLAT.get(question_id) or {}).get("prompt")
+        or ""
+    )
+    category = (
+        answer.get("question_category")
+        or (ALL_HR_QUESTIONS_FLAT.get(question_id) or {}).get("category")
+        or "behavioral"
+    )
+    duration_sec = _optional_float(answer.get("audio_duration_sec")) or 0.0
+    stt_meta = answer.get("transcript_meta") or {}
+
+    if not transcript:
+        try:
+            audio_bytes = download_audio(audio_path)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Could not download stored recording %s for re-score: %s",
+                audio_path,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="The stored recording could not be loaded for re-scoring.",
+            ) from exc
+
+        stt = transcribe_spoken_audio(
+            audio_bytes,
+            _audio_mime_for_path(audio_path),
+            timeout=max(
+                0.25,
+                float(getattr(settings, "round3_stt_timeout_seconds", 12.0)),
+            ),
+            max_attempts=max(
+                1, int(getattr(settings, "round3_stt_max_attempts", 2))
+            ),
+        )
+        if (
+            stt.get("status") != "ok"
+            or not stt.get("audible")
+            or not str(stt.get("transcript") or "").strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    stt.get("reason")
+                    or "The stored recording could not be transcribed. The answer was left unchanged."
+                ),
+            )
+        transcript = str(stt.get("transcript") or "").strip()
+        stt_meta = _rescore_stt_meta(stt)
+        duration_sec = float(stt.get("duration_sec") or duration_sec or 0.0)
+
+    result = evaluate_hr_answer_transcript(
+        transcript,
+        question_prompt,
+        category,
+        duration_sec=duration_sec,
+        api_key=settings.gemini_api_key,
+        timeout=max(
+            0.25, float(getattr(settings, "round3_llm_timeout_seconds", 10.0))
+        ),
+        max_models=max(1, int(getattr(settings, "round3_llm_max_models", 2))),
+    )
+    if result.get("evaluation_status") != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                result.get("ai_reasoning")
+                or "The answer could not be re-scored. The original record was left unchanged."
+            ),
+        )
+
+    now_str = datetime.now(timezone.utc).isoformat()
+    rescored_by = str(user.get("email") or user.get("id") or "recruiter")
+    history = list(answer.get("rescore_history") or [])
+    history.append(
+        {
+            "at": now_str,
+            "by": rescored_by,
+            "previous_evaluation_status": answer.get("evaluation_status"),
+            "previous_reason_code": answer.get("reason_code") or "",
+            "previous_scores": (
+                dict(answer.get("scores"))
+                if isinstance(answer.get("scores"), dict)
+                else {}
+            ),
+        }
+    )
+
+    updated = dict(answer)
+    updated.update(
+        {
+            "question_id": question_id,
+            "question_prompt": question_prompt,
+            "question_category": category,
+            "transcript": transcript,
+            "transcript_meta": stt_meta,
+            "audible": result.get("audible", True),
+            "evidence_quotes": result.get("evidence_quotes") or [],
+            "evidence_quotes_dropped": result.get("evidence_quotes_dropped", 0),
+            "scores": result.get("scores") or {},
+            "delivery_metrics": result.get("delivery_metrics") or {},
+            "ai_reasoning": result.get("ai_reasoning") or "",
+            "strengths": result.get("strengths") or [],
+            "improvements": result.get("improvements") or [],
+            "injection_attempt": result.get("injection_attempt", False),
+            "needs_human_review": bool(result.get("needs_human_review", False)),
+            "review_reasons": result.get("review_reasons") or [],
+            "evaluation_status": "completed",
+            "reason_code": result.get("reason_code") or "",
+            "retryable": bool(result.get("retryable")),
+            "speech_detected": bool(result.get("audible", True)),
+            "rescored_at": now_str,
+            "rescored_by": rescored_by,
+            "rescore_history": history,
+        }
+    )
+
+    hr_row = _hr_answer_row_from_record(real_attempt_id, question_id, updated)
+    if hr_row:
+        _write_hr_answer_row(supabase, hr_row)
+
+    merged_details = _merge_answer_into_details(
+        supabase, target_app_id, question_id, updated
+    )
+    if merged_details is None:
+        avg_score, rec = _legacy_sync_answer_to_details(
+            supabase, target_app_id, question_id, updated, now_str
+        )
+        merged_answers = dict(answers_map)
+        merged_answers[question_id] = updated
+        review_required = bool(
+            is_round3_score_near_threshold(avg_score)
+            or round3_answers_have_unscored(merged_answers)
+        )
+    else:
+        merged_answers = merged_details.get("answers")
+        if not isinstance(merged_answers, dict):
+            merged_answers = {}
+        avg_score, rec = _compute_running_score(merged_answers)
+        review_required = bool(
+            is_round3_score_near_threshold(avg_score)
+            or round3_answers_have_unscored(merged_answers)
+        )
+        round_details = dict(merged_details)
+        round_details["overall_score"] = avg_score
+        round_details["ai_recommendation"] = rec
+        round_details["review_required"] = review_required
+        try:
+            (
+                supabase.table("application_rounds")
+                .update({"score": avg_score, "details": round_details})
+                .eq("application_id", target_app_id)
+                .eq("round_number", 3)
+                .execute()
+            )
+        except Exception as round_err:
+            logger.warning(
+                "Could not update the re-scored Round 3 result for %s: %s",
+                target_app_id,
+                round_err,
+            )
+
+    try:
+        (
+            supabase.table("hr_attempts")
+            .update(
+                {
+                    "overall_score": avg_score,
+                    "ai_recommendation": rec,
+                    "updated_at": now_str,
+                }
+            )
+            .eq("id", real_attempt_id)
+            .execute()
+        )
+    except Exception as attempt_err:
+        logger.warning(
+            "Could not update the re-scored attempt %s: %s",
+            real_attempt_id,
+            attempt_err,
+        )
+
+    return {
+        "status": "rescored",
+        "question_id": question_id,
+        "overall_score": avg_score,
+        "ai_recommendation": rec,
+        "review_required": review_required,
+        "evaluation_status": "completed",
+        "transcript": transcript,
+    }
 
 
 class AttemptSubmitPayload(BaseModel):
@@ -2723,132 +5177,145 @@ class AttemptSubmitPayload(BaseModel):
     consent_version: Optional[str] = "1.0"
 
 
-@router.post("/attempts/{attempt_id}/submit")
-async def submit_hr_attempt(
-    attempt_id: str,
-    payload: AttemptSubmitPayload,
-    user: Dict[str, Any] = Depends(get_current_user),
-) -> Dict[str, Any]:
-    """Submits the candidate's HR interview attempt, computes authentic answer scores, and finalizes the proctoring score."""
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
-    if attempt.get("status") in {"abandoned", "disqualified"}:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This interview attempt is no longer active.",
-        )
-
-    real_attempt_id = str(attempt["id"])
-    target_app_id = str(attempt.get("application_id") or attempt_id)
-    supabase = get_supabase()
-
-    # A completed attempt is terminal, even when AI scoring was unavailable
-    # and the stored score is null.
-    if attempt.get("status") == "completed" or attempt.get("completed_at"):
-        return {
-            "status": "completed",
-            "attempt_id": real_attempt_id,
-            "overall_score": attempt.get("overall_score"),
-            "proctoring_risk_score": attempt.get("proctoring_risk_score", 0),
-            "proctoring_severity": attempt.get("proctoring_severity", "SAFE"),
-            "ai_recommendation": attempt.get("ai_recommendation", "Hold"),
-        }
-
-    # Recompute risk score from stored events (dedicated table or Round 3 row).
-    raw_events = _load_proctor_events(supabase, real_attempt_id, target_app_id)
-    risk_score, severity, _ = calculate_proctoring_risk(raw_events)
-
-    now_str = datetime.now(timezone.utc).isoformat()
-
-    # Read existing application_rounds details to preserve metadata and answers.
-    existing_details = {}
-    r3_rows = []
+def _round3_round_row(supabase: Any, application_id: str) -> Dict[str, Any]:
+    """Reads the Round 3 application_rounds row, tolerating DB errors."""
     try:
         r3_res = (
             supabase.table("application_rounds")
             .select("*")
-            .eq("application_id", target_app_id)
+            .eq("application_id", application_id)
             .eq("round_number", 3)
             .execute()
         )
-        r3_rows = r3_res.data or []
-        if r3_rows:
-            existing_details = r3_rows[0].get("details") or {}
+        rows = r3_res.data or []
+        if rows and isinstance(rows[0], dict):
+            return dict(rows[0])
     except Exception as fetch_err:
         logger.warning("Could not fetch application_rounds details: %s", fetch_err)
+    return {}
 
-    answers_map: Dict[str, Dict[str, Any]] = {}
-    details_answers = existing_details.get("answers")
-    if isinstance(details_answers, dict):
-        answers_map.update({
-            str(qid): ans for qid, ans in details_answers.items() if isinstance(ans, dict)
-        })
 
-    # hr_answers is the canonical store when available; overlay it on details.
+def _upsert_round3_row(
+    supabase: Any,
+    application_id: str,
+    *,
+    round_status_candidates: Tuple[str, ...],
+    score: Optional[float],
+    completed_at: Optional[str],
+    details: Dict[str, Any],
+) -> bool:
+    for candidate_status in round_status_candidates:
+        try:
+            supabase.table("application_rounds").upsert(
+                {
+                    "application_id": application_id,
+                    "round_number": 3,
+                    "round_type": "HR Interview",
+                    "round_status": candidate_status,
+                    "pass_mark": ROUND3_PASS_MARK,
+                    "score": score,
+                    "completed_at": completed_at,
+                    "details": details,
+                },
+                on_conflict="application_id,round_number",
+            ).execute()
+            return True
+        except Exception as round_save_err:
+            logger.debug(
+                "Round 3 status '%s' not accepted by constraint, trying next: %s",
+                candidate_status,
+                round_save_err,
+            )
+    logger.warning("Could not persist round 3 into application_rounds with any status.")
+    return False
+
+
+def _keep_application_in_interview_stage(
+    supabase: Any, application_id: str, now_str: str
+) -> None:
+    """Keeps the application in the interview stage without overwriting offers."""
     try:
-        ans_res = (
-            supabase.table("hr_answers")
-            .select("*")
-            .eq("attempt_id", real_attempt_id)
+        app_res = (
+            supabase.table("applications")
+            .select("current_stage")
+            .eq("id", application_id)
+            .limit(1)
             .execute()
         )
-        for ans_row in (ans_res.data or []):
-            qid = str(ans_row.get("question_id") or "")
-            if qid:
-                answers_map[qid] = ans_row
-    except Exception as ans_err:
-        logger.warning("Could not fetch hr_answers rows: %s", ans_err)
+        current_stage = (app_res.data or [{}])[0].get("current_stage")
+        if current_stage not in {"Offer", "Closed"}:
+            supabase.table("applications").update(
+                {
+                    "current_stage": "Interview",
+                    "updated_at": now_str,
+                }
+            ).eq("id", application_id).execute()
+    except Exception:
+        pass
 
-    # Required answers: exactly the five scored questions this candidate was
-    # served. This must use the same selection as GET /questions — treating
-    # "every active question" as required would make a submission look
-    # incomplete as soon as the bank holds more than five questions.
-    expected_questions = load_round3_questions(supabase, target_app_id)
+
+def _finalize_round3_attempt(
+    supabase: Any,
+    attempt_id: str,
+    application_id: str,
+    *,
+    precheck_data: Optional[Dict[str, Any]] = None,
+    consent_at: Optional[str] = None,
+    consent_version: Optional[str] = None,
+    now_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes and persists the final Round 3 score once every answer is terminal.
+
+    Shared by ``POST /submit`` (when all answers are already evaluated) and the
+    background worker (after the last queued answer finishes). Idempotent:
+    calling it again recomputes the same totals from the stored answers.
+    """
+    now_value = now_str or datetime.now(timezone.utc).isoformat()
+    r3_row = _round3_round_row(supabase, application_id)
+    existing_details = r3_row.get("details") or {}
+    if not isinstance(existing_details, dict):
+        existing_details = {}
+
+    raw_events = _load_proctor_events(supabase, attempt_id, application_id)
+    risk_score, severity, _ = calculate_proctoring_risk(raw_events)
+
+    _backfill_hr_answers(
+        supabase, attempt_id, application_id, details=existing_details
+    )
+    existing_details, answers_map = _load_attempt_answers(
+        supabase, attempt_id, application_id, details=existing_details
+    )
+
+    saved_questions = existing_details.get("served_questions")
+    if isinstance(saved_questions, list) and saved_questions:
+        expected_questions = saved_questions
+    else:
+        expected_questions = load_round3_questions(supabase, application_id)
 
     required_questions = [
-        q for q in expected_questions
+        q
+        for q in expected_questions
         if str(q.get("category") or "").lower() != "practice"
         and not q.get("is_practice")
     ]
     practice_ids = {
         str(q.get("id") or "")
         for q in expected_questions
-        if str(q.get("category") or "").lower() == "practice" or q.get("is_practice")
+        if str(q.get("category") or "").lower() == "practice"
+        or q.get("is_practice")
     }
+    expected_ids = {str(q.get("id") or "") for q in expected_questions}
 
-    missing_questions = []
-    unscored_questions = []
+    manual_review_questions = []
     for q in required_questions:
         qid = str(q.get("id") or "")
         answer = answers_map.get(qid)
-        if not answer:
-            missing_questions.append(qid)
-            continue
-        # A stored audio file alone is not an answer. The transcript must be
-        # present and scored; otherwise a silent recording could be submitted
-        # and averaged as if the question had been answered.
-        if not _answer_is_final(answer):
-            unscored_questions.append(qid)
-
-    if required_questions and (missing_questions or unscored_questions):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Please record a clear answer to all {len(required_questions)} interview "
-                f"questions before submitting. {len(missing_questions)} unanswered and "
-                f"{len(unscored_questions)} without a usable transcript. Re-record the "
-                "flagged answers and check that your microphone is unmuted."
-            ),
-        )
-    if not answers_map:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No interview answers were found for this attempt.",
-        )
+        if isinstance(answer, dict) and _answer_needs_manual_review(answer):
+            manual_review_questions.append(qid)
 
     # Score only answered, non-practice questions that belong to this
     # candidate's expected question set. Extra/stale answer rows must never
     # inflate the average.
-    expected_ids = {str(q.get("id") or "") for q in expected_questions}
     scores_list: List[float] = []
     for qid, answer in answers_map.items():
         if qid not in expected_ids:
@@ -2868,9 +5335,6 @@ async def submit_hr_attempt(
             except (ValueError, TypeError):
                 continue
 
-    # A required question is "unscored" when it was answered but produced no
-    # overall score (no speech, STT outage, evaluator outage) or was not
-    # answered at all. Any of those must block a Reject recommendation.
     unscored_required = 0
     for qid in expected_ids:
         if qid in practice_ids:
@@ -2887,119 +5351,478 @@ async def submit_hr_attempt(
         if not (isinstance(score_obj, dict) and score_obj.get("overall") is not None):
             unscored_required += 1
 
+    review_reasons = set()
+    practice_no_speech = False
+    for qid, answer in list(answers_map.items()):
+        if not isinstance(answer, dict):
+            continue
+        is_practice = qid in practice_ids or bool(answer.get("is_practice")) or str(
+            answer.get("question_category") or ""
+        ).lower() == "practice"
+        status = str(answer.get("evaluation_status") or "").strip().lower()
+        if is_practice and status == "no_speech":
+            practice_no_speech = True
+            flagged = dict(answer)
+            flagged["needs_human_review"] = True
+            reasons = list(flagged.get("review_reasons") or [])
+            if "practice_no_speech" not in reasons:
+                reasons.append("practice_no_speech")
+            flagged["review_reasons"] = reasons
+            answers_map[qid] = flagged
+            answer = flagged
+        if not is_practice and status == "no_speech":
+            review_reasons.add("no_speech")
+            flagged = dict(answer)
+            flagged["needs_human_review"] = True
+            reasons = list(flagged.get("review_reasons") or [])
+            if "no_speech" not in reasons:
+                reasons.append("no_speech")
+            flagged["review_reasons"] = reasons
+            answers_map[qid] = flagged
+            answer = flagged
+        for reason in answer.get("review_reasons") or []:
+            if reason:
+                review_reasons.add(str(reason))
+        if status == MANUAL_REVIEW_STATUS:
+            review_reasons.add("manual_review")
+
     final_score = round(sum(scores_list) / len(scores_list), 1) if scores_list else None
     if final_score is not None:
-        if unscored_required > 0:
-            ai_rec = "Hold"
-        else:
-            ai_rec = (
-                "Advance"
-                if final_score >= ROUND3_DECISION_THRESHOLDS["advance"]
-                else "Hold"
-                if final_score >= ROUND3_DECISION_THRESHOLDS["hold"]
-                else "Reject"
-            )
+        ai_rec = derive_round3_recommendation(final_score, answers_map)
+        near_threshold = is_round3_score_near_threshold(final_score)
+        review_required = (
+            near_threshold
+            or bool(unscored_required)
+            or bool(manual_review_questions)
+            or practice_no_speech
+        )
         ai_summary = (
             f"Candidate completed Round 3 AI HR Interview with an overall evaluation score of {final_score:g}%. "
             f"Spoken delivery demonstrated structured responses across {len(scores_list)} questions. "
             f"In-browser integrity monitoring rated session as {severity} risk (score: {risk_score}/100)."
         )
+        if near_threshold:
+            ai_summary += (
+                " The overall score is within the review margin of a decision threshold "
+                "and requires a recruiter decision."
+            )
         if unscored_required:
             ai_summary += (
                 f" {unscored_required} required answer(s) could not be scored and need human review."
             )
     else:
         ai_rec = "Hold"
+        review_required = True
         ai_summary = (
             "Candidate responses were recorded, but AI scoring was unavailable. "
             "Manual recruiter review is required."
         )
 
+    effective_precheck = (
+        precheck_data
+        if precheck_data
+        else (existing_details.get("precheck_data") or {})
+    )
+    effective_consent_at = (
+        consent_at or existing_details.get("consent_at") or now_value
+    )
+    effective_consent_version = (
+        consent_version or existing_details.get("consent_version") or "1.0"
+    )
+    completed_at = existing_details.get("completed_at") or now_value
+
     # Update hr_attempts record (no-op when the optional table is absent).
     update_data = {
         "status": "completed",
-        "completed_at": now_str,
+        "completed_at": completed_at,
         "overall_score": final_score,
         "proctoring_risk_score": risk_score,
         "proctoring_severity": severity,
         "ai_recommendation": ai_rec,
-        "updated_at": now_str,
+        "updated_at": now_value,
     }
-    if payload.precheck_data:
-        update_data["precheck_data"] = payload.precheck_data
-    if payload.consent_at:
-        update_data["consent_at"] = payload.consent_at
+    if effective_precheck:
+        update_data["precheck_data"] = effective_precheck
+    if effective_consent_at:
+        update_data["consent_at"] = effective_consent_at
 
     try:
-        supabase.table("hr_attempts").update(update_data).eq("id", real_attempt_id).execute()
+        supabase.table("hr_attempts").update(update_data).eq(
+            "id", attempt_id
+        ).execute()
     except Exception as att_up_err:
         logger.warning("Could not update hr_attempts: %s", att_up_err)
 
-    existing_details.update({
-        "completed_at": now_str,
-        "answers": answers_map,
-        "overall_score": final_score,
-        "proctoring": {
-            "risk_score": risk_score,
-            "severity": severity,
-            "events_count": len(raw_events),
-        },
-        "precheck_data": payload.precheck_data,
-        "consent_at": payload.consent_at or now_str,
-        "consent_version": payload.consent_version or "1.0",
-        "ai_recommendation": ai_rec,
-        "ai_summary": ai_summary,
-        "review_status": "Under Review",
-    })
+    existing_details.update(
+        {
+            "completed_at": completed_at,
+            "evaluated_at": now_value,
+            "evaluation_status": "completed",
+            "answers": answers_map,
+            "overall_score": final_score,
+            "proctoring": {
+                "risk_score": risk_score,
+                "severity": severity,
+                "events_count": len(raw_events),
+            },
+            "precheck_data": effective_precheck,
+            "consent_at": effective_consent_at,
+            "consent_version": effective_consent_version,
+            "ai_recommendation": ai_rec,
+            "ai_summary": ai_summary,
+            "review_status": "Under Review",
+            "review_required": review_required,
+            "review_reasons": sorted(review_reasons),
+            "needs_human_review": bool(review_required or review_reasons),
+            "proctoring_risk_score": risk_score,
+            "proctoring_severity": severity,
+        }
+    )
+    existing_details.pop("pending_evaluation_questions", None)
 
-    # The round always lands in human review. Never auto-pass or auto-fail.
-    round_upsert_success = False
-    for candidate_status in ("Under Review", "In Progress"):
-        try:
-            supabase.table("application_rounds").upsert({
-                "application_id": target_app_id,
-                "round_number": 3,
-                "round_type": "HR Interview",
-                "round_status": candidate_status,
-                "pass_mark": ROUND3_PASS_MARK,
-                "score": final_score,
-                "completed_at": now_str,
-                "details": existing_details,
-            }, on_conflict="application_id,round_number").execute()
-            round_upsert_success = True
-            break
-        except Exception as round_save_err:
-            logger.debug("Round 3 status '%s' not accepted by constraint, trying next: %s", candidate_status, round_save_err)
+    # A completed round always lands in human review. Never auto-pass or
+    # auto-fail, and never persist a score-derived final decision.
+    existing_details.pop("final_decision", None)
+    existing_details.pop("finalized_by", None)
+    existing_details.pop("finalized_at", None)
+    _upsert_round3_row(
+        supabase,
+        application_id,
+        round_status_candidates=("Under Review", "In Progress"),
+        score=final_score,
+        completed_at=completed_at,
+        details=existing_details,
+    )
 
-    if not round_upsert_success:
-        logger.warning("Could not persist round 3 into application_rounds with any status.")
-
-    # Keep the application in the interview stage without overwriting a
-    # terminal offer/closed stage.
-    try:
-        app_res = (
-            supabase.table("applications")
-            .select("current_stage")
-            .eq("id", target_app_id)
-            .limit(1)
-            .execute()
-        )
-        current_stage = (app_res.data or [{}])[0].get("current_stage")
-        if current_stage not in {"Offer", "Closed"}:
-            supabase.table("applications").update({
-                "current_stage": "Interview",
-                "updated_at": now_str,
-            }).eq("id", target_app_id).execute()
-    except Exception:
-        pass
+    _keep_application_in_interview_stage(supabase, application_id, now_value)
+    _invalidate_attempt_lookup_cache(attempt_id, application_id)
 
     return {
         "status": "completed",
-        "attempt_id": real_attempt_id,
+        "attempt_id": attempt_id,
+        "evaluation_status": "completed",
         "overall_score": final_score,
         "proctoring_risk_score": risk_score,
         "proctoring_severity": severity,
         "ai_recommendation": ai_rec,
+    }
+
+
+@router.post("/attempts/{attempt_id}/submit")
+async def submit_hr_attempt(
+    attempt_id: str,
+    payload: AttemptSubmitPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Locks the candidate's HR interview attempt and finalizes it in background.
+
+    Every required question must already have a durable recording. Answers still
+    queued/processing are accepted; the attempt is marked completed and the
+    background worker finishes scoring and finalization once all answers are
+    terminal. If everything is already terminal, the final score is computed
+    immediately through the shared finalizer.
+    """
+    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    if attempt.get("status") in {"abandoned", "disqualified"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This interview attempt is no longer active.",
+        )
+
+    real_attempt_id = str(attempt["id"])
+    target_app_id = str(attempt.get("application_id") or attempt_id)
+    supabase = get_supabase()
+
+    # A completed attempt is terminal, even when evaluation is still running or
+    # AI scoring was unavailable and the stored score is null.
+    if attempt.get("status") == "completed" or attempt.get("completed_at"):
+        r3_row = _round3_round_row(supabase, target_app_id)
+        details = r3_row.get("details") or {}
+        if str(details.get("evaluation_status") or "").strip().lower() == "processing":
+            return {
+                "status": "processing",
+                "attempt_id": real_attempt_id,
+                "evaluation_status": "processing",
+                "overall_score": r3_row.get("score", attempt.get("overall_score")),
+                "proctoring_risk_score": details.get(
+                    "proctoring_risk_score",
+                    attempt.get("proctoring_risk_score", 0),
+                ),
+                "proctoring_severity": details.get(
+                    "proctoring_severity",
+                    attempt.get("proctoring_severity", "SAFE"),
+                ),
+                "ai_recommendation": details.get(
+                    "ai_recommendation", attempt.get("ai_recommendation", "Hold")
+                ),
+            }
+        return {
+            "status": "completed",
+            "attempt_id": real_attempt_id,
+            "overall_score": attempt.get("overall_score"),
+            "proctoring_risk_score": attempt.get("proctoring_risk_score", 0),
+            "proctoring_severity": attempt.get("proctoring_severity", "SAFE"),
+            "ai_recommendation": attempt.get("ai_recommendation", "Hold"),
+        }
+
+    # Recompute risk score from stored events (dedicated table or Round 3 row).
+    raw_events = _load_proctor_events(supabase, real_attempt_id, target_app_id)
+    risk_score, severity, _ = calculate_proctoring_risk(raw_events)
+
+    now_str = datetime.now(timezone.utc).isoformat()
+
+    r3_row = _round3_round_row(supabase, target_app_id)
+    existing_details = r3_row.get("details") or {}
+    if not isinstance(existing_details, dict):
+        existing_details = {}
+
+    # Repair a split write before reading: details may contain an answer that
+    # never reached hr_answers. Insert-only, so an existing row is untouched.
+    _backfill_hr_answers(
+        supabase, real_attempt_id, target_app_id, details=existing_details
+    )
+
+    # Merge the trimmed hr_answers rows over the full details records. Replacing
+    # the full record drops evaluation_status/question_category/is_practice and
+    # makes every scored answer look like it has no usable transcript.
+    existing_details, answers_map = _load_attempt_answers(
+        supabase,
+        real_attempt_id,
+        target_app_id,
+        details=existing_details,
+    )
+
+    # Required answers: exactly the five scored questions this candidate was
+    # served. Prefer the snapshot saved at attempt start; legacy attempts fall
+    # back to the deterministic draw.
+    saved_questions = existing_details.get("served_questions")
+    if isinstance(saved_questions, list) and saved_questions:
+        expected_questions = saved_questions
+    else:
+        expected_questions = load_round3_questions(supabase, target_app_id)
+
+    required_questions = [
+        q
+        for q in expected_questions
+        if str(q.get("category") or "").lower() != "practice"
+        and not q.get("is_practice")
+    ]
+
+    missing_questions = []
+    unscored_questions = []
+    manual_review_questions = []
+    no_speech_questions = []
+    for q in required_questions:
+        qid = str(q.get("id") or "")
+        answer = answers_map.get(qid)
+        if not isinstance(answer, dict):
+            missing_questions.append(qid)
+            continue
+        if _answer_is_final(answer):
+            continue
+        # A saved recording whose server-side evaluation failed is submittable
+        # for manual review.
+        if _answer_needs_manual_review(answer):
+            manual_review_questions.append(qid)
+            continue
+        eval_status = str(answer.get("evaluation_status") or "").strip().lower()
+        durable_audio = _is_durable_audio_path(answer.get("audio_storage_path"))
+        # Queued or leased answers (including practice) are accepted: the job
+        # is already durable and the worker will finish evaluation.
+        if eval_status in PENDING_ANSWER_STATUSES:
+            if durable_audio:
+                continue
+            missing_questions.append(qid)
+            continue
+        # Confirmed silence with a saved recording is terminal and flagged for
+        # recruiter review instead of trapping the candidate in a re-record loop.
+        if eval_status == "no_speech":
+            if durable_audio:
+                no_speech_questions.append(qid)
+                continue
+            missing_questions.append(qid)
+            continue
+        if not answer.get("audio_storage_path"):
+            missing_questions.append(qid)
+        else:
+            unscored_questions.append(qid)
+
+    if required_questions and (missing_questions or unscored_questions):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Please record a clear answer to all {len(required_questions)} interview "
+                f"questions before submitting. {len(missing_questions)} unanswered and "
+                f"{len(unscored_questions)} without a usable transcript. Re-record the "
+                "flagged answers and check that your microphone is unmuted."
+            ),
+        )
+    if not answers_map:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No interview answers were found for this attempt.",
+        )
+
+    expected_ids = {str(q.get("id") or "") for q in expected_questions}
+    relevant_ids = expected_ids or set(answers_map)
+    pending_ids = [
+        qid
+        for qid, answer in answers_map.items()
+        if qid in relevant_ids
+        and isinstance(answer, dict)
+        and _answer_is_pending(answer)
+    ]
+
+    if pending_ids:
+        # Lock the attempt immediately. Evaluation continues in the background;
+        # the worker finalizes the round once every pending answer is terminal.
+        update_data = {
+            "status": "completed",
+            "completed_at": now_str,
+            "overall_score": None,
+            "proctoring_risk_score": risk_score,
+            "proctoring_severity": severity,
+            "ai_recommendation": "Hold",
+            "updated_at": now_str,
+        }
+        if payload.precheck_data:
+            update_data["precheck_data"] = payload.precheck_data
+        if payload.consent_at:
+            update_data["consent_at"] = payload.consent_at
+        try:
+            supabase.table("hr_attempts").update(update_data).eq(
+                "id", real_attempt_id
+            ).execute()
+        except Exception as att_up_err:
+            logger.warning("Could not update hr_attempts: %s", att_up_err)
+
+        existing_details.update(
+            {
+                "completed_at": now_str,
+                "answers": answers_map,
+                "evaluation_status": "processing",
+                "overall_score": None,
+                "proctoring": {
+                    "risk_score": risk_score,
+                    "severity": severity,
+                    "events_count": len(raw_events),
+                },
+                "precheck_data": (
+                    payload.precheck_data
+                    or existing_details.get("precheck_data")
+                    or {}
+                ),
+                "consent_at": (
+                    payload.consent_at
+                    or existing_details.get("consent_at")
+                    or now_str
+                ),
+                "consent_version": (
+                    payload.consent_version
+                    or existing_details.get("consent_version")
+                    or "1.0"
+                ),
+                "ai_recommendation": "Hold",
+                "ai_summary": (
+                    "Interview submitted. Your answers are being evaluated in the background."
+                ),
+                "review_status": "Under Review",
+                "review_required": True,
+                "pending_evaluation_questions": pending_ids,
+                "proctoring_risk_score": risk_score,
+                "proctoring_severity": severity,
+            }
+        )
+        existing_details.pop("final_decision", None)
+        existing_details.pop("finalized_by", None)
+        existing_details.pop("finalized_at", None)
+        _upsert_round3_row(
+            supabase,
+            target_app_id,
+            round_status_candidates=("Under Review", "In Progress"),
+            score=None,
+            completed_at=now_str,
+            details=existing_details,
+        )
+        _keep_application_in_interview_stage(supabase, target_app_id, now_str)
+        _invalidate_attempt_lookup_cache(real_attempt_id, target_app_id)
+        return {
+            "status": "processing",
+            "attempt_id": real_attempt_id,
+            "evaluation_status": "processing",
+            "overall_score": None,
+            "proctoring_risk_score": risk_score,
+            "proctoring_severity": severity,
+            "ai_recommendation": "Hold",
+        }
+
+    return _finalize_round3_attempt(
+        supabase,
+        real_attempt_id,
+        target_app_id,
+        precheck_data=payload.precheck_data,
+        consent_at=payload.consent_at,
+        consent_version=payload.consent_version,
+        now_str=now_str,
+    )
+
+
+IDENTITY_FIELD_NAMES = {
+    "candidate_name",
+    "candidate_email",
+    "candidate_id",
+    "candidate_phone",
+    "candidate_phone_number",
+    "full_name",
+    "email",
+    "phone",
+    "phone_number",
+    "profile_id",
+}
+
+
+def _strip_candidate_identity(value: Any) -> Any:
+    """Scrubs candidate-identifying fields from a report payload.
+
+    The Round 3 report is reviewed for scoring and integrity, not to re-identify
+    the person. Keeping names, emails, and profile ids in the report turns every
+    export or downstream review into an identity-bearing record, so only the
+    aggregate decision data is returned.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _strip_candidate_identity(item)
+            for key, item in value.items()
+            if str(key).strip().lower() not in IDENTITY_FIELD_NAMES
+        }
+    if isinstance(value, list):
+        return [_strip_candidate_identity(item) for item in value]
+    return value
+
+
+def _round3_answer_aggregate(answers: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Summarizes answer coverage without repeating candidate content."""
+    total = len(answers)
+    scored = 0
+    unscored = 0
+    by_category: Dict[str, int] = {}
+    for answer in answers:
+        if not isinstance(answer, dict):
+            continue
+        scores = answer.get("scores")
+        has_score = isinstance(scores, dict) and scores.get("overall") is not None
+        evaluation_status = str(answer.get("evaluation_status") or "").lower()
+        if has_score or evaluation_status in {"completed", "scored"}:
+            scored += 1
+        else:
+            unscored += 1
+        category = str(answer.get("question_category") or "unknown")
+        by_category[category] = by_category.get(category, 0) + 1
+    return {
+        "total": total,
+        "scored": scored,
+        "unscored": unscored,
+        "by_category": by_category,
     }
 
 
@@ -3016,52 +5839,50 @@ def get_hr_application_report(
     r3_res = supabase.table("application_rounds").select("*").eq("application_id", application_id).eq("round_number", 3).limit(1).execute()
     r3_data = r3_res.data[0] if r3_res.data else {}
     details = r3_data.get("details") or {}
-    raw_answers = details.get("answers")
-    answers_map = dict(raw_answers) if isinstance(raw_answers, dict) else {}
 
-    # If answers_map is empty, check hr_answers table (optional deployment table)
     att_id = None
     try:
         att_res = supabase.table("hr_attempts").select("id").eq("application_id", application_id).order("created_at", desc=True).limit(1).execute()
         if att_res.data:
             att_id = att_res.data[0]["id"]
-            if not answers_map:
-                ans_res = supabase.table("hr_answers").select("*").eq("attempt_id", att_id).execute()
-                for a in (ans_res.data or []):
-                    answers_map[str(a.get("question_id"))] = a
     except Exception:
         att_id = None
 
-    # Decorate answers with signed audio URLs and the Round 3 metadata that the
-    # optional hr_answers table does not store (scores, review flags, transcripts).
+    # Repair a split write before reading. Insert-only and idempotent.
+    _backfill_hr_answers(
+        supabase, att_id or application_id, application_id, details=details
+    )
+
+    # Merge the complete details records with the trimmed hr_answers rows so the
+    # report has transcripts, scores and evaluation metadata regardless of which
+    # store is complete.
+    details, answers_map = _load_attempt_answers(
+        supabase, att_id or application_id, application_id, details=details
+    )
+
+    # Background worker owns evaluation; the report simply reflects stored
+    # state and exposes an explicit evaluating flag for processing interlocks.
+    evaluation_status = str(details.get("evaluation_status") or "").strip().lower()
+    has_pending_answers = any(
+        _answer_is_pending(ans) for ans in answers_map.values() if isinstance(ans, dict)
+    )
+    evaluating = bool(has_pending_answers) or evaluation_status in PENDING_ANSWER_STATUSES
+    if evaluating:
+        evaluation_status = "processing"
+    elif not evaluation_status and details.get("completed_at"):
+        evaluation_status = "completed"
+
+    # Decorate answers with signed audio URLs and the merged Round 3 metadata.
     answers_list = []
     for q_id, ans in answers_map.items():
         if not isinstance(ans, dict):
             continue
         ans_item = dict(ans)
         matched_q = ALL_HR_QUESTIONS_FLAT.get(q_id) or next((q for q in STANDARD_HR_QUESTIONS if q["id"] == q_id), None)
-        ans_item["question_prompt"] = matched_q["prompt"] if matched_q else ans_item.get("question_prompt", f"Question {q_id}")
-        ans_item["question_category"] = matched_q["category"] if matched_q else ans_item.get("question_category", "behavioral")
-        stored_answer = answers_map.get(q_id)
-        if isinstance(stored_answer, dict):
-            for key in (
-                "evaluation_status",
-                "audible",
-                "review_reasons",
-                "transcript_meta",
-                "reason_code",
-                "retryable",
-                "speech_detected",
-                "needs_human_review",
-                "delivery_metrics",
-                "scores",
-                "transcript",
-                "ai_reasoning",
-                "strengths",
-                "improvements",
-            ):
-                if ans_item.get(key) in (None, "", [], {}) and key in stored_answer:
-                    ans_item[key] = stored_answer.get(key)
+        if not ans_item.get("question_prompt"):
+            ans_item["question_prompt"] = matched_q["prompt"] if matched_q else f"Question {q_id}"
+        if not ans_item.get("question_category"):
+            ans_item["question_category"] = matched_q["category"] if matched_q else "behavioral"
         answers_list.append(ans_item)
 
     answers_list.sort(key=lambda x: str(x.get("question_id", "")))
@@ -3174,6 +5995,8 @@ def get_hr_application_report(
             ev_item["snapshot_url"] = snapshot_path_map.get(ev_type)
         proctoring_events.append(ev_item)
 
+    evidence_incomplete = bool(details.get("proctoring_evidence_incomplete"))
+    evidence_gap = details.get("proctoring_evidence_gap")
     proctoring = {
         **{
             key: value
@@ -3187,6 +6010,8 @@ def get_hr_application_report(
         "breakdown": risk_summary.get("breakdown", []),
         "events": proctoring_events,
         "snapshots": stored_snapshots,
+        "evidence_incomplete": evidence_incomplete,
+        "evidence_gap": evidence_gap,
     }
 
     overall_score = r3_data.get("score")
@@ -3201,29 +6026,16 @@ def get_hr_application_report(
         overall_score,
         completed,
         details.get("round_status") or r3_data.get("round_status"),
+        final_decision=details.get("final_decision"),
     )
-    ai_rec = (
-        derive_round3_recommendation(overall_score, details.get("answers"))
-        if completed
-        else "Pending"
-    )
-
-    profiles = app_data.get("profiles")
-    if isinstance(profiles, list):
-        profiles = profiles[0] if profiles else {}
-    candidate_name = (profiles or {}).get("full_name")
-    if not candidate_name and app_data.get("candidate_id"):
-        try:
-            profile_res = (
-                supabase.table("profiles")
-                .select("full_name")
-                .eq("id", app_data["candidate_id"])
-                .limit(1)
-                .execute()
-            )
-            candidate_name = (profile_res.data or [{}])[0].get("full_name")
-        except Exception:
-            pass
+    if evaluating:
+        ai_rec = "Pending"
+    else:
+        ai_rec = (
+            derive_round3_recommendation(overall_score, answers_map)
+            if completed
+            else "Pending"
+        )
 
     job_roles = app_data.get("job_roles")
     if isinstance(job_roles, list):
@@ -3242,25 +6054,62 @@ def get_hr_application_report(
         except Exception:
             pass
 
-    return {
+    answer_aggregate = _round3_answer_aggregate(answers_list)
+    review_required = (not evaluating) and completed and (
+        is_round3_score_near_threshold(overall_score)
+        or round3_answers_have_unscored(answers_map)
+    )
+
+    report = {
         "application_id": application_id,
         "attempt_id": att_id or application_id,
-        "candidate_name": candidate_name or "Candidate",
         "role_title": role_title or "Technical Role",
         "round_status": round_status,
+        "evaluation_status": evaluation_status
+        or ("completed" if completed else "in_progress"),
+        "evaluating": evaluating,
         "overall_score": overall_score,
         "pass_mark": ROUND3_PASS_MARK,
         "review_threshold": ROUND3_DECISION_THRESHOLDS["hold"],
+        "review_required": review_required,
         "ai_recommendation": ai_rec,
+        "final_decision": details.get("final_decision"),
+        "finalized_by": details.get("finalized_by"),
+        "finalized_at": details.get("finalized_at"),
         "proctoring_risk_score": risk_score,
         "proctoring_severity": severity,
+        "proctoring_evidence_incomplete": evidence_incomplete,
+        "proctoring_evidence_gap": evidence_gap,
         "ai_summary": details.get("ai_summary") or (
-            "Candidate completed Round 3 AI HR Interview."
-            if completed
-            else "Interview responses are still being recorded."
+            "Interview submitted. AI evaluation is still in progress."
+            if evaluating
+            else (
+                "Candidate completed Round 3 AI HR Interview."
+                if completed
+                else "Interview responses are still being recorded."
+            )
         ),
         "completed_at": r3_data.get("completed_at") or details.get("completed_at"),
         "proctoring": proctoring,
         "precheck_data": details.get("precheck_data") or {},
         "answers": answers_list,
+        # Aggregate decision view: scores and integrity counts only, so a
+        # recruiter or auditor can review the outcome without candidate PII.
+        "review_summary": {
+            "report_scope": "aggregate",
+            "round_status": round_status,
+            "overall_score": overall_score,
+            "pass_mark": ROUND3_PASS_MARK,
+            "ai_recommendation": ai_rec,
+            "review_required": review_required,
+            "answers": answer_aggregate,
+            "proctoring": {
+                "risk_score": risk_score,
+                "severity": severity,
+                "events_count": len(proctoring_events),
+                "total_flags": risk_summary.get("total_flags", 0),
+                "breakdown": risk_summary.get("breakdown", []),
+            },
+        },
     }
+    return _strip_candidate_identity(report)

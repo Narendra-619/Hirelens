@@ -41,6 +41,8 @@ export class RuleEngine {
         state: 'IDLE',
         firstTriggerTime: null,
         activeStartTime: null,
+        activeStartEpoch: null,
+        lastConfidence: null,
         lastClearTime: null,
         lastEmittedTime: null,
         conditionHistory: [],
@@ -57,14 +59,17 @@ export class RuleEngine {
     if (!active) {
       const now = Date.now();
       for (const [type, tracker] of Object.entries(this.trackStates)) {
-        if (tracker.state === 'ACTIVE' && tracker.activeStartTime !== null) {
-          const duration = Math.max(0, (now - tracker.activeStartTime) / 1000);
+        if (tracker.state === 'ACTIVE' && tracker.activeStartEpoch !== null) {
+          const duration = Math.max(0, (now - tracker.activeStartEpoch) / 1000);
           this.emitEndedUpdate(type, tracker, duration);
         }
         tracker.state = 'IDLE';
         tracker.firstTriggerTime = null;
         tracker.activeStartTime = null;
+        tracker.activeStartEpoch = null;
+        tracker.lastConfidence = null;
         tracker.lastClearTime = null;
+        tracker.currentEventId = null;
       }
     }
   }
@@ -198,12 +203,22 @@ export class RuleEngine {
           if (elapsed >= thresholdMs) {
             // Threshold exceeded -> ACTIVE confirmed violation!
             tracker.state = 'ACTIVE';
-            tracker.activeStartTime = tracker.firstTriggerTime || t;
+            const activeStart = tracker.firstTriggerTime || t;
+            tracker.activeStartTime = activeStart;
+            tracker.activeStartEpoch = Date.now() - Math.max(0, t - activeStart);
+            tracker.lastConfidence = type === 'PHONE_DETECTED' ? frame.phone_conf : 1.0;
             tracker.lastEmittedTime = t;
             tracker.currentEventId = `evt_${type}_${t}`;
 
             // Emit violation confirmed event
-            this.emitViolation(type, ruleConfig.severity, tracker.activeStartTime, frame);
+            this.emitViolation(
+              type,
+              ruleConfig.severity,
+              activeStart,
+              frame,
+              tracker.currentEventId,
+              new Date(tracker.activeStartEpoch).toISOString()
+            );
           }
         } else {
           // Condition dropped while pending
@@ -238,7 +253,10 @@ export class RuleEngine {
             tracker.state = 'IDLE';
             tracker.firstTriggerTime = null;
             tracker.activeStartTime = null;
+            tracker.activeStartEpoch = null;
+            tracker.lastConfidence = null;
             tracker.lastClearTime = null;
+            tracker.currentEventId = null;
           }
         }
         break;
@@ -250,9 +268,10 @@ export class RuleEngine {
     type: string,
     severity: SeverityLevel,
     startTime: number,
-    frame: FrameResult
+    frame: FrameResult,
+    episodeId: string | null,
+    startedIso: string
   ): void {
-    const startedIso = new Date(Date.now() - Math.max(0, frame.t - startTime)).toISOString();
     const offsetSeconds = Math.max(0, (startTime - this.sessionStartTime) / 1000);
 
     const event: EmittedProctorEvent = {
@@ -264,6 +283,7 @@ export class RuleEngine {
       question_id: this.currentQuestionId,
       confidence: type === 'PHONE_DETECTED' ? frame.phone_conf : 1.0,
       meta: {
+        episode_id: episodeId,
         face_count: frame.face_count,
         person_count: frame.person_count,
         gaze: frame.gaze_status,
@@ -284,15 +304,24 @@ export class RuleEngine {
     tracker: RuleTrackerState,
     durationSeconds: number
   ): void {
+    const startedAt = tracker.activeStartEpoch
+      ? new Date(tracker.activeStartEpoch).toISOString()
+      : new Date().toISOString();
     const event: EmittedProctorEvent = {
       type,
       severity: this.config.rules[type]?.severity || 'LOW',
-      started_at: new Date(tracker.activeStartTime || Date.now()).toISOString(),
-      offset_seconds: Math.max(0, ((tracker.activeStartTime || Date.now()) - this.sessionStartTime) / 1000),
+      started_at: startedAt,
+      offset_seconds: Math.max(
+        0,
+        ((tracker.activeStartTime || Date.now()) - this.sessionStartTime) / 1000
+      ),
       duration_seconds: Math.round(durationSeconds * 10) / 10,
       question_id: this.currentQuestionId,
-      confidence: 1.0,
-      meta: { episode_ended: true },
+      confidence: tracker.lastConfidence ?? 1.0,
+      meta: {
+        episode_ended: true,
+        episode_id: tracker.currentEventId,
+      },
       kind: 'violation',
       is_update: true,
     };

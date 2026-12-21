@@ -9,34 +9,138 @@ export class ApiError extends Error {
     }
 }
 
+export function audioFileExtension(audioBlob) {
+    const mime = String(audioBlob?.type || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+    if (mime === 'audio/x-m4a' || mime === 'audio/m4a') return 'm4a';
+    if (mime === 'audio/mp4' || mime === 'audio/mp4a-latm' || mime === 'audio/aac') return 'mp4';
+    if (mime === 'audio/mpeg' || mime === 'audio/mp3') return 'mp3';
+    if (mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave') return 'wav';
+    if (mime === 'audio/ogg' || mime === 'application/ogg') return 'ogg';
+    return 'webm';
+}
+
+const withTimeout = (promise, timeoutMs, message) =>
+    new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new ApiError(message, 0));
+        }, timeoutMs);
+        Promise.resolve(promise).then(
+            (value) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (error) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(error);
+            }
+        );
+    });
+
+const executeFetchWithTimeout = async (path, { method, headers, body, timeout }) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
+    try {
+        return await fetch(`${API_URL}${path}`, {
+            method,
+            headers,
+            body,
+            signal: controller.signal,
+        });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+};
+
 const request = async (path, { method = 'GET', body, headers = {}, timeout = 30000 } = {}) => {
-    const { data } = await supabase.auth.getSession();
+    let sessionData;
+    try {
+        ({ data: sessionData } = await withTimeout(
+            supabase.auth.getSession(),
+            15000,
+            'Could not verify your sign-in session. Please refresh the page and sign in again.'
+        ));
+    } catch (sessionErr) {
+        if (sessionErr instanceof ApiError) throw sessionErr;
+        throw new ApiError(
+            'Could not verify your sign-in session. Please refresh the page and sign in again.',
+            0
+        );
+    }
     const requestHeaders = { ...headers };
-    if (data.session?.access_token) {
-        requestHeaders.Authorization = `Bearer ${data.session.access_token}`;
+    if (sessionData?.session?.access_token) {
+        requestHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
     }
 
     const isFormData = body instanceof FormData;
     if (body && !isFormData) {
         requestHeaders['Content-Type'] = 'application/json';
     }
+    const serializedBody = isFormData ? body : body ? JSON.stringify(body) : undefined;
 
     let response;
     try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
-        response = await fetch(`${API_URL}${path}`, {
+        response = await executeFetchWithTimeout(path, {
             method,
             headers: requestHeaders,
-            body: isFormData ? body : body ? JSON.stringify(body) : undefined,
-            signal: controller.signal,
+            body: serializedBody,
+            timeout,
         });
-        clearTimeout(timeoutId);
+
+        // If an access token expired mid-interview, refresh once and replay.
+        if (
+            response.status === 401 &&
+            !String(path).startsWith('/auth/') &&
+            typeof supabase.auth?.refreshSession === 'function'
+        ) {
+            try {
+                const { data: refreshed } = await withTimeout(
+                    supabase.auth.refreshSession(),
+                    15000,
+                    'Could not refresh your sign-in session.'
+                );
+                const freshToken = refreshed?.session?.access_token;
+                if (freshToken) {
+                    const retryHeaders = {
+                        ...requestHeaders,
+                        Authorization: `Bearer ${freshToken}`,
+                    };
+                    response = await executeFetchWithTimeout(path, {
+                        method,
+                        headers: retryHeaders,
+                        body: serializedBody,
+                        timeout,
+                    });
+                }
+            } catch {
+                // Keep the original 401 response below.
+            }
+        }
     } catch (err) {
-        if (err.name === 'AbortError') {
+        if (err?.name === 'AbortError') {
             throw new ApiError('Request timed out. The server is taking longer than expected. Please try again.', 0);
         }
-        throw new ApiError('Cannot reach the API. Make sure the backend server is running on port 8000.', 0);
+        const offline =
+            typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (offline) {
+            throw new ApiError(
+                'You appear to be offline. Check your internet connection and try again.',
+                0
+            );
+        }
+        throw new ApiError(
+            `Cannot reach the API at ${API_URL}. Make sure the backend server is running and its CORS settings allow this site.`,
+            0
+        );
     }
 
     const text = await response.text();
@@ -50,6 +154,12 @@ const request = async (path, { method = 'GET', body, headers = {}, timeout = 300
     }
 
     if (!response.ok) {
+        if (response.status === 401 && !String(path).startsWith('/auth/')) {
+            throw new ApiError(
+                'Your session has expired. Please sign in again to continue.',
+                401
+            );
+        }
         const detail = payload?.detail;
         const message = Array.isArray(detail)
             ? detail.map((item) => item.msg || item.message).join(', ')
@@ -142,6 +252,11 @@ export const extendCandidateOffer = (id, reason = null) =>
         method: 'POST',
         body: { reason },
     });
+export const recordRound3Decision = (id, decision, reason = null, overrideReason = null) =>
+    request(`/recruiter/applications/${id}/round3-decision`, {
+        method: 'PATCH',
+        body: { decision, reason, override_reason: overrideReason },
+    });
 export const inviteToFinalInterview = (id, payload) =>
     request(`/recruiter/applications/${id}/final-interview`, {
         method: 'POST',
@@ -215,7 +330,7 @@ export const fetchHRQuestions = (roleId = null, applicationId = null) => {
 
 export const verifyAudioCalibration = (audioBlob, expectedSentence = '') => {
     const formData = new FormData();
-    const ext = audioBlob?.type?.includes('mp4') ? 'mp4' : 'webm';
+    const ext = audioFileExtension(audioBlob);
     formData.append('audio_file', audioBlob, `calibration_sample.${ext}`);
     if (expectedSentence) {
         formData.append('expected_sentence', expectedSentence);
@@ -223,19 +338,32 @@ export const verifyAudioCalibration = (audioBlob, expectedSentence = '') => {
     return request('/round3/verify-audio-calibration', {
         method: 'POST',
         body: formData,
-        timeout: 30000,
+        // Backend STT is bounded by round3_stt_timeout_seconds * attempts plus
+        // upload overhead; leave enough headroom for a slow provider tail.
+        timeout: 60000,
     });
 };
 
-export const submitHRAnswer = (attemptId, questionId, audioBlob, durationSec = 0) => {
+export const submitHRAnswer = (
+    attemptId,
+    questionId,
+    audioBlob,
+    durationSec = 0,
+    clientAnswerId = null
+) => {
     const formData = new FormData();
-    const ext = audioBlob?.type?.includes('mp4') ? 'mp4' : 'webm';
+    const ext = audioFileExtension(audioBlob);
     formData.append('audio', audioBlob, `answer_${questionId}.${ext}`);
     formData.append('question_id', questionId);
     if (durationSec) formData.append('duration_sec', String(durationSec));
+    if (clientAnswerId) formData.append('client_answer_id', String(clientAnswerId));
     return request(`/round3/attempts/${attemptId}/answers`, {
         method: 'POST',
         body: formData,
+        // The endpoint only stores the clip and returns 202; transcription and
+        // AI evaluation run in the background worker. Keep headroom for slow
+        // mobile uploads, but never hold the browser for the old 4 minute
+        // synchronous evaluation budget.
         timeout: 60000,
     });
 };
@@ -261,6 +389,13 @@ export const submitHRAttempt = (attemptId, payload = {}) => {
 export const fetchHRReport = (applicationId) =>
     // Same snapshot/audio signing cost as the proctoring report.
     request(`/round3/applications/${applicationId}/report`, { timeout: 120000 });
+
+export const rescoreHRAnswer = (attemptId, questionId) =>
+    // Re-running STT and the evaluator can take up to the answer budget.
+    request(
+        `/round3/attempts/${attemptId}/answers/${encodeURIComponent(questionId)}/rescore`,
+        { method: 'POST', timeout: 120000 }
+    );
 
 export const reportApplicationIssue = (applicationId, payload) =>
     request(`/applications/${applicationId}/report-issue`, {

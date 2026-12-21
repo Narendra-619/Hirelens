@@ -164,22 +164,53 @@ def test_answer_submission_and_evaluation():
         "evaluation_status": "completed",
     }
 
+    from backend.routers import round3
+    from backend.services import round3_worker
+
+    captured = {}
+
+    def fake_persist(supabase, application_id, question_id, record, now_str=None):
+        captured["record"] = record
+        return {"answers": {question_id: record}}
+
     with patch("backend.routers.round3._require_attempt_access", return_value=mock_attempt):
         with patch("backend.routers.round3._evaluate_answer_with_ai", return_value=mock_eval):
             with patch("backend.routers.round3.upload_audio", return_value="test-attempt-uuid/audio/q1.webm"):
                 with patch("backend.routers.round3.create_signed_audio_url", return_value="https://storage.supabase.co/signed/q1.webm"):
                     with patch("backend.routers.round3.get_supabase", return_value=MagicMock()):
-                        res = submit_hr_answer(
-                            attempt_id="test-attempt-uuid",
-                            question_id="q1",
-                            duration_sec=45.0,
-                            audio=upload_file,
-                            user=mock_user,
-                        )
+                        with patch("backend.routers.round3._find_stored_answer", return_value=None):
+                            with patch("backend.routers.round3._persist_answer_record_strict", side_effect=fake_persist):
+                                res = submit_hr_answer(
+                                    attempt_id="test-attempt-uuid",
+                                    question_id="q1",
+                                    duration_sec=45.0,
+                                    audio=upload_file,
+                                    user=mock_user,
+                                )
 
-                        assert res["status"] == "ok"
-                        assert res["question_id"] == "q1"
-                        assert res["audio_url"] == "https://storage.supabase.co/signed/q1.webm"
-                        assert "scores" in res["evaluation"]
-                        assert res["evaluation"]["scores"]["overall"] == 82.0
-                        assert res["evaluation"]["evaluation_status"] == "completed"
+                            assert res["status"] == "accepted"
+                            assert res["question_id"] == "q1"
+                            # The upload response must not carry a signed audio URL;
+                            # recruiters get those from the report endpoint.
+                            assert "audio_url" not in res
+                            # Ingest returns before STT/LLM evaluation runs.
+                            assert res["evaluation"]["evaluation_status"] == "received"
+                            assert res["evaluation"]["scores"] == {}
+                            assert res["evaluation"]["recording_saved"] is True
+                            assert captured["record"]["evaluation_status"] == "received"
+                            assert captured["record"]["audio_storage_path"] == "test-attempt-uuid/audio/q1.webm"
+
+                            # The background worker performs STT/evaluation later.
+                            with patch("backend.routers.round3.download_audio", return_value=fake_audio_bytes):
+                                outcome, eval_result = round3_worker.evaluate_answer_record(
+                                    MagicMock(), captured["record"]
+                                )
+                            assert outcome == "done"
+                            assert eval_result["evaluation_status"] == "completed"
+                            assert eval_result["scores"]["overall"] == 82.0
+                            assert eval_result["transcript"] == "A structured answer."
+                            completed = round3._apply_eval_to_record(
+                                captured["record"], eval_result
+                            )
+                            assert completed["evaluation_status"] == "completed"
+                            assert completed["scores"]["overall"] == 82.0

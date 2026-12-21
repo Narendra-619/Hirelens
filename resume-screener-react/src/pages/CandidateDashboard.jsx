@@ -17,6 +17,7 @@ import {
     formatDate,
 } from '../components/Shared';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { isRound3Evaluating } from '../lib/round3Interview';
 
 const RefreshIcon = ({ spinning = false }) => (
     <svg
@@ -141,8 +142,20 @@ export default function CandidateDashboard() {
         };
     }, []);
 
-    // Status sync is deliberately slower than the old 6s loop. A poll that
-    // costs most of its own interval makes the whole page feel sluggish.
+    const hasEvaluatingRound3 = useMemo(
+        () =>
+            applications.some((app) => {
+                const round = (app.rounds || []).find(
+                    (candidateRound) => candidateRound.round_number === 3
+                );
+                return isRound3Evaluating(round);
+            }),
+        [applications]
+    );
+
+    // Poll faster while the background worker is scoring a submitted HR
+    // interview so the score appears automatically. Recruiter status sync
+    // otherwise stays deliberately slow to keep the page responsive.
     useEffect(() => {
         let lastSync = 0;
         const syncNow = () => {
@@ -153,7 +166,7 @@ export default function CandidateDashboard() {
             loadRef.current(true);
         };
 
-        const interval = setInterval(syncNow, 25000);
+        const interval = setInterval(syncNow, hasEvaluatingRound3 ? 5000 : 25000);
         window.addEventListener('focus', syncNow);
         document.addEventListener('visibilitychange', syncNow);
 
@@ -162,7 +175,7 @@ export default function CandidateDashboard() {
             window.removeEventListener('focus', syncNow);
             document.removeEventListener('visibilitychange', syncNow);
         };
-    }, []);
+    }, [hasEvaluatingRound3]);
 
     const stats = useMemo(() => {
         if (!applications.length) {
@@ -404,11 +417,13 @@ export default function CandidateDashboard() {
                             const r3Details = r3?.details || {};
                             const r3Status = r3?.round_status || r3Details?.round_status;
                             const r3Score = r3?.score ?? r3Details?.score ?? null;
+                            const isR3Evaluating = isRound3Evaluating(r3);
                             const isR3Completed = Boolean(
-                                r3?.completed_at ||
-                                r3Details?.completed_at ||
-                                (r3Score !== null && r3Score !== undefined) ||
-                                (r3Status && ['Passed', 'Failed', 'Completed', 'Under Review'].includes(r3Status))
+                                !isR3Evaluating &&
+                                (r3?.completed_at ||
+                                    r3Details?.completed_at ||
+                                    (r3Score !== null && r3Score !== undefined) ||
+                                    (r3Status && ['Passed', 'Failed', 'Completed', 'Under Review'].includes(r3Status)))
                             );
                             const r4 = (app.rounds || []).find((r) => r.round_number === 4);
                             const r4Details = r4?.details || {};
@@ -474,10 +489,26 @@ export default function CandidateDashboard() {
                                                     </Link>
                                                 </div>
                                             </div>
+                                        ) : isShortlisted && isR3Evaluating ? (
+                                            <div
+                                                role="status"
+                                                className="my-4 space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-4 text-xs text-amber-900"
+                                            >
+                                                <div className="flex items-center gap-2 text-sm font-semibold text-amber-800">
+                                                    <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                                                    HR interview is being processed
+                                                </div>
+                                                <p className="m-0 leading-relaxed text-amber-700">
+                                                    Your interview answers were received and are being evaluated by AI in the background. Your score will appear here automatically once processing completes — no need to refresh.
+                                                </p>
+                                            </div>
                                         ) : isShortlisted && isR3Completed ? (
                                             <div className="my-4 space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/60 p-4 text-xs text-emerald-900">
                                                 <div className="text-sm font-semibold text-emerald-800">
-                                                    Round 3 HR interview completed ({r3Score ? `${r3Score}%` : 'Passed'})
+                                                    Round 3 HR interview completed
+                                                    {r3Score !== null && r3Score !== undefined
+                                                        ? ` (${r3Score}%)`
+                                                        : ''}
                                                 </div>
                                                 <p className="m-0 leading-relaxed text-emerald-700">
                                                     Your interview has been recorded and evaluated by AI. The hiring team is reviewing your communication scores and proctoring telemetry.

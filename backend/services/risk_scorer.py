@@ -58,8 +58,15 @@ def calculate_proctoring_risk(
             continue
 
         # Collapse repeated/updated records of the same episode into one.
-        # Without this, each is_update message double-counted a violation.
-        ep_key = (event_type, started_at or f"__anon_{idx}")
+        # The rule engine assigns an episode id that both the start and the
+        # episode-ended update carry, so dedupe survives a client timestamp bug
+        # or a legacy 1970 timestamp. Timestamp remains the fallback for older
+        # stored records that predate episode ids.
+        episode_id = meta.get("episode_id") if isinstance(meta, dict) else None
+        ep_key = (
+            event_type,
+            str(episode_id).strip() if episode_id else (started_at or f"__anon_{idx}"),
+        )
         existing = episode_map.get(ep_key)
         if existing is None:
             episode_map[ep_key] = ev
@@ -77,7 +84,17 @@ def calculate_proctoring_risk(
         # Keep the most complete record for the episode: explicit updates
         # win, otherwise retain the longer observed duration.
         if is_update or new_duration >= existing_duration:
-            episode_map[ep_key] = ev
+            merged = dict(ev)
+            # An end update does not re-observe the object; it must not raise
+            # the confidence of the original detection.
+            try:
+                if existing.get("confidence") is not None and ev.get("confidence") is not None:
+                    merged["confidence"] = max(
+                        float(existing["confidence"]), float(ev["confidence"])
+                    )
+            except (TypeError, ValueError):
+                pass
+            episode_map[ep_key] = merged
 
     episodes_by_type: Dict[str, List[Dict[str, Any]]] = {}
     for (event_type, _key), ev in episode_map.items():

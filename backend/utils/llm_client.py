@@ -13,6 +13,7 @@ from typing import Any, Generic, List, Optional, Type, TypeVar, Union
 
 # pyrefly: ignore[missing-import]
 from google import genai
+# pyrefly: ignore[missing-import]
 from google.genai import types
 # pyrefly: ignore[missing-import]
 from pydantic import BaseModel, ValidationError

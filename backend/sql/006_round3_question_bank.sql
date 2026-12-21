@@ -8,10 +8,10 @@
 --
 -- How many a candidate sees: one fixed practice question plus five scored ones,
 -- one per category (intro, behavioral, situational, culture, goals). The five
--- are drawn deterministically from the active rows seeded by job role, so every
--- applicant to the same role is asked the same questions. Deactivating a
--- question (is_active = false) or adding new ones with stable ids changes the
--- draw for future roles; nobody mid-role is affected.
+-- are drawn deterministically from the active rows seeded by application, so
+-- candidates for the same role get different sets. The draw is frozen in the
+-- attempt details at start; deactivating a question (is_active = false) or
+-- adding new ones with stable ids only changes draws for future attempts.
 
 create table if not exists public.hr_questions (
     id text primary key,

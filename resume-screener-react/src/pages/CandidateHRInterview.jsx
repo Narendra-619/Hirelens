@@ -3,9 +3,45 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useProctoring } from '../proctoring';
 import { ProctorDebugOverlay } from '../proctoring/components/ProctorDebugOverlay';
 import { CandidateProctorIndicator, CANDIDATE_PROCTORING_CONSENT_TEXT } from '../components/CandidateProctorIndicator';
-import { applicationDetail, submitHRAttempt, startHRAttempt, submitHRAnswer, fetchHRQuestions, reportApplicationIssue, verifyAudioCalibration } from '../api';
+import { applicationDetail, submitHRAttempt, startHRAttempt, submitHRAnswer, fetchHRQuestions, fetchAttemptAnswers, verifyAudioCalibration } from '../api';
 import AudioTrackPlayer from '../components/AudioTrackPlayer';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import {
+    classifyPracticeEvaluation,
+    describeAnswerUploadError,
+    isAcceptedAnswerResponse,
+    isManualReviewEvaluation,
+    isPracticeQuestion,
+    loadRound3Interview,
+    resolveRecordedDuration,
+    shouldAutoAdvanceOnTimer,
+    shouldAutoRecordQuestion,
+} from '../lib/round3Interview';
+import {
+    PRACTICE_CHECK_WAIT_MS,
+    UPLOAD_FAILED,
+    failedUploadIds,
+    formatFinalSavingProgress,
+    formatQuestionSavingChip,
+    formatUploadStatus,
+    isRetryableUploadError,
+    markUploadFailed,
+    markUploadPending,
+    markUploadSaved,
+    shouldWarnBeforeUnload,
+    summarizeUploads,
+    uploadRetryDelayMs,
+} from '../lib/round3UploadQueue';
+import captureQueue, {
+    createClientAnswerId,
+    reconcileLocalCaptures,
+} from '../lib/round3CaptureQueue';
+
+// The calibration sentence needs roughly 4 seconds at a normal pace. Six
+// seconds leaves room for a slower delivery so the clip never cuts off before
+// the final word; the recorder stops on its own when this elapses.
+const CALIBRATION_RECORDING_SECONDS = 6;
+const CALIBRATION_RECORDING_MS = CALIBRATION_RECORDING_SECONDS * 1000;
 
 export default function CandidateHRInterview() {
     useDocumentTitle('Round 3 AI HR Interview');
@@ -15,11 +51,13 @@ export default function CandidateHRInterview() {
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState('');
     const [submitError, setSubmitError] = useState('');
+    const [submitNotice, setSubmitNotice] = useState('');
+    const [answerUploadFailed, setAnswerUploadFailed] = useState(false);
     const [application, setApplication] = useState(null);
     const [attemptId, setAttemptId] = useState(null);
     const [consentGiven, setConsentGiven] = useState(false);
     const [consentTimestamp, setConsentTimestamp] = useState(null);
-    const [step, setStep] = useState('precheck'); // 'precheck' | 'interview' | 'completed'
+    const [step, setStep] = useState('precheck'); // 'precheck' | 'interview'
 
     // Diagnostics / Pre-check states
     const [mediaStream, setMediaStream] = useState(null);
@@ -40,6 +78,11 @@ export default function CandidateHRInterview() {
     const [isRecording, setIsRecording] = useState(false);
     const [timerSeconds, setTimerSeconds] = useState(90);
     const [submittingAnswer, setSubmittingAnswer] = useState(false);
+    const [submitProgress, setSubmitProgress] = useState('');
+    // Background uploads for scored questions. A scored answer advances as
+    // soon as the clip is captured; these states drive the non-blocking
+    // "saving" chip and the blocking failure banner.
+    const [uploadStates, setUploadStates] = useState({});
 
     // Voice speech verification test in pre-check
     const [voiceVerified, setVoiceVerified] = useState(false);
@@ -49,11 +92,7 @@ export default function CandidateHRInterview() {
     const [ambientNoiseQuality, setAmbientNoiseQuality] = useState(null);
     const [testAudioUrl, setTestAudioUrl] = useState(null);
     const [clarityConfirmed, setClarityConfirmed] = useState(false);
-    const [showIssueModal, setShowIssueModal] = useState(false);
-    const [issueType, setIssueType] = useState('mic_camera_glitch');
-    const [issueDesc, setIssueDesc] = useState('');
-    const [issueSubmitting, setIssueSubmitting] = useState(false);
-    const [issueSuccess, setIssueSuccess] = useState(false);
+    const [calibrationSecondsLeft, setCalibrationSecondsLeft] = useState(0);
     const TEST_SENTENCE = "I am ready for the interview and my microphone is working clearly.";
 
     // Fullscreen exit warning & auto-switch modal
@@ -66,24 +105,62 @@ export default function CandidateHRInterview() {
     const selectedMimeTypeRef = useRef('audio/webm');
     const uploadedAnswersRef = useRef(new Set());
     const isTransitioningRef = useRef(false);
+    // In-memory mirror of the durable IndexedDB capture queue, keyed by
+    // question id. Every entry carries its own clientAnswerId so a stale
+    // in-flight upload can never be applied to a newer re-recording.
+    const pendingUploadsRef = useRef({});
+    const uploadStatesRef = useRef({});
+    uploadStatesRef.current = uploadStates;
+    const uploaderRunningRef = useRef(false);
+    const uploaderHaltedRef = useRef(false);
+    const uploaderHaltMessageRef = useRef('');
+    const uploaderWakeRef = useRef(null);
+    const uploaderBackoffRef = useRef(false);
+    const uploadRetryCountRef = useRef({});
+    const uploadWaitersRef = useRef({});
+    const queueWaitersRef = useRef(new Set());
+    const mountedRef = useRef(true);
+    const attemptIdRef = useRef(attemptId);
+    attemptIdRef.current = attemptId;
+    // When a candidate jumps back to re-record a failed answer, remember where
+    // they were so saving it returns them to that question instead of walking
+    // through the already-saved answers in between.
+    const reRecordReturnIndexRef = useRef(null);
     // Monotonic recorder generation. Events from a stopped recorder must never
     // leak into the next answer.
     const recordingSessionRef = useRef(0);
     const recordingStartedAtRef = useRef(null);
+    // Freeze the measured duration when a recording stops. Retrying an upload
+    // must reuse that duration instead of measuring the elapsed retry time,
+    // which would inflate WPM and change the evaluation.
+    const recordedDurationRef = useRef(null);
     const micVolumeRef = useRef(0);
     const selectedDeviceIdRef = useRef('');
+    const startRecordingTimeoutRef = useRef(null);
+    const recordingStartPromiseRef = useRef(null);
+    const mediaGenerationRef = useRef(0);
+    const stepRef = useRef(step);
+    stepRef.current = step;
+    const timerExpiryTriggeredForRef = useRef(null);
+    const handleNextQuestionRef = useRef(null);
     const [micWarning, setMicWarning] = useState(false);
     const [audioDevices, setAudioDevices] = useState([]);
     const [activeMicLabel, setActiveMicLabel] = useState('');
     const [selectedDeviceId, setSelectedDeviceId] = useState('');
 
     const currentQuestion = questions[currentQuestionIndex];
+    const uploadSummary = summarizeUploads(uploadStates);
+    const failedUploadQuestions = failedUploadIds(uploadStates);
+    const currentQuestionFailed =
+        uploadStates[currentQuestion?.id]?.status === UPLOAD_FAILED;
 
     // In-browser Proctoring Hook
     const {
         videoRef,
         canvasRef,
         setActive: setProctorActive,
+        proctorDegraded,
+        proctorDegradedReason,
         simulateEvent,
         debugInfo,
         flushEvents,
@@ -106,76 +183,113 @@ export default function CandidateHRInterview() {
         }
     };
 
-    // 1. Load application, initialize real Supabase attempt ID & questions
+    // 1. Load application and resolve the attempt through /start.
+    //
+    // The attempt row returned by applicationDetail can be stale (for example
+    // after a recruiter reconduct abandoned it). /start is the source of truth:
+    // it resumes an active attempt, opens a fresh one after a reconduct, or
+    // refuses a disqualified round. Questions are fetched only after /start
+    // succeeds, because the served set belongs to the resolved attempt.
     useEffect(() => {
         let mounted = true;
-        applicationDetail(applicationId)
-            .then(async (data) => {
+        setLoading(true);
+        setLoadError('');
+
+        loadRound3Interview({
+            applicationId,
+            fetchApplicationDetail: applicationDetail,
+            startAttempt: startHRAttempt,
+            fetchQuestions: fetchHRQuestions,
+            fetchAnswers: fetchAttemptAnswers,
+        })
+            .then(async (result) => {
                 if (!mounted) return;
-                setApplication(data.application);
-
-                // Detect if Round 3 has already been completed. The rounds
-                // array is returned at the top level of the application detail.
-                const rounds = data.rounds || data.application?.rounds || [];
-                const r3 = rounds.find((r) => r.round_number === 3);
-                const r3Done = Boolean(
-                    r3 &&
-                    (
-                        r3.completed_at ||
-                        r3.details?.completed_at ||
-                        ['Completed', 'Under Review', 'Passed', 'Failed'].includes(r3.round_status)
-                    )
-                );
-                if (r3Done || data.hr_attempt?.status === 'completed') {
-                    setStep('completed');
-                }
-
-                // Resolve the real attempt id. Never substitute the
-                // application id: the backend treats an application id as a
-                // legacy attempt, but only when it genuinely has no attempt
-                // row. Fabricating one here hides real failures.
-                let resolvedAttemptId = data.hr_attempt?.id || null;
-                if (!resolvedAttemptId) {
-                    try {
-                        const newAtt = await startHRAttempt(applicationId);
-                        resolvedAttemptId = newAtt?.id || null;
-                    } catch (attErr) {
-                        if (mounted) {
-                            setLoadError(
-                                attErr?.message ||
-                                'Could not start your interview session. Please refresh the page or return to your dashboard.'
-                            );
-                            setLoading(false);
-                        }
-                        return;
-                    }
-                }
-
-                if (!mounted) return;
-                if (!resolvedAttemptId) {
-                    setLoadError('Could not start your interview session. Please refresh the page or return to your dashboard.');
+                setApplication(result.application || null);
+                if (result.completed) {
+                    // The round was already submitted. Evaluation runs on the
+                    // dashboard, so send the candidate there instead of
+                    // rendering a second completion screen.
+                    navigate('/dashboard', { replace: true });
                     setLoading(false);
                     return;
                 }
-                setAttemptId(resolvedAttemptId);
 
-                // Fetch dynamic questions if available using accurate job_role_id
+                const resolvedAttemptId = result.attemptId;
+                const answeredIds = new Set(result.answeredQuestionIds || []);
+                // Reconcile any clips persisted in IndexedDB before a reload.
+                // Accepted clips are dropped from the queue, silent clips ask
+                // for a re-record, and unsent clips resume uploading.
+                let localCaptures = [];
                 try {
-                    const roleId = data.application?.job_role_id || data.application?.role_id;
-                    const qList = await fetchHRQuestions(roleId, applicationId);
-                    if (mounted && Array.isArray(qList) && qList.length > 0) {
-                        setQuestions(qList.map((q, idx) => ({
-                            id: q.id || `q${idx}`,
-                            prompt: q.prompt,
-                            isPractice: q.category === 'practice' || q.is_practice === true,
-                            category: q.category || 'behavioral',
-                        })));
-                    }
-                } catch {
-                    // Retain default questions
+                    localCaptures = await captureQueue.list(resolvedAttemptId);
+                } catch (queueErr) {
+                    console.warn('Could not read local Round 3 capture queue:', queueErr);
                 }
+                if (!mounted) return;
 
-                if (mounted) setLoading(false);
+                const { pending, resolved } = reconcileLocalCaptures(
+                    localCaptures,
+                    result.answers || []
+                );
+                const nextPending = {};
+                const nextUploadStates = {};
+                pending.forEach((capture) => {
+                    const qId = String(capture.questionId || capture.qId || '');
+                    if (!qId) return;
+                    nextPending[qId] = { ...capture, qId };
+                    nextUploadStates[qId] = { status: UPLOAD_PENDING };
+                });
+                resolved.forEach(({ capture, action }) => {
+                    const qId = String(capture.questionId || capture.qId || '');
+                    if (!qId) return;
+                    const clientAnswerId = capture.clientAnswerId;
+                    void captureQueue
+                        .removeIfMatch(resolvedAttemptId, qId, clientAnswerId)
+                        .catch(() => {});
+                    if (action === 'accepted') {
+                        answeredIds.add(qId);
+                        nextUploadStates[qId] = { status: UPLOAD_SAVED };
+                    } else {
+                        answeredIds.delete(qId);
+                        nextUploadStates[qId] = {
+                            status: UPLOAD_FAILED,
+                            error: capture.isPractice
+                                ? "We didn't hear any speech for the practice question — check your mic and record again."
+                                : "We didn't hear any speech for this answer — please record it again.",
+                            needsRerecord: true,
+                        };
+                    }
+                });
+
+                pendingUploadsRef.current = nextPending;
+                uploadedAnswersRef.current = answeredIds;
+                if (Object.keys(nextUploadStates).length > 0) {
+                    setUploadStates(nextUploadStates);
+                }
+                setAttemptId(resolvedAttemptId);
+                attemptIdRef.current = resolvedAttemptId;
+                setQuestions(result.questions);
+
+                // Resume at the first question that is neither saved on the
+                // server nor waiting in the local durable queue, so a stored
+                // clip is never overwritten by a fresh auto-recording.
+                const resumeIndex = result.questions.findIndex((question, index) => {
+                    const questionId = String(question?.id || `q${index}`);
+                    return (
+                        !answeredIds.has(questionId) &&
+                        !nextPending[questionId]
+                    );
+                });
+                setCurrentQuestionIndex(
+                    resumeIndex >= 0
+                        ? resumeIndex
+                        : Math.max(0, result.questions.length - 1)
+                );
+                setTimerSeconds(90);
+                setLoading(false);
+                if (Object.keys(nextPending).length > 0) {
+                    void startUploader();
+                }
             })
             .catch((err) => {
                 if (!mounted) return;
@@ -196,13 +310,29 @@ export default function CandidateHRInterview() {
 
     const initMedia = useCallback(async () => {
         setPermissionError('');
-        if (activeStreamRef.current) {
+        // Generation token: concurrent calls (React StrictMode double-mount,
+        // rapid mic switching) must not leave a second live stream or let a
+        // stale permission failure overwrite the active media state.
+        const generation = mediaGenerationRef.current + 1;
+        mediaGenerationRef.current = generation;
+
+        const previousStream = activeStreamRef.current;
+        activeStreamRef.current = null;
+        if (previousStream) {
             try {
-                activeStreamRef.current.getTracks().forEach((t) => t.stop());
+                previousStream.getTracks().forEach((t) => t.stop());
             } catch {
                 /* stream already stopped */
             }
-            activeStreamRef.current = null;
+        }
+        const previousCtx = audioCtxRef.current;
+        audioCtxRef.current = null;
+        if (previousCtx) {
+            try {
+                previousCtx.close().catch(() => {});
+            } catch {
+                /* audio context already closed */
+            }
         }
 
         let stream = null;
@@ -232,6 +362,12 @@ export default function CandidateHRInterview() {
                 });
             }
 
+            if (mediaGenerationRef.current !== generation) {
+                // A newer initMedia call or unmount superseded this request.
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
+
             activeStreamRef.current = stream;
             setMediaStream(stream);
 
@@ -249,6 +385,7 @@ export default function CandidateHRInterview() {
                     setSelectedDeviceId(settings.deviceId);
                 }
                 const devices = await navigator.mediaDevices.enumerateDevices();
+                if (mediaGenerationRef.current !== generation) return;
                 const inputs = devices.filter((d) => d.kind === 'audioinput');
                 setAudioDevices(inputs);
                 const activeId = (settings && settings.deviceId) || selectedDeviceIdRef.current;
@@ -257,6 +394,8 @@ export default function CandidateHRInterview() {
             } catch (devErr) {
                 console.warn('Could not enumerate microphones:', devErr);
             }
+
+            if (mediaGenerationRef.current !== generation) return;
 
             // Audio level analyzer
             const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -268,6 +407,7 @@ export default function CandidateHRInterview() {
 
             const dataArray = new Uint8Array(analyser.frequencyBinCount);
             const checkVolume = () => {
+                if (mediaGenerationRef.current !== generation) return;
                 if (!activeStreamRef.current) return;
                 if (audioCtx.state === 'suspended') {
                     audioCtx.resume().catch(() => {});
@@ -285,6 +425,14 @@ export default function CandidateHRInterview() {
             };
             checkVolume();
         } catch (err) {
+            if (stream) {
+                try {
+                    stream.getTracks().forEach((t) => t.stop());
+                } catch {
+                    /* stream already stopped */
+                }
+            }
+            if (mediaGenerationRef.current !== generation) return;
             console.warn('getUserMedia error:', err);
             if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
                 setPermissionError(
@@ -317,9 +465,19 @@ export default function CandidateHRInterview() {
     useEffect(() => {
         initMedia();
         return () => {
+            // Invalidate any in-flight getUserMedia request and analyzer loop.
+            mediaGenerationRef.current += 1;
             if (activeStreamRef.current) {
                 activeStreamRef.current.getTracks().forEach((track) => track.stop());
                 activeStreamRef.current = null;
+            }
+            if (audioCtxRef.current) {
+                try {
+                    audioCtxRef.current.close().catch(() => {});
+                } catch {
+                    /* audio context already closed */
+                }
+                audioCtxRef.current = null;
             }
         };
     }, [initMedia]);
@@ -438,9 +596,29 @@ export default function CandidateHRInterview() {
         setShowFullscreenWarning(false);
     };
 
+    // Visible countdown for the calibration clip so the candidate knows the
+    // recording is still running and how long is left.
+    useEffect(() => {
+        if (calibrationStep !== 'speaking' || !voiceTesting) {
+            setCalibrationSecondsLeft(0);
+            return undefined;
+        }
+        setCalibrationSecondsLeft(CALIBRATION_RECORDING_SECONDS);
+        const id = setInterval(() => {
+            setCalibrationSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(id);
+    }, [calibrationStep, voiceTesting]);
+
     // 6. Interactive 3-Stage Audio Calibration Gate: Noise Floor -> Voice Clarity -> Playback Self-Check
     const runVoiceTest = () => {
         setVoiceTesting(true);
+        setVoiceVerified(false);
+        setClarityConfirmed(false);
+        setTestAudioUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return null;
+        });
         setCalibrationStep('noise');
         setVoiceHeardText('Sampling ambient room noise for 2 seconds (please stay silent)...');
 
@@ -455,7 +633,8 @@ export default function CandidateHRInterview() {
             const isQuiet = avgNoise < 22;
             setAmbientNoiseQuality(isQuiet ? 'quiet' : 'moderate');
 
-            // Move to stage 2: speak calibration phrase and record 3.5s snippet
+            // Move to stage 2: speak the calibration phrase and record a
+            // clip long enough for the whole sentence.
             setCalibrationStep('speaking');
             setVoiceHeardText('Noise measured. Please speak the calibration sentence into your mic now...');
 
@@ -466,7 +645,19 @@ export default function CandidateHRInterview() {
                 const audioTracks = currStream ? currStream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
                 if (audioTracks.length > 0) {
                     const testStream = new MediaStream(audioTracks);
-                    testRecorder = new MediaRecorder(testStream, { audioBitsPerSecond: 128000 });
+                    const preferredMime = selectedMimeTypeRef.current || 'audio/webm';
+                    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(preferredMime)) {
+                        try {
+                            testRecorder = new MediaRecorder(testStream, {
+                                audioBitsPerSecond: 128000,
+                                mimeType: preferredMime,
+                            });
+                        } catch {
+                            testRecorder = new MediaRecorder(testStream, { audioBitsPerSecond: 128000 });
+                        }
+                    } else {
+                        testRecorder = new MediaRecorder(testStream, { audioBitsPerSecond: 128000 });
+                    }
                     testRecorder.ondataavailable = (e) => {
                         if (e.data && e.data.size > 0) recordedTestChunks.push(e.data);
                     };
@@ -474,6 +665,7 @@ export default function CandidateHRInterview() {
                 }
             } catch (recErr) {
                 console.warn('Could not start test audio snippet recorder:', recErr);
+                testRecorder = null;
             }
 
             const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -502,77 +694,91 @@ export default function CandidateHRInterview() {
                     }
                 }
                 if (testRecorder && testRecorder.state === 'recording') {
-                    try {
-                        testRecorder.onstop = async () => {
-                            if (recordedTestChunks.length > 0) {
-                                const blob = new Blob(recordedTestChunks, { type: selectedMimeTypeRef.current || 'audio/webm' });
-                                setTestAudioUrl(URL.createObjectURL(blob));
-                                setVoiceHeardText('Verifying microphone signal and speech clarity with backend...');
-                                try {
-                                    const resp = await verifyAudioCalibration(blob, TEST_SENTENCE);
-                                    if (resp && resp.is_clear) {
-                                        setVoiceVerified(true);
-                                        setClarityConfirmed(true);
-                                        setVoiceHeardText(
-                                            `✓ Audio Verified! Detected: "${resp.transcript}" (Clarity: ${resp.clarity_score}%) - Loud & clear!`
-                                        );
-                                    } else {
-                                        setVoiceVerified(false);
-                                        setClarityConfirmed(false);
-                                        setVoiceHeardText(
-                                            `⚠️ Audio clarity check: ${resp?.message || 'Speech inaudible'}. Detected: "${resp?.transcript || 'None'}"`
-                                        );
-                                    }
-                                } catch (verErr) {
-                                    console.warn('Backend audio verification fallback:', verErr);
-                                    setVoiceHeardText('Speech sample recorded. Please listen to ensure your voice is clear and confirm.');
-                                } finally {
-                                    setVoiceTesting(false);
-                                    setCalibrationStep('playback');
+                    testRecorder.onstop = async () => {
+                        if (recordedTestChunks.length > 0) {
+                            const recordedType =
+                                (testRecorder.mimeType || selectedMimeTypeRef.current || 'audio/webm')
+                                    .split(';')[0] || 'audio/webm';
+                            const blob = new Blob(recordedTestChunks, { type: recordedType });
+                            setTestAudioUrl(URL.createObjectURL(blob));
+                            setVoiceHeardText('Verifying microphone signal and speech clarity with backend...');
+                            try {
+                                const resp = await verifyAudioCalibration(blob, TEST_SENTENCE);
+                                if (resp && resp.is_clear) {
+                                    setVoiceVerified(true);
+                                    setClarityConfirmed(true);
+                                    setVoiceHeardText(
+                                        `✓ Audio Verified! Detected: "${resp.transcript}" (Clarity: ${resp.clarity_score}%) - Loud & clear!`
+                                    );
+                                } else {
+                                    setVoiceVerified(false);
+                                    setClarityConfirmed(false);
+                                    setVoiceHeardText(
+                                        `⚠️ Audio clarity check: ${resp?.message || 'Speech inaudible'}. Detected: "${resp?.transcript || 'None'}"`
+                                    );
                                 }
-                            } else {
+                            } catch (verErr) {
+                                console.warn('Backend audio verification failed:', verErr);
+                                setVoiceVerified(false);
+                                setClarityConfirmed(false);
+                                setVoiceHeardText(
+                                    `⚠️ ${verErr?.message || 'We could not verify your microphone with the server.'} Please click "Re-run Audio Calibration" to try again.`
+                                );
+                            } finally {
                                 setVoiceTesting(false);
                                 setCalibrationStep('playback');
-                                setVoiceHeardText('No audio recorded. Please ensure your microphone is unmuted.');
                             }
-                        };
-                        testRecorder.stop();
-                    } catch {
-                        setVoiceTesting(false);
-                        setCalibrationStep('playback');
-                    }
+                        } else {
+                            setVoiceTesting(false);
+                            setCalibrationStep('playback');
+                            setVoiceHeardText('No audio was recorded. Please check that your microphone is unmuted and try the calibration again.');
+                        }
+                    };
+                    testRecorder.stop();
                 } else {
                     setVoiceTesting(false);
                     setCalibrationStep('playback');
+                    setVoiceHeardText('Could not start the calibration recording. Please check your microphone and try again.');
                 }
-            }, 3800);
+            }, CALIBRATION_RECORDING_MS);
         }, 2000);
     };
 
     // 7. Question timer countdown (starts immediately when step === 'interview')
+    const timerPaused = step !== 'interview' || micWarning || submittingAnswer || timerSeconds <= 0;
     useEffect(() => {
-        let timer = null;
-        if (step === 'interview' && !micWarning) {
-            timer = setInterval(() => {
-                setTimerSeconds((prev) => {
-                    if (prev <= 1) {
-                        return 0;
-                    }
-                    return prev - 1;
-                });
-            }, 1000);
+        if (timerSeconds > 0) {
+            timerExpiryTriggeredForRef.current = null;
         }
+    }, [timerSeconds]);
+
+    useEffect(() => {
+        if (timerPaused) return undefined;
+        const timer = setInterval(() => {
+            setTimerSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+        }, 1000);
         return () => {
-            if (timer) clearInterval(timer);
+            clearInterval(timer);
         };
-    }, [step, currentQuestionIndex, micWarning]);
+    }, [timerPaused, currentQuestionIndex]);
 
     // Automatically advance to next question when timer expires
     useEffect(() => {
-        if (step === 'interview' && timerSeconds === 0) {
-            handleNextQuestion();
+        if (
+            !shouldAutoAdvanceOnTimer({
+                step,
+                timerSeconds,
+                currentQuestionIndex,
+                lastTriggeredIndex: timerExpiryTriggeredForRef.current,
+                submittingAnswer,
+                isTransitioning: isTransitioningRef.current,
+            })
+        ) {
+            return;
         }
-    }, [step, timerSeconds]);
+        timerExpiryTriggeredForRef.current = currentQuestionIndex;
+        handleNextQuestionRef.current?.({ fromTimer: true });
+    }, [step, timerSeconds, currentQuestionIndex, submittingAnswer]);
 
     // 7b. Dead-microphone detection: if the mic sits at the noise floor for
     // the first few seconds of an answer, warn the candidate and pause the
@@ -597,8 +803,23 @@ export default function CandidateHRInterview() {
         return () => clearInterval(id);
     }, [step, isRecording, currentQuestionIndex]);
 
+    const cancelScheduledRecording = useCallback(() => {
+        if (startRecordingTimeoutRef.current) {
+            clearTimeout(startRecordingTimeoutRef.current);
+            startRecordingTimeoutRef.current = null;
+        }
+    }, []);
+
+    useEffect(() => () => cancelScheduledRecording(), [cancelScheduledRecording]);
+
     // 8. In-browser audio recording for candidate response
     const startAudioRecording = async () => {
+        cancelScheduledRecording();
+        if (stepRef.current !== 'interview') return;
+        // A fresh recording clears the frozen retry duration and any upload
+        // failure state. The previous clip's chunks are discarded below.
+        recordedDurationRef.current = null;
+        setAnswerUploadFailed(false);
         // Stop any existing recorder and discard its chunks to prevent stale events
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
             try {
@@ -607,202 +828,781 @@ export default function CandidateHRInterview() {
                 /* recorder already stopped */
             }
         }
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
         recordingSessionRef.current += 1; // bump session ID to ignore stale ondataavailable events
         const currentSession = recordingSessionRef.current;
-        try {
-            if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-                await audioCtxRef.current.resume().catch(() => {});
-            }
-            audioChunksRef.current = [];
-            let stream = activeStreamRef.current || mediaStream;
-            let audioTracks = stream ? stream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
-            // If audio track was stopped, ended, or missing, reacquire microphone directly
-            if (audioTracks.length === 0) {
-                try {
-                    const micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                            sampleRate: { ideal: 48000 },
-                            channelCount: { ideal: 1 },
-                        },
-                    });
-                    const newAudioTracks = micStream.getAudioTracks();
-                    if (stream) {
-                        newAudioTracks.forEach((t) => stream.addTrack(t));
-                    } else {
-                        stream = micStream;
-                        activeStreamRef.current = stream;
-                        setMediaStream(stream);
-                    }
-                    audioTracks = newAudioTracks;
-                } catch (micErr) {
-                    console.warn('Could not re-acquire mic stream:', micErr);
+
+        const start = (async () => {
+            try {
+                if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+                    await audioCtxRef.current.resume().catch(() => {});
                 }
-            }
-            if (audioTracks.length === 0) {
-                console.warn('No active audio tracks available for recording');
-                setIsRecording(true);
-                return;
-            }
-            audioTracks.forEach((t) => {
-                t.enabled = true;
-            });
-            // Extract pure audio stream to prevent video track MIME-type collision
-            const audioOnlyStream = new MediaStream(audioTracks);
-            let options = {
-                audioBitsPerSecond: 128000,
-            };
-            if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported) {
-                if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
-                    options.mimeType = 'audio/webm;codecs=opus';
-                    selectedMimeTypeRef.current = 'audio/webm';
-                } else if (MediaRecorder.isTypeSupported('audio/webm')) {
-                    options.mimeType = 'audio/webm';
-                    selectedMimeTypeRef.current = 'audio/webm';
-                } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
-                    options.mimeType = 'audio/mp4';
-                    selectedMimeTypeRef.current = 'audio/mp4';
+                if (recordingSessionRef.current !== currentSession || stepRef.current !== 'interview') {
+                    return;
+                }
+                let stream = activeStreamRef.current || mediaStream;
+                let audioTracks = stream ? stream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
+                // If audio track was stopped, ended, or missing, reacquire microphone directly
+                if (audioTracks.length === 0) {
+                    try {
+                        const micStream = await navigator.mediaDevices.getUserMedia({
+                            audio: {
+                                echoCancellation: true,
+                                noiseSuppression: true,
+                                autoGainControl: true,
+                                sampleRate: { ideal: 48000 },
+                                channelCount: { ideal: 1 },
+                                ...(selectedDeviceIdRef.current
+                                    ? { deviceId: { ideal: selectedDeviceIdRef.current } }
+                                    : {}),
+                            },
+                        });
+                        if (recordingSessionRef.current !== currentSession || stepRef.current !== 'interview') {
+                            micStream.getTracks().forEach((t) => t.stop());
+                            return;
+                        }
+                        const newAudioTracks = micStream.getAudioTracks();
+                        if (stream) {
+                            newAudioTracks.forEach((t) => stream.addTrack(t));
+                        } else {
+                            stream = micStream;
+                            activeStreamRef.current = stream;
+                            setMediaStream(stream);
+                        }
+                        audioTracks = newAudioTracks;
+                    } catch (micErr) {
+                        console.warn('Could not re-acquire mic stream:', micErr);
+                        if (recordingSessionRef.current === currentSession) {
+                            setIsRecording(false);
+                            setMicWarning(true);
+                            setSubmitError(
+                                'Could not access your microphone. Check that it is connected and allowed in your browser, then click Record Again.'
+                            );
+                        }
+                        return;
+                    }
+                }
+                if (recordingSessionRef.current !== currentSession || stepRef.current !== 'interview') {
+                    return;
+                }
+                if (audioTracks.length === 0) {
+                    console.warn('No active audio tracks available for recording');
+                    setIsRecording(false);
+                    setMicWarning(true);
+                    setSubmitError(
+                        'Could not access your microphone. Check that it is connected and allowed in your browser, then click Record Again.'
+                    );
+                    return;
+                }
+                audioTracks.forEach((t) => {
+                    t.enabled = true;
+                });
+                // Extract pure audio stream to prevent video track MIME-type collision
+                const audioOnlyStream = new MediaStream(audioTracks);
+                let options = {
+                    audioBitsPerSecond: 128000,
+                };
+                if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported) {
+                    if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+                        options.mimeType = 'audio/webm;codecs=opus';
+                        selectedMimeTypeRef.current = 'audio/webm';
+                    } else if (MediaRecorder.isTypeSupported('audio/webm')) {
+                        options.mimeType = 'audio/webm';
+                        selectedMimeTypeRef.current = 'audio/webm';
+                    } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
+                        options.mimeType = 'audio/mp4';
+                        selectedMimeTypeRef.current = 'audio/mp4';
+                    } else {
+                        selectedMimeTypeRef.current = 'audio/webm';
+                    }
                 } else {
                     selectedMimeTypeRef.current = 'audio/webm';
                 }
-            } else {
-                selectedMimeTypeRef.current = 'audio/webm';
-            }
-            const recorder = new MediaRecorder(audioOnlyStream, options);
-            recorder.ondataavailable = (e) => {
-                // Only record chunks from this recording session; ignore stale events from previous sessions
-                if (e.data && e.data.size > 0 && recordingSessionRef.current === currentSession) {
-                    audioChunksRef.current.push(e.data);
+                let recorder;
+                try {
+                    recorder = new MediaRecorder(audioOnlyStream, options);
+                } catch {
+                    recorder = new MediaRecorder(audioOnlyStream);
                 }
-            };
-            recorder.start(250); // 250ms chunks for rapid buffering
-            mediaRecorderRef.current = recorder;
-            recordingStartedAtRef.current = performance.now();
-            setIsRecording(true);
-        } catch (err) {
-            console.warn('Audio recorder initialization fallback:', err);
-            setIsRecording(true);
+                if (recorder.mimeType) {
+                    selectedMimeTypeRef.current = recorder.mimeType.split(';')[0] || selectedMimeTypeRef.current;
+                }
+                recorder.ondataavailable = (e) => {
+                    // Only record chunks from this recording session; ignore stale events from previous sessions
+                    if (e.data && e.data.size > 0 && recordingSessionRef.current === currentSession) {
+                        audioChunksRef.current.push(e.data);
+                    }
+                };
+                recorder.start(250); // 250ms chunks for rapid buffering
+                mediaRecorderRef.current = recorder;
+                recordingStartedAtRef.current = performance.now();
+                setIsRecording(true);
+            } catch (err) {
+                console.warn('Audio recorder initialization fallback:', err);
+                if (recordingSessionRef.current === currentSession) {
+                    setIsRecording(false);
+                    setSubmitError(
+                        'Could not start audio recording. Please check your microphone and click Record Again.'
+                    );
+                }
+            }
+        })();
+
+        recordingStartPromiseRef.current = start;
+        try {
+            await start;
+        } finally {
+            if (recordingStartPromiseRef.current === start) {
+                recordingStartPromiseRef.current = null;
+            }
         }
     };
 
-    const stopAndUploadAudioAnswer = async (qIndex) => {
+    const scheduleStartAudioRecording = () => {
+        cancelScheduledRecording();
+        startRecordingTimeoutRef.current = setTimeout(() => {
+            startRecordingTimeoutRef.current = null;
+            void startAudioRecording();
+        }, 300);
+    };
+
+    const notifyQueueWaiters = () => {
+        const waiters = Array.from(queueWaitersRef.current);
+        queueWaitersRef.current.clear();
+        waiters.forEach((resolve) => {
+            try {
+                resolve();
+            } catch {
+                /* ignored */
+            }
+        });
+    };
+
+    const resolveUploadWaiters = (questionId, clientAnswerId, result) => {
+        const list = uploadWaitersRef.current[questionId];
+        if (!Array.isArray(list) || list.length === 0) return;
+        const remaining = [];
+        list.forEach((waiter) => {
+            if (
+                clientAnswerId &&
+                waiter.clientAnswerId &&
+                waiter.clientAnswerId !== clientAnswerId
+            ) {
+                remaining.push(waiter);
+                return;
+            }
+            try {
+                waiter.resolve(result);
+            } catch {
+                /* ignored */
+            }
+        });
+        if (remaining.length > 0) {
+            uploadWaitersRef.current[questionId] = remaining;
+        } else {
+            delete uploadWaitersRef.current[questionId];
+        }
+    };
+
+    /**
+     * Waits a bounded time for the practice microphone check. Confirmed speech
+     * or silence resolves early; a retryable network error keeps retrying in
+     * the background while this wait times out so the candidate can continue.
+     */
+    const waitForPracticeOutcome = (capture) =>
+        new Promise((resolve) => {
+            let settled = false;
+            let timerId = null;
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                if (timerId) {
+                    clearTimeout(timerId);
+                    timerId = null;
+                }
+                resolve(result);
+            };
+            const waiter = {
+                clientAnswerId: capture.clientAnswerId,
+                resolve: (result) => finish({ ...result, timedOut: false }),
+            };
+            const list = uploadWaitersRef.current[capture.qId] || [];
+            list.push(waiter);
+            uploadWaitersRef.current[capture.qId] = list;
+            timerId = setTimeout(() => {
+                const current = uploadWaitersRef.current[capture.qId] || [];
+                const remaining = current.filter((entry) => entry !== waiter);
+                if (remaining.length > 0) {
+                    uploadWaitersRef.current[capture.qId] = remaining;
+                } else {
+                    delete uploadWaitersRef.current[capture.qId];
+                }
+                finish({ ok: true, timedOut: true, outcome: 'timeout' });
+            }, PRACTICE_CHECK_WAIT_MS);
+        });
+
+    const wakeUploader = (force = false) => {
+        if (!force && uploaderBackoffRef.current) return;
+        if (force) uploaderBackoffRef.current = false;
+        const wake = uploaderWakeRef.current;
+        if (wake) {
+            uploaderWakeRef.current = null;
+            wake();
+        }
+    };
+
+    const sleepUploader = (delayMs) =>
+        new Promise((resolve) => {
+            let settled = false;
+            let timerId = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                uploaderBackoffRef.current = false;
+                if (timerId) {
+                    clearTimeout(timerId);
+                    timerId = null;
+                }
+                if (uploaderWakeRef.current === finish) {
+                    uploaderWakeRef.current = null;
+                }
+                resolve();
+            };
+            uploaderBackoffRef.current = true;
+            timerId = setTimeout(finish, Math.max(250, delayMs));
+            uploaderWakeRef.current = finish;
+        });
+
+    const dropLocalCapture = (currentAttemptId, qId, clientAnswerId) => {
+        if (
+            pendingUploadsRef.current[qId] &&
+            pendingUploadsRef.current[qId].clientAnswerId === clientAnswerId
+        ) {
+            delete pendingUploadsRef.current[qId];
+        }
+        delete uploadRetryCountRef.current[clientAnswerId];
+        void captureQueue
+            .removeIfMatch(currentAttemptId, qId, clientAnswerId)
+            .catch(() => {});
+    };
+
+    const pickNextUpload = () => {
+        const entries = Object.values(pendingUploadsRef.current).filter(Boolean);
+        if (entries.length === 0) return null;
+        entries.sort((a, b) => {
+            const timeDiff = Number(a.createdAt || 0) - Number(b.createdAt || 0);
+            if (timeDiff !== 0) return timeDiff;
+            return String(a.qId || '').localeCompare(String(b.qId || ''));
+        });
+        return entries[0];
+    };
+
+    const startUploader = async () => {
+        if (uploaderRunningRef.current || uploaderHaltedRef.current) return;
+        uploaderRunningRef.current = true;
+        try {
+            while (!uploaderHaltedRef.current && mountedRef.current) {
+                const currentAttemptId = attemptIdRef.current;
+                if (!currentAttemptId) break;
+                const capture = pickNextUpload();
+                if (!capture) break;
+
+                const qId = capture.qId || capture.questionId;
+                const clientAnswerId = capture.clientAnswerId;
+                const isCurrentCapture = () =>
+                    pendingUploadsRef.current[qId]?.clientAnswerId === clientAnswerId;
+
+                setUploadStates((prev) => markUploadPending(prev, qId));
+
+                let response;
+                try {
+                    response = await submitHRAnswer(
+                        currentAttemptId,
+                        qId,
+                        capture.blob,
+                        capture.duration,
+                        clientAnswerId
+                    );
+                } catch (ansErr) {
+                    // A re-record replaced this clip while it was in flight;
+                    // its result must never touch the newer recording.
+                    if (!isCurrentCapture()) continue;
+
+                    if (Number(ansErr?.status) === 409) {
+                        uploaderHaltedRef.current = true;
+                        uploaderHaltMessageRef.current =
+                            describeAnswerUploadError(ansErr);
+                        setSubmitError(uploaderHaltMessageRef.current);
+                        resolveUploadWaiters(qId, clientAnswerId, {
+                            ok: false,
+                            needsRerecord: true,
+                            terminal: true,
+                            error: uploaderHaltMessageRef.current,
+                        });
+                        notifyQueueWaiters();
+                        break;
+                    }
+
+                    if (isRetryableUploadError(ansErr)) {
+                        const failedAttempts = Number(
+                            uploadRetryCountRef.current[clientAnswerId] || 0
+                        );
+                        uploadRetryCountRef.current[clientAnswerId] =
+                            failedAttempts + 1;
+                        // Backoff is intentionally left in place for the head
+                        // capture; a new capture must not bypass it. Practice
+                        // waiters stay pending until their bounded timeout.
+                        await sleepUploader(uploadRetryDelayMs(failedAttempts));
+                        continue;
+                    }
+
+                    // Non-retryable 4xx: the clip cannot be accepted as-is.
+                    const message = describeAnswerUploadError(ansErr);
+                    dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                    uploadedAnswersRef.current.delete(qId);
+                    setUploadStates((prev) =>
+                        markUploadFailed(prev, qId, message, { needsRerecord: true })
+                    );
+                    resolveUploadWaiters(qId, clientAnswerId, {
+                        ok: false,
+                        needsRerecord: true,
+                        terminal: true,
+                        error: message,
+                    });
+                    notifyQueueWaiters();
+                    continue;
+                }
+
+                if (
+                    attemptIdRef.current !== currentAttemptId ||
+                    !isCurrentCapture()
+                ) {
+                    continue;
+                }
+
+                const evaluation = response?.evaluation || {};
+                const status = String(evaluation.evaluation_status || '')
+                    .trim()
+                    .toLowerCase();
+                const recordingSaved = evaluation.recording_saved !== false;
+
+                if (capture.isPractice) {
+                    const practiceOutcome = classifyPracticeEvaluation(evaluation);
+                    if (practiceOutcome === 'passed') {
+                        dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                        uploadedAnswersRef.current.add(qId);
+                        setUploadStates((prev) => markUploadSaved(prev, qId));
+                        setSubmitError('');
+                        resolveUploadWaiters(qId, clientAnswerId, {
+                            ok: true,
+                            outcome: 'passed',
+                        });
+                        notifyQueueWaiters();
+                        continue;
+                    }
+                    if (practiceOutcome === 'no_speech') {
+                        const message =
+                            "We didn't hear any speech for the practice question — check your mic and record again.";
+                        dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                        uploadedAnswersRef.current.delete(qId);
+                        setUploadStates((prev) =>
+                            markUploadFailed(prev, qId, message, {
+                                needsRerecord: true,
+                            })
+                        );
+                        resolveUploadWaiters(qId, clientAnswerId, {
+                            ok: false,
+                            needsRerecord: true,
+                            outcome: 'no_speech',
+                            error: message,
+                        });
+                        notifyQueueWaiters();
+                        continue;
+                    }
+                    if (recordingSaved) {
+                        // Provider outage/timeout: the clip is durable and the
+                        // background worker will verify it. The candidate can
+                        // continue instead of waiting or re-recording.
+                        dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                        uploadedAnswersRef.current.add(qId);
+                        setUploadStates((prev) => markUploadSaved(prev, qId));
+                        setSubmitNotice(
+                            'Your practice recording is saved. Speech verification is temporarily unavailable, so it will be checked in the background — you can continue.'
+                        );
+                        resolveUploadWaiters(qId, clientAnswerId, {
+                            ok: true,
+                            outcome: 'processing',
+                        });
+                        notifyQueueWaiters();
+                        continue;
+                    }
+                    const message =
+                        'Your practice recording could not be saved. Please record it again.';
+                    dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                    uploadedAnswersRef.current.delete(qId);
+                    setUploadStates((prev) =>
+                        markUploadFailed(prev, qId, message, { needsRerecord: true })
+                    );
+                    resolveUploadWaiters(qId, clientAnswerId, {
+                        ok: false,
+                        needsRerecord: true,
+                        terminal: true,
+                        error: message,
+                    });
+                    notifyQueueWaiters();
+                    continue;
+                }
+
+                const noSpeech =
+                    status === 'no_speech' || evaluation.audible === false;
+                if (noSpeech) {
+                    const message = recordingSaved
+                        ? 'No clear speech was detected. Recording saved — you may re-record now or continue and finish.'
+                        : "We didn't hear any speech — check your mic and record this answer again.";
+                    dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                    if (recordingSaved) {
+                        // The silent clip is already durable on the server;
+                        // /submit accepts it and flags it for recruiter review.
+                        uploadedAnswersRef.current.add(qId);
+                    } else {
+                        uploadedAnswersRef.current.delete(qId);
+                    }
+                    setUploadStates((prev) =>
+                        markUploadFailed(prev, qId, message, {
+                            needsRerecord: true,
+                            durable: Boolean(recordingSaved),
+                        })
+                    );
+                    resolveUploadWaiters(qId, clientAnswerId, {
+                        ok: false,
+                        needsRerecord: true,
+                        durable: recordingSaved,
+                        outcome: 'no_speech',
+                        error: message,
+                    });
+                    notifyQueueWaiters();
+                    continue;
+                }
+
+                if (isAcceptedAnswerResponse(evaluation)) {
+                    dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                    uploadedAnswersRef.current.add(qId);
+                    setUploadStates((prev) => markUploadSaved(prev, qId));
+                    setAnswerUploadFailed(false);
+                    if (isManualReviewEvaluation(evaluation)) {
+                        setSubmitNotice(
+                            'Your answer was saved, but AI scoring was temporarily unavailable. A recruiter will review this recording.'
+                        );
+                    }
+                    resolveUploadWaiters(qId, clientAnswerId, {
+                        ok: true,
+                        outcome: status || 'completed',
+                    });
+                    notifyQueueWaiters();
+                    continue;
+                }
+
+                // Any other 2xx state is candidate-fixable (for example an
+                // undecodable or too-short clip) and requires a re-record.
+                const message = recordingSaved
+                    ? "We couldn't use that recording — please record this answer again."
+                    : "We couldn't save that answer. Please record this answer again.";
+                dropLocalCapture(currentAttemptId, qId, clientAnswerId);
+                uploadedAnswersRef.current.delete(qId);
+                setUploadStates((prev) =>
+                    markUploadFailed(prev, qId, message, { needsRerecord: true })
+                );
+                resolveUploadWaiters(qId, clientAnswerId, {
+                    ok: false,
+                    needsRerecord: true,
+                    terminal: true,
+                    error: message,
+                });
+                notifyQueueWaiters();
+            }
+        } catch (uploaderErr) {
+            console.warn('Round 3 background uploader stopped unexpectedly:', uploaderErr);
+        } finally {
+            uploaderRunningRef.current = false;
+        }
+    };
+
+    const getAutoRecordBlockedIds = () => {
+        const ids = new Set(uploadedAnswersRef.current);
+        Object.keys(pendingUploadsRef.current).forEach((qId) => ids.add(qId));
+        return ids;
+    };
+
+    const captureAudioAnswer = async (qIndex) => {
+        cancelScheduledRecording();
+        // If a recorder is still starting (async audio-context resume or mic
+        // re-acquisition), wait for it before stopping. Reading chunks before
+        // the start finishes produces an empty clip and traps the candidate.
+        if (recordingStartPromiseRef.current) {
+            try {
+                await recordingStartPromiseRef.current;
+            } catch {
+                /* start failure is already surfaced to the candidate */
+            }
+        }
         const recorder = mediaRecorderRef.current;
         if (recorder && recorder.state !== 'inactive') {
             await new Promise((resolve) => {
-                recorder.onstop = () => resolve();
+                let settled = false;
+                let timeoutId = null;
+                const finish = () => {
+                    if (settled) return;
+                    settled = true;
+                    if (timeoutId) clearTimeout(timeoutId);
+                    recorder.onstop = null;
+                    resolve();
+                };
+                recorder.onstop = finish;
+                recorder.onerror = finish;
+                timeoutId = setTimeout(finish, 3000);
                 try {
-                    // Flush any pending audio buffer immediately
-                    if (typeof recorder.requestData === 'function') {
-                        recorder.requestData();
+                    // Flush any pending audio buffer immediately before stop.
+                    if (recorder.state === 'recording' && typeof recorder.requestData === 'function') {
+                        try {
+                            recorder.requestData();
+                        } catch {
+                            /* requestData optional */
+                        }
                     }
                     recorder.stop();
                 } catch {
-                    resolve();
+                    finish();
                 }
-                setTimeout(resolve, 500);
             });
         }
+        mediaRecorderRef.current = null;
         setIsRecording(false);
 
         const q = questions[qIndex];
         const qId = q?.id || `q${qIndex}`;
-        const isPracticeQ = Boolean(
-            q?.isPractice ||
-            qIndex === 0 ||
-            qId === 'q0' ||
-            qId === 'practice_1' ||
-            (q?.prompt && q.prompt.toLowerCase().includes('practice'))
-        );
+        const isPracticeQ = isPracticeQuestion(q, qIndex);
 
         if (uploadedAnswersRef.current.has(qId)) {
-            return true;
+            return { saved: true, qId, isPractice: isPracticeQ };
         }
-        if (!attemptId) {
+        const currentAttemptId = attemptIdRef.current || attemptId;
+        if (!currentAttemptId) {
             setSubmitError('Your interview session is not ready. Please refresh the page.');
-            return false;
+            return null;
         }
+
+        // A previous capture for this question is already in the durable
+        // queue (for example after a reload); reuse the exact same clip.
+        if (pendingUploadsRef.current[qId]) {
+            return {
+                ...pendingUploadsRef.current[qId],
+                saved: false,
+                alreadyQueued: true,
+            };
+        }
+
         if (audioChunksRef.current.length === 0) {
             // Both practice and scored questions require a recorded answer.
             // The practice question is a real microphone check, not a skip.
             setSubmitError(
                 'No audio was captured for this answer. Please check that your microphone is unmuted, then record again.'
             );
-            return false;
+            return null;
         }
 
-        const audioBlob = new Blob(audioChunksRef.current, { type: selectedMimeTypeRef.current || 'audio/webm' });
+        const audioBlob = new Blob(audioChunksRef.current, {
+            type: selectedMimeTypeRef.current || 'audio/webm',
+        });
+        setAnswerUploadFailed(false);
         // Measured wall-clock duration is more accurate than the countdown,
-        // which pauses while the timer is held for a dead-mic warning.
-        const duration = recordingStartedAtRef.current
-            ? Math.max(1, Math.round((performance.now() - recordingStartedAtRef.current) / 1000))
-            : Math.max(5, 90 - timerSeconds);
-        if (isPracticeQ) {
-            // The practice question is a real microphone check: it is never
-            // scored, but if the server heard no speech it must be re-recorded
-            // rather than silently skipped.
-            try {
-                setSubmittingAnswer(true);
-                setSubmitError('');
-                const practiceResult = await submitHRAnswer(attemptId, qId, audioBlob, duration);
-                const pEval = practiceResult?.evaluation || {};
-                const practiceHeard = pEval.evaluation_status === 'practice' && pEval.audible !== false;
-                if (!practiceHeard) {
-                    setSubmitError("We didn't hear any speech for the practice question — check your mic and record again.");
-                    setTimerSeconds(90);
-                    audioChunksRef.current = [];
-                    recordingSessionRef.current += 1;
-                    startAudioRecording();
-                    return false;
-                }
-                audioChunksRef.current = [];
-                uploadedAnswersRef.current.add(qId);
-                return true;
-            } catch (ansErr) {
-                console.warn('Practice question audio non-fatal fallback:', ansErr);
-                return false;
-            } finally {
-                setSubmittingAnswer(false);
-            }
+        // which pauses while the timer is held for a dead-mic warning. Freeze
+        // it once so retrying the same clip cannot inflate the duration/WPM.
+        if (recordedDurationRef.current === null) {
+            recordedDurationRef.current = resolveRecordedDuration({
+                frozen: recordedDurationRef.current,
+                startedAt: recordingStartedAtRef.current,
+                now: performance.now(),
+                timerSeconds,
+            });
         }
+        const duration = recordedDurationRef.current;
+        const capture = {
+            attemptId: currentAttemptId,
+            questionId: qId,
+            qId,
+            clientAnswerId: createClientAnswerId(),
+            blob: audioBlob,
+            duration,
+            isPractice: isPracticeQ,
+            createdAt: Date.now(),
+        };
+        pendingUploadsRef.current[qId] = capture;
+        delete uploadRetryCountRef.current[capture.clientAnswerId];
+        setUploadStates((prev) => markUploadPending(prev, qId));
         try {
-            setSubmittingAnswer(true);
-            setSubmitError('');
-            const submitResult = await submitHRAnswer(attemptId, qId, audioBlob, duration);
-            const ev = submitResult?.evaluation || {};
-            const hasOverall = ev.scores && ev.scores.overall !== undefined && ev.scores.overall !== null;
-            const accepted = ev.evaluation_status === 'completed' && hasOverall;
-
-            if (!accepted) {
-                // Do NOT mark this question uploaded. A silent/undecodable clip
-                // (no_speech), an STT/evaluator outage, or a missing score must
-                // force a re-record instead of advancing.
-                const noSpeech = ev.audible === false || ev.evaluation_status === 'no_speech' || ev.reason_code === 'no_speech';
-                setSubmitError(noSpeech
-                    ? "We didn't hear any speech — check your mic and record again."
-                    : "We couldn't score that answer. Please check your connection and record again."
-                );
-                setTimerSeconds(90); // Reset timer
-                audioChunksRef.current = [];
-                recordingSessionRef.current += 1; // ignore stale ondataavailable events
-                startAudioRecording(); // restart recording for the same question
-                return false;
-            }
-            // Only discard the recording once the server has accepted it, so
-            // a failed upload can be retried without re-recording.
-            audioChunksRef.current = [];
-            uploadedAnswersRef.current.add(qId);
-            return true;
-        } catch (ansErr) {
-            setSubmitError(
-                ansErr?.message ||
-                'Could not save your answer. Please check your connection and try again.'
+            // Persist before advancing: a crash or reload must not lose a
+            // recording the candidate was told was captured.
+            await captureQueue.put(capture);
+        } catch (queueErr) {
+            console.warn(
+                'Could not persist captured answer to IndexedDB; kept in memory.',
+                queueErr
             );
-            return false;
+        }
+        return capture;
+    };
+
+    const discardQueuedCapture = (qId) => {
+        const existing = pendingUploadsRef.current[qId];
+        if (!existing) return;
+        delete pendingUploadsRef.current[qId];
+        delete uploadRetryCountRef.current[existing.clientAnswerId];
+        void captureQueue
+            .removeIfMatch(
+                attemptIdRef.current || attemptId,
+                qId,
+                existing.clientAnswerId
+            )
+            .catch(() => {});
+        resolveUploadWaiters(qId, existing.clientAnswerId, {
+            ok: false,
+            cancelled: true,
+            needsRerecord: true,
+            error: 'This recording was replaced.',
+        });
+        notifyQueueWaiters();
+    };
+
+    const verifyPracticeCapture = async (capture) => {
+        const qId = capture.qId || capture.questionId;
+        startUploader();
+        setSubmittingAnswer(true);
+        setSubmitProgress('Checking microphone…');
+        let outcome;
+        try {
+            outcome = await waitForPracticeOutcome(capture);
         } finally {
             setSubmittingAnswer(false);
+            setSubmitProgress('');
         }
+
+        if (outcome?.timedOut) {
+            setSubmitNotice(
+                'Your practice recording is still being verified in the background. You can continue with the interview.'
+            );
+            return true;
+        }
+        if (outcome?.ok) {
+            if (outcome.outcome === 'processing') {
+                setSubmitNotice(
+                    'Your practice recording was saved and will be verified in the background — you can continue.'
+                );
+            }
+            return true;
+        }
+
+        const message =
+            outcome?.error ||
+            "We didn't hear any speech for the practice question — check your mic and record again.";
+        setSubmitError(message);
+        if (outcome?.outcome === 'no_speech') {
+            setTimerSeconds(90);
+            audioChunksRef.current = [];
+            recordingSessionRef.current += 1;
+            uploadedAnswersRef.current.delete(qId);
+            recordedDurationRef.current = null;
+            setIsRecording(false);
+            void startAudioRecording();
+        }
+        return false;
+    };
+
+    const retryUpload = async (qId) => {
+        const capture = pendingUploadsRef.current[qId];
+        if (!capture) {
+            setSubmitError('That recording is no longer available. Please re-record the answer.');
+            return;
+        }
+        delete uploadRetryCountRef.current[capture.clientAnswerId];
+        setSubmitError('');
+        setSubmitNotice('');
+        setUploadStates((prev) => markUploadPending(prev, qId));
+        wakeUploader(true);
+        startUploader();
+    };
+
+    const reRecordQuestion = (qId) => {
+        const index = questions.findIndex((q) => q.id === qId);
+        if (index < 0) return;
+
+        // A re-record replaces the previous answer: drop its captured clip and
+        // saved marker, otherwise capture would treat the answer as final and
+        // silently discard the new recording.
+        uploadedAnswersRef.current.delete(qId);
+        discardQueuedCapture(qId);
+        setUploadStates((prev) => {
+            const next = { ...prev };
+            delete next[qId];
+            return next;
+        });
+
+        reRecordReturnIndexRef.current =
+            index === currentQuestionIndex ? null : currentQuestionIndex;
+        cancelScheduledRecording();
+        try {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                mediaRecorderRef.current.stop();
+            }
+        } catch {
+            /* recorder already stopped */
+        }
+        mediaRecorderRef.current = null;
+        setCurrentQuestionIndex(index);
+        setTimerSeconds(90);
+        setSubmitError('');
+        setSubmitNotice('');
+        setAnswerUploadFailed(false);
+        setSubmitProgress('');
+        audioChunksRef.current = [];
+        recordingSessionRef.current += 1;
+        recordedDurationRef.current = null;
+        setIsRecording(false);
+        scheduleStartAudioRecording();
+    };
+
+    const recordAgain = () => {
+        cancelScheduledRecording();
+        try {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                mediaRecorderRef.current.stop();
+            }
+        } catch {
+            /* recorder already stopped */
+        }
+        mediaRecorderRef.current = null;
+        // Start a clean clip: never concatenate the failed upload's chunks with
+        // a new recording. Also drop the saved marker so the replacement clip
+        // is captured and uploaded instead of skipped as already final.
+        const qId = currentQuestion?.id;
+        if (qId) {
+            uploadedAnswersRef.current.delete(qId);
+            discardQueuedCapture(qId);
+            setUploadStates((prev) => {
+                const next = { ...prev };
+                delete next[qId];
+                return next;
+            });
+        }
+        audioChunksRef.current = [];
+        recordingSessionRef.current += 1;
+        recordedDurationRef.current = null;
+        setIsRecording(false);
+        setAnswerUploadFailed(false);
+        setSubmitError('');
+        setSubmitNotice('');
+        setTimerSeconds(90);
+        void startAudioRecording();
     };
 
     const handleStartInterview = async () => {
@@ -812,10 +1612,28 @@ export default function CandidateHRInterview() {
             return;
         }
         setSubmitError('');
+        setSubmitNotice('');
+        setAnswerUploadFailed(false);
         setStep('interview');
+        stepRef.current = 'interview';
         setTimerSeconds(90);
         setProctorActive(true);
-        startAudioRecording();
+        // When resuming after a refresh, the first unanswered question is
+        // selected. If every question is already final (or queued locally) the
+        // last one is shown only so the candidate can finish; never record over
+        // an already saved or queued answer.
+        if (
+            shouldAutoRecordQuestion(
+                currentQuestion,
+                currentQuestionIndex,
+                getAutoRecordBlockedIds()
+            )
+        ) {
+            void startAudioRecording();
+        }
+        if (Object.keys(pendingUploadsRef.current).length > 0) {
+            void startUploader();
+        }
 
         // Enter fullscreen mode
         try {
@@ -827,28 +1645,86 @@ export default function CandidateHRInterview() {
         }
     };
 
-    const handleNextQuestion = async () => {
+    const handleNextQuestion = async (options = {}) => {
+        const fromTimer = Boolean(options && typeof options === 'object' && options.fromTimer === true);
         if (isTransitioningRef.current) return;
         isTransitioningRef.current = true;
         try {
             const prevIndex = currentQuestionIndex;
-            const saved = await stopAndUploadAudioAnswer(prevIndex);
-            if (!saved) {
-                // Stay on the current question so the candidate can retry.
-                // stopAndUploadAudioAnswer already handles the no-speech case:
-                // - shows error message
-                // - resets timer to 90
-                // - restarts recording for the same question
-                // - returns false so we don't advance
+            const prevQuestion = questions[prevIndex];
+            const prevQId = prevQuestion?.id || `q${prevIndex}`;
+            const returnIndex = reRecordReturnIndexRef.current;
+            const nextIndex = returnIndex ?? prevIndex + 1;
+
+            const capture = await captureAudioAnswer(prevIndex);
+            if (!capture) {
+                // When time runs out on a non-final scored question without
+                // captured audio, record the gap in the background upload
+                // banner and still advance instead of trapping the candidate
+                // on the same question.
+                if (
+                    fromTimer &&
+                    !isPracticeQuestion(prevQuestion, prevIndex) &&
+                    nextIndex < questions.length
+                ) {
+                    setSubmitError('');
+                    setUploadStates((prev) =>
+                        markUploadFailed(
+                            prev,
+                            prevQId,
+                            'No audio was captured before time expired.',
+                            { needsRerecord: true }
+                        )
+                    );
+                    reRecordReturnIndexRef.current = null;
+                    setTimerSeconds(90);
+                    setCurrentQuestionIndex(nextIndex);
+                    if (
+                        shouldAutoRecordQuestion(
+                            questions[nextIndex],
+                            nextIndex,
+                            getAutoRecordBlockedIds()
+                        )
+                    ) {
+                        scheduleStartAudioRecording();
+                    }
+                }
                 return;
             }
-            setTimerSeconds(90); // Reset only after the answer is safely stored
 
-            if (prevIndex < questions.length - 1) {
-                setCurrentQuestionIndex(prevIndex + 1);
-                setTimeout(() => {
-                    startAudioRecording();
-                }, 300);
+            if (!capture.saved) {
+                if (capture.isPractice) {
+                    // Bounded microphone check (about 10s). Confirmed silence
+                    // forces a re-record; an outage or timeout lets the
+                    // candidate continue while the clip is verified/retried in
+                    // the background.
+                    const practiceOk = await verifyPracticeCapture(capture);
+                    if (!practiceOk) return;
+                } else {
+                    // Optimistic advance: the durable capture queue uploads and
+                    // the worker evaluates while the candidate answers the next
+                    // question.
+                    startUploader();
+                }
+            }
+
+            setTimerSeconds(90);
+
+            reRecordReturnIndexRef.current = null;
+
+            if (nextIndex < questions.length) {
+                setCurrentQuestionIndex(nextIndex);
+                // Return detours and resumes can land on an already saved or
+                // locally queued answer; never start a fresh recording over it.
+                if (
+                    shouldAutoRecordQuestion(
+                        questions[nextIndex],
+                        nextIndex,
+                        getAutoRecordBlockedIds()
+                    )
+                ) {
+                    scheduleStartAudioRecording();
+                }
             } else {
                 await handleSubmitAttempt(true);
             }
@@ -857,6 +1733,8 @@ export default function CandidateHRInterview() {
         }
     };
 
+    handleNextQuestionRef.current = handleNextQuestion;
+
     const handleSubmitAttempt = async (audioAlreadySaved = false) => {
         if (!attemptId) {
             setSubmitError('Your interview session is not ready. Please refresh the page.');
@@ -864,15 +1742,79 @@ export default function CandidateHRInterview() {
         }
 
         if (!audioAlreadySaved) {
-            const saved = await stopAndUploadAudioAnswer(currentQuestionIndex);
-            if (!saved) return;
+            const capture = await captureAudioAnswer(currentQuestionIndex);
+            if (!capture) return;
+            if (!capture.saved) {
+                if (capture.isPractice) {
+                    const practiceOk = await verifyPracticeCapture(capture);
+                    if (!practiceOk) return;
+                } else {
+                    startUploader();
+                }
+            }
         }
 
-        setProctorActive(false);
-        await flushEvents();
-
+        const scoredTotal = questions.filter(
+            (q, index) => !isPracticeQuestion(q, index)
+        ).length;
+        let liveStates = { ...uploadStatesRef.current };
+        setSubmittingAnswer(true);
         try {
-            setSubmittingAnswer(true);
+            setSubmitProgress(formatFinalSavingProgress(liveStates, scoredTotal));
+
+            // Finish gate: wait until every locally queued clip (scored and
+            // practice) has been accepted by the server. Retryable upload
+            // errors keep backing off/retrying; terminal failures leave the
+            // queue and are reported below.
+            while (
+                Object.keys(pendingUploadsRef.current).length > 0 &&
+                !uploaderHaltedRef.current
+            ) {
+                await new Promise((resolve) => {
+                    if (
+                        Object.keys(pendingUploadsRef.current).length === 0 ||
+                        uploaderHaltedRef.current
+                    ) {
+                        resolve();
+                        return;
+                    }
+                    queueWaitersRef.current.add(resolve);
+                });
+                liveStates = { ...uploadStatesRef.current };
+                setSubmitProgress(formatFinalSavingProgress(liveStates, scoredTotal));
+            }
+
+            if (uploaderHaltedRef.current) {
+                setSubmitError(
+                    uploaderHaltMessageRef.current ||
+                        'This interview session is no longer active. Refresh the page to start a new attempt.'
+                );
+                return;
+            }
+
+            // Practice is unscored: a silent practice clip discovered after the
+            // candidate moved on must not trap them, because /submit accepts
+            // durable recordings and flags that case for recruiter review.
+            const unsavedScoredIds = questions.filter((q, index) => {
+                if (isPracticeQuestion(q, index)) return false;
+                const qId = String(q?.id || `q${index}`);
+                return !uploadedAnswersRef.current.has(qId);
+            });
+            if (unsavedScoredIds.length > 0) {
+                setSubmitError(
+                    `${unsavedScoredIds.length} answer${unsavedScoredIds.length === 1 ? '' : 's'} still need attention. Retry the upload or record the answer again before finishing.`
+                );
+                return;
+            }
+
+            setProctorActive(false);
+            try {
+                await flushEvents({ timeoutMs: 5000 });
+            } catch {
+                // Best-effort flush must never block final submission.
+            }
+
+            setSubmitProgress('Finalizing your interview…');
             setSubmitError('');
             const result = await submitHRAttempt(attemptId, {
                 precheck_data: {
@@ -884,13 +1826,18 @@ export default function CandidateHRInterview() {
                 consent_at: consentTimestamp || new Date().toISOString(),
                 consent_version: '1.0',
             });
-            if (result?.status !== 'completed') {
+            if (result?.status !== 'completed' && result?.status !== 'processing') {
                 throw new Error('The interview could not be finalized. Please try again.');
             }
-            setStep('completed');
+            try {
+                await captureQueue.clearAttempt(attemptId);
+            } catch {
+                /* best effort cleanup of accepted captures */
+            }
+            navigate('/dashboard', { replace: true });
         } catch (submitErr) {
-            // Do not show the completed screen when the server did not accept
-            // the submission. Resume proctoring and let the candidate retry.
+            // Do not leave the interview when the server did not accept the
+            // submission. Resume proctoring and let the candidate retry.
             setSubmitError(
                 submitErr?.message ||
                 'Could not submit your interview. Please check your connection and try again.'
@@ -898,8 +1845,47 @@ export default function CandidateHRInterview() {
             setProctorActive(true);
         } finally {
             setSubmittingAnswer(false);
+            setSubmitProgress('');
         }
     };
+
+    // Resume queued uploads when connectivity returns and stop the uploader
+    // loop on unmount (the durable IndexedDB queue survives for the next mount).
+    useEffect(() => {
+        mountedRef.current = true;
+        const handleOnline = () => {
+            if (Object.keys(pendingUploadsRef.current).length > 0) {
+                wakeUploader(true);
+                startUploader();
+            }
+        };
+        window.addEventListener('online', handleOnline);
+        return () => {
+            mountedRef.current = false;
+            window.removeEventListener('online', handleOnline);
+            wakeUploader(true);
+        };
+    }, []);
+
+    // A pending upload or final submit must survive an accidental tab close.
+    useEffect(() => {
+        const handleBeforeUnload = (event) => {
+            if (
+                !shouldWarnBeforeUnload({
+                    states: uploadStates,
+                    submitting: submittingAnswer,
+                    hasQueuedCaptures:
+                        Object.keys(pendingUploadsRef.current).length > 0,
+                })
+            ) {
+                return;
+            }
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+    }, [uploadStates, submittingAnswer]);
 
     if (loading) {
         return (
@@ -1125,7 +2111,7 @@ export default function CandidateHRInterview() {
                                     Microphone Clarity &amp; Noise Verification Gate
                                 </span>
                                 <span className="text-[11px] text-slate-500">
-                                    Noise check &rarr; 3-second spoken sample &rarr; self-playback verification
+                                    Noise check &rarr; {CALIBRATION_RECORDING_SECONDS}-second spoken sample &rarr; self-playback verification
                                 </span>
                             </div>
                             <span
@@ -1162,7 +2148,11 @@ export default function CandidateHRInterview() {
                                     {voiceTesting ? (
                                         <>
                                             <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                                            {calibrationStep === 'noise' ? 'Measuring Noise Floor (Stay Silent)...' : 'Recording Sample (Speak Now)...'}
+                                            {calibrationStep === 'noise'
+                                                ? 'Measuring Noise Floor (Stay Silent)...'
+                                                : calibrationSecondsLeft > 0
+                                                    ? `Recording Sample (Speak Now) — ${calibrationSecondsLeft}s left`
+                                                    : 'Verifying Sample...'}
                                         </>
                                     ) : voiceVerified ? (
                                         'Re-run Audio Calibration'
@@ -1188,33 +2178,25 @@ export default function CandidateHRInterview() {
                                 <div className="p-3 bg-white rounded-lg border border-slate-200 space-y-2">
                                     <div className="text-[11px] font-semibold text-slate-700 flex items-center justify-between">
                                         <span>🎧 Listen to Your Test Recording:</span>
-                                        <span className="text-slate-400 font-normal">3 seconds recorded</span>
+                                        <span className="text-slate-400 font-normal">{CALIBRATION_RECORDING_SECONDS} seconds recorded</span>
                                     </div>
-                                    <AudioTrackPlayer src={testAudioUrl} expectedDurationSec={3} title="Mic Test Recording" />
+                                    <AudioTrackPlayer src={testAudioUrl} expectedDurationSec={CALIBRATION_RECORDING_SECONDS} title="Mic Test Recording" />
                                     <div className="pt-1 flex items-center justify-between flex-wrap gap-2">
                                         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
                                             <input
                                                 type="checkbox"
                                                 checked={clarityConfirmed}
                                                 onChange={(e) => {
+                                                    // Playback is a self-check only.
+                                                    // The backend verification
+                                                    // response is what unlocks the
+                                                    // assessment.
                                                     setClarityConfirmed(e.target.checked);
-                                                    if (e.target.checked) {
-                                                        setVoiceVerified(true);
-                                                    }
                                                 }}
                                                 className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                                             />
                                             <span>I listened to the recording and my voice is clear and loud</span>
                                         </label>
-                                        {!voiceVerified && clarityConfirmed && (
-                                            <button
-                                                type="button"
-                                                onClick={() => setVoiceVerified(true)}
-                                                className="text-xs bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-2.5 py-1 rounded shadow-sm"
-                                            >
-                                                Confirm Audio
-                                            </button>
-                                        )}
                                     </div>
                                 </div>
                             )}
@@ -1291,6 +2273,15 @@ export default function CandidateHRInterview() {
             {/* LIVE INTERVIEW QUESTIONS STEP */}
             {step === 'interview' && (
                 <>
+                    {submitNotice && (
+                        <div
+                            role="status"
+                            className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm mb-4"
+                        >
+                            {submitNotice}
+                        </div>
+                    )}
+
                     {submitError && (
                         <div
                             role="alert"
@@ -1298,15 +2289,26 @@ export default function CandidateHRInterview() {
                         >
                             <span>{submitError}</span>
                             <div className="flex items-center gap-2 shrink-0">
+                                {answerUploadFailed && (
+                                    <button
+                                        type="button"
+                                        disabled={submittingAnswer}
+                                        onClick={() => {
+                                            setSubmitError('');
+                                            handleNextQuestion();
+                                        }}
+                                        className="px-3 py-1 bg-rose-600 text-white rounded-lg text-xs font-semibold hover:bg-rose-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                    >
+                                        Retry Upload
+                                    </button>
+                                )}
                                 <button
                                     type="button"
-                                    onClick={() => {
-                                        setSubmitError('');
-                                        startAudioRecording();
-                                    }}
-                                    className="px-3 py-1 bg-rose-600 text-white rounded-lg text-xs font-semibold hover:bg-rose-700 transition-colors shadow-2xs cursor-pointer"
+                                    disabled={submittingAnswer}
+                                    onClick={recordAgain}
+                                    className="px-3 py-1 bg-rose-600 text-white rounded-lg text-xs font-semibold hover:bg-rose-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                 >
-                                    Restart Recording
+                                    Record Again
                                 </button>
                                 <button
                                     type="button"
@@ -1319,6 +2321,85 @@ export default function CandidateHRInterview() {
                             </div>
                         </div>
                     )}
+
+                    {uploadSummary.pending > 0 && (
+                        <div
+                            role="status"
+                            className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-sm mb-4 flex items-center gap-2"
+                        >
+                            <span className="inline-block w-2 h-2 rounded-full bg-indigo-500 animate-pulse" />
+                            {formatQuestionSavingChip(uploadStates, questions)}
+                        </div>
+                    )}
+
+                    {failedUploadQuestions.length > 0 && (() => {
+                        const allFailedDurable = failedUploadQuestions.every((qId) =>
+                            Boolean(uploadStates[qId]?.durable)
+                        );
+                        return (
+                            <div
+                                role="alert"
+                                className={`p-4 rounded-xl border text-sm mb-4 ${
+                                    allFailedDurable
+                                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                                }`}
+                            >
+                                <div className="font-semibold mb-2">
+                                    {formatUploadStatus(uploadStates)}.{' '}
+                                    {allFailedDurable
+                                        ? 'Saved for review — you may re-record now or continue and finish.'
+                                        : 'Retry the upload or re-record before finishing.'}
+                                </div>
+                                <ul className="space-y-2 m-0 p-0 list-none">
+                                    {failedUploadQuestions.map((qId) => {
+                                        const questionIndex = questions.findIndex((q) => q.id === qId);
+                                        const state = uploadStates[qId] || {};
+                                        const questionLabel =
+                                            questionIndex === 0
+                                                ? 'Practice Question'
+                                                : questionIndex > 0
+                                                    ? `Question ${questionIndex}`
+                                                    : `Question ${qId}`;
+                                        return (
+                                            <li
+                                                key={qId}
+                                                className="flex items-center justify-between gap-3 flex-wrap"
+                                            >
+                                                <span>
+                                                    {questionLabel}: {state.error || 'Upload failed'}
+                                                </span>
+                                                <div className="flex items-center gap-2">
+                                                    {!state.needsRerecord && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={submittingAnswer}
+                                                            onClick={() => retryUpload(qId)}
+                                                            className="px-3 py-1 bg-rose-600 text-white rounded-lg text-xs font-semibold hover:bg-rose-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                                        >
+                                                            Retry upload
+                                                        </button>
+                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        disabled={submittingAnswer}
+                                                        onClick={() => reRecordQuestion(qId)}
+                                                        className={`px-3 py-1 bg-white border rounded-lg text-xs font-semibold transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                                                            state.durable
+                                                                ? 'text-amber-800 border-amber-300 hover:bg-amber-100'
+                                                                : 'text-rose-700 border-rose-300 hover:bg-rose-100'
+                                                        }`}
+                                                    >
+                                                        Re-record
+                                                    </button>
+                                                </div>
+                                            </li>
+                                        );
+                                    })}
+                                </ul>
+                            </div>
+                        );
+                    })()}
 
                     {/* Fullscreen Exit Enforcement Modal Warning */}
                     {showFullscreenWarning && (
@@ -1355,7 +2436,10 @@ export default function CandidateHRInterview() {
                                     }`}>
                                         {currentQuestion?.isPractice ? 'Practice Question' : `Question ${currentQuestionIndex} of ${questions.length - 1}`}
                                     </span>
-                                    <CandidateProctorIndicator />
+                                    <CandidateProctorIndicator
+                                        degraded={proctorDegraded}
+                                        degradedReason={proctorDegradedReason || ''}
+                                    />
                                 </div>
 
                                 {/* Live On-Screen Warning Banners */}
@@ -1450,10 +2534,12 @@ export default function CandidateHRInterview() {
                                     className="px-5 py-2.5 rounded-lg text-sm font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors shadow-sm"
                                 >
                                     {submittingAnswer
-                                        ? 'Saving Answer...'
-                                        : currentQuestionIndex < questions.length - 1
-                                            ? 'Submit & Next Question'
-                                            : 'Finish Assessment'}
+                                        ? (submitProgress || 'Saving Answer...')
+                                        : currentQuestionFailed || answerUploadFailed
+                                            ? 'Retry Upload'
+                                            : currentQuestionIndex < questions.length - 1
+                                                ? 'Submit & Next Question'
+                                                : 'Finish Assessment'}
                                 </button>
                             </div>
                         </div>
@@ -1482,126 +2568,6 @@ export default function CandidateHRInterview() {
                 </>
             )}
 
-            {/* COMPLETED STEP - DEFERRED EVALUATION (NO INSTANT SCORECARD) */}
-            {step === 'completed' && (
-                <div>
-                    <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-12 text-center shadow-sm mb-6">
-                        <div className="w-14 h-14 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 mx-auto mb-4 text-2xl font-bold">
-                            ✓
-                        </div>
-                        <h2 className="text-2xl font-bold text-slate-900 mb-2">
-                            Interview Completed Successfully
-                        </h2>
-                        <p className="text-sm text-slate-600 max-w-xl mx-auto leading-relaxed mb-6">
-                            Thank you for completing your spoken interview. Your audio answers and proctoring telemetry have been securely captured and are currently being verified by our recruitment team. Please return to your candidate dashboard later to view your official results and next steps.
-                        </p>
-                        <div className="flex gap-3 justify-center flex-wrap items-center">
-                            <Link
-                                to="/dashboard"
-                                className="inline-flex items-center px-6 py-2.5 rounded-lg text-sm font-semibold bg-slate-900 text-white hover:bg-slate-800 transition-colors shadow-sm"
-                            >
-                                Return to Candidate Dashboard &rarr;
-                            </Link>
-                            {!issueSuccess && (
-                                <button
-                                    type="button"
-                                    onClick={() => setShowIssueModal(true)}
-                                    className="text-xs text-slate-500 hover:text-slate-800 underline px-3 py-2 cursor-pointer"
-                                >
-                                    Report Technical Issue to Recruiter
-                                </button>
-                            )}
-                        </div>
-                        {issueSuccess && (
-                            <div className="mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 max-w-md mx-auto">
-                                ✓ Your issue report was submitted to the recruiter. If reconducted, you will receive an update in your dashboard.
-                            </div>
-                        )}
-                    </div>
-                </div>
-            )}
-
-            {/* Technical Issue Appeal Modal */}
-            {showIssueModal && (
-                <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-                    <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full p-6 animate-scale-up">
-                        <div className="flex justify-between items-center mb-3">
-                            <h3 className="text-base font-bold text-slate-900">
-                                Report Technical Issue to Recruiter
-                            </h3>
-                            <button
-                                type="button"
-                                onClick={() => setShowIssueModal(false)}
-                                className="text-slate-400 hover:text-slate-700 text-lg leading-none cursor-pointer"
-                            >
-                                &times;
-                            </button>
-                        </div>
-                        <p className="text-xs text-slate-600 leading-relaxed mb-4">
-                            If your microphone disconnected, browser closed, or connection was interrupted, provide a brief note below. The recruiter can review and reconduct your interview round.
-                        </p>
-                        <div className="mb-3">
-                            <label className="block text-xs font-semibold text-slate-700 mb-1">
-                                Category:
-                            </label>
-                            <select
-                                value={issueType}
-                                onChange={(e) => setIssueType(e.target.value)}
-                                className="w-full text-xs p-2 border border-slate-300 rounded-lg bg-white outline-none"
-                            >
-                                <option value="mic_camera_glitch">Microphone / Camera Hardware Disconnect</option>
-                                <option value="connection_loss">Internet Disconnected / Audio Upload Failed</option>
-                                <option value="browser_crash">Browser Crashed or Window Exited</option>
-                                <option value="other">Other Technical Issue</option>
-                            </select>
-                        </div>
-                        <div className="mb-4">
-                            <label className="block text-xs font-semibold text-slate-700 mb-1">
-                                Description:
-                            </label>
-                            <textarea
-                                value={issueDesc}
-                                onChange={(e) => setIssueDesc(e.target.value)}
-                                placeholder="Describe what happened during the interview..."
-                                className="w-full text-xs p-2.5 border border-slate-300 rounded-lg focus:ring-1 focus:ring-slate-900 outline-none resize-none h-24"
-                            />
-                        </div>
-                        <div className="flex justify-end gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setShowIssueModal(false)}
-                                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition cursor-pointer"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                type="button"
-                                onClick={async () => {
-                                    if (!issueDesc.trim()) return;
-                                    setIssueSubmitting(true);
-                                    try {
-                                        await reportApplicationIssue(applicationId, {
-                                            round_number: 3,
-                                            issue_type: issueType,
-                                            description: issueDesc,
-                                        });
-                                        setIssueSuccess(true);
-                                        setShowIssueModal(false);
-                                    } catch (err) {
-                                        alert(err.message || 'Could not submit issue report.');
-                                    } finally {
-                                        setIssueSubmitting(false);
-                                    }
-                                }}
-                                disabled={issueSubmitting || !issueDesc.trim()}
-                                className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition cursor-pointer"
-                            >
-                                {issueSubmitting ? 'Submitting...' : 'Submit Report'}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
         </div>
     );
 }

@@ -10,6 +10,7 @@ export function FinalInterviewModal({
     candidate,
     roleTitle,
     compositeScore,
+    requiresOverride = false,
     busy = false,
 }) {
     const today = new Date();
@@ -22,6 +23,11 @@ export function FinalInterviewModal({
     const [pocName, setPocName] = useState('Recruitment Lead');
     const [pocEmail, setPocEmail] = useState('recruiting@hirelens.com');
     const [notes, setNotes] = useState('Please bring a government-issued photo ID and a short presentation of your past production architecture.');
+    const [overrideReason, setOverrideReason] = useState('');
+
+    useEffect(() => {
+        if (isOpen) setOverrideReason('');
+    }, [isOpen]);
 
     const handleSubmit = (e) => {
         e.preventDefault();
@@ -32,6 +38,7 @@ export function FinalInterviewModal({
             poc_name: pocName,
             poc_email: pocEmail,
             notes,
+            override_reason: requiresOverride ? overrideReason.trim() : null,
         });
     };
 
@@ -143,6 +150,26 @@ export function FinalInterviewModal({
                         />
                     </div>
 
+                    {requiresOverride && (
+                        <div className="p-3 rounded-lg bg-amber-50 border border-amber-300">
+                            <label className="block text-xs font-semibold text-amber-900 mb-1">
+                                Written override reason *
+                            </label>
+                            <p className="text-2xs text-amber-800 mb-2 leading-relaxed">
+                                Round 3 is failing/missing or carries HIGH/CRITICAL proctoring risk.
+                                The server requires a written reason before this offer can be extended.
+                            </p>
+                            <textarea
+                                rows={3}
+                                required
+                                placeholder="Explain why the panel is overriding the Round 3 result..."
+                                value={overrideReason}
+                                onChange={(e) => setOverrideReason(e.target.value)}
+                                className="w-full px-3 py-2 text-xs rounded-lg border border-amber-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 resize-none"
+                            />
+                        </div>
+                    )}
+
                     <div className="flex justify-end gap-2.5 pt-4 border-t border-slate-100">
                         <button
                             type="button"
@@ -154,7 +181,7 @@ export function FinalInterviewModal({
                         </button>
                         <button
                             type="submit"
-                            disabled={busy}
+                            disabled={busy || (requiresOverride && !overrideReason.trim())}
                             className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition shadow-2xs cursor-pointer"
                         >
                             {busy ? 'Sending Invitation...' : 'Send Final Interview Invitation & Extend Offer'}

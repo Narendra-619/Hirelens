@@ -246,12 +246,33 @@ def create_signed_snapshot_upload_url(storage_path: str, expires_in: int = 900) 
     return {"url": f"/round3/attempts/{attempt_id}/snapshots", "storage_path": storage_path}
 
 
-def upload_audio(storage_path: str, file_bytes: bytes, content_type: str = "audio/webm") -> str:
-    """Stores candidate spoken response audio with retry and fallback across buckets and local disk."""
+def upload_audio(
+    storage_path: str,
+    file_bytes: bytes,
+    content_type: str = "audio/webm",
+    *,
+    fast: bool = False,
+) -> str:
+    """Stores candidate spoken response audio in object storage.
+
+    The default path retries and walks through fallback buckets and local disk
+    for legacy/synchronous callers. ``fast=True`` is used by the Round 3
+    ingest endpoint: it performs a single bounded upload to the primary bucket
+    and raises on failure so the browser's durable queue can retry, instead of
+    holding the request open through a long ladder of storage timeouts.
+    """
     settings = get_settings()
     bucket = settings.hr_audio_bucket
     supabase = get_supabase()
     clean_content_type = (content_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+
+    if fast:
+        supabase.storage.from_(bucket).upload(
+            storage_path,
+            file_bytes,
+            {"content-type": clean_content_type, "upsert": "true"},
+        )
+        return storage_path
 
     # Try hr-audio bucket first with up to 2 attempts
     for attempt in range(2):
@@ -316,6 +337,51 @@ def upload_audio(storage_path: str, file_bytes: bytes, content_type: str = "audi
         except Exception as emerg_exc:
             logger.exception("Failed to store audio %s across all candidate buckets and emergency disk", storage_path)
             raise HTTPException(status_code=502, detail="Could not store the audio recording.") from emerg_exc
+
+
+def download_audio(storage_path: str) -> bytes:
+    """Loads a stored candidate recording for a recruiter re-score.
+
+    Uploads may land in the audio bucket, the snapshots fallback, the resume
+    fallback, or local disk. The original path is preserved, so every location
+    is tried in the same order before giving up.
+    """
+    if not storage_path:
+        raise HTTPException(status_code=400, detail="No stored recording is available.")
+
+    if storage_path.startswith("local:"):
+        relative = storage_path.replace("local:", "", 1).lstrip("/\\")
+        base_dir = Path("backend/storage/audio").resolve()
+        target = (base_dir / relative).resolve()
+        if target != base_dir and base_dir not in target.parents:
+            raise HTTPException(status_code=404, detail="The stored recording was not found.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="The stored recording was not found.")
+        return target.read_bytes()
+
+    if storage_path.startswith("emergency:"):
+        # The emergency path is a last-resort marker, not a durable object.
+        raise HTTPException(status_code=404, detail="The stored recording was not found.")
+
+    settings = get_settings()
+    supabase = get_supabase()
+    candidates = [
+        (settings.hr_audio_bucket, storage_path),
+        (settings.hr_snapshots_bucket, storage_path),
+        (settings.hr_snapshots_bucket, f"audio/{storage_path}"),
+        (settings.resume_bucket, storage_path),
+        (settings.resume_bucket, f"audio/{storage_path}"),
+    ]
+    for bucket, path in candidates:
+        try:
+            data = supabase.storage.from_(bucket).download(path)
+        except Exception:
+            continue
+        if isinstance(data, (bytes, bytearray)) and data:
+            return bytes(data)
+
+    logger.warning("Could not download interview audio %s from any bucket", storage_path)
+    raise HTTPException(status_code=404, detail="The stored recording was not found.")
 
 
 def purge_candidate_biometric_snapshots(application_id: str, attempt_ids: list[str] = None) -> int:

@@ -260,8 +260,15 @@ def round3_answers_have_unscored(answers: dict | None) -> bool:
 
 
 def derive_round3_recommendation(score: float | None, answers: dict | None = None) -> str:
-    """Derives the deterministic Round 3 recommendation from the current policy."""
+    """Derives the deterministic Round 3 recommendation from the current policy.
+
+    Scores inside the review margin of either decision threshold (55 and 65)
+    are always a Hold. The band deliberately overrides the normal pass/fail
+    cutoff so a borderline score is decided by a recruiter, not by arithmetic.
+    """
     if score is None or round3_answers_have_unscored(answers):
+        return "Hold"
+    if is_round3_score_near_threshold(score):
         return "Hold"
     if score >= ROUND3_PASS_MARK:
         return "Advance"
@@ -274,18 +281,21 @@ def normalize_round3_status(
     score: float | None,
     completed: bool,
     stored_status: str | None = None,
+    final_decision: str | None = None,
 ) -> str:
     """Normalizes legacy/stale Round 3 statuses for display.
 
-    A completed interview at or above the pass mark is shown as Passed even if
-    the row was persisted as "In Progress" by an older database constraint.
-    Explicit recruiter decisions (Passed/Failed) are preserved.
+    A completed interview is never shown as Passed/Failed on the strength of
+    its score. It stays "Under Review" until a recruiter records an explicit
+    final decision. Rows written by the old score-derived logic therefore stop
+    advertising a decision that nobody made.
     """
     if not completed:
         return stored_status or "Pending"
-    if stored_status in {"Passed", "Failed"}:
-        return stored_status
-    return "Passed" if score is not None and score >= ROUND3_PASS_MARK else "Under Review"
+    decision = str(final_decision or "").strip()
+    if decision in {"Passed", "Failed"}:
+        return decision
+    return "Under Review"
 
 
 def compute_round3_overall_score(dimension_scores: dict[str, float]) -> float:

@@ -12,10 +12,14 @@ from backend.db.client import get_supabase
 @lru_cache
 def _jwks_client() -> PyJWKClient:
     settings = get_settings()
+    # Supabase signing keys rotate infrequently. A 5-minute refresh put a
+    # blocking network fetch on the answer-upload path roughly once per
+    # interview; cache for an hour so auth does not add tens of seconds to a
+    # candidate request.
     return PyJWKClient(
         f"{settings.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json",
         cache_keys=True,
-        lifespan=300,
+        lifespan=3600,
     )
 
 

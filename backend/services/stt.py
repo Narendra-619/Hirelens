@@ -157,6 +157,7 @@ def transcribe_audio(
     mime_type: str = "audio/webm",
     *,
     timeout: Optional[float] = None,
+    max_attempts: Optional[int] = None,
 ) -> STTResult:
     """Transcribe one recorded answer with Deepgram Nova-3.
 
@@ -201,10 +202,10 @@ def transcribe_audio(
         "Content-Type": mime_type or "audio/webm",
     }
     timeout_seconds = float(timeout or settings.stt_timeout_seconds or 60.0)
-    max_attempts = max(1, int(settings.stt_max_attempts or 3))
+    attempts = max(1, int(max_attempts or settings.stt_max_attempts or 3))
     last_error: Optional[Exception] = None
 
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, attempts + 1):
         try:
             response = _post_to_deepgram(audio_bytes, params, headers, timeout_seconds)
             if response.status_code in _RETRYABLE_STATUS_CODES:
@@ -221,11 +222,11 @@ def transcribe_audio(
             return _parse_response(payload, model=model, language=language)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_error = exc
-            if attempt >= max_attempts:
+            if attempt >= attempts:
                 break
         except STTRetryableError as exc:
             last_error = exc
-            if attempt >= max_attempts:
+            if attempt >= attempts:
                 break
         except (ValueError, TypeError) as exc:
             raise STTError(f"Deepgram returned an invalid response: {exc}") from exc
@@ -234,12 +235,12 @@ def transcribe_audio(
         logger.warning(
             "Deepgram attempt %d/%d failed (%s); retrying in %.1fs",
             attempt,
-            max_attempts,
+            attempts,
             last_error,
             delay,
         )
         time.sleep(delay)
 
     raise STTError(
-        f"Deepgram transcription failed after {max_attempts} attempt(s): {last_error}"
+        f"Deepgram transcription failed after {attempts} attempt(s): {last_error}"
     )

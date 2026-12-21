@@ -41,8 +41,26 @@ async def lifespan(app: FastAPI):
     configure_logging()
     logger.info("Starting resume screener API in %s mode", settings.app_env)
     _warn_about_missing_production_config()
-    yield
-    logger.info("Stopping resume screener API")
+    worker = None
+    if getattr(settings, "round3_embedded_worker", True):
+        try:
+            from backend.services.round3_worker import Round3Worker
+
+            worker = Round3Worker()
+            worker.start()
+            app.state.round3_worker = worker
+        except Exception as exc:
+            logger.warning("Could not start the embedded Round 3 worker: %s", exc)
+            worker = None
+    try:
+        yield
+    finally:
+        if worker is not None:
+            try:
+                worker.stop()
+            except Exception as exc:
+                logger.warning("Could not stop the embedded Round 3 worker cleanly: %s", exc)
+        logger.info("Stopping resume screener API")
 
 
 app = FastAPI(

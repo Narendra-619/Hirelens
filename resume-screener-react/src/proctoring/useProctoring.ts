@@ -10,7 +10,16 @@ import { supabase } from '../lib/supabase';
 import { API_URL } from '../lib/apiUrl';
 import { RuleEngine } from './engine/ruleEngine';
 import { DetectorManager } from './detectors/detectorManager';
-import { captureAndUploadEvidence, captureIntervalSnapshot } from './evidence/evidenceCapture';
+import {
+  captureAndUploadEvidence,
+  captureIntervalSnapshot,
+  SnapshotUploadFailure,
+} from './evidence/evidenceCapture';
+import {
+  capProctoringBuffer,
+  classifyProctoringFailure,
+  MAX_PROCTOR_BUFFER_SIZE,
+} from './eventRetry';
 import { EmittedProctorEvent, FrameResult, RuleStateType } from './types';
 import { DEFAULT_PROCTOR_CONFIG, ProctorEngineConfig } from './config';
 
@@ -54,6 +63,8 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
 
   const [active, setActiveState] = useState<boolean>(isActive);
   const [detectorReady, setDetectorReady] = useState<boolean>(false);
+  const [proctorDegraded, setProctorDegraded] = useState<boolean>(false);
+  const [proctorDegradedReason, setProctorDegradedReason] = useState<string | null>(null);
   const [debugInfo, setDebugInfo] = useState<DebugInfo>({
     fps,
     faceCount: 1,
@@ -82,10 +93,79 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
   const eventBufferRef = useRef<EmittedProctorEvent[]>([]);
   const isFlushingRef = useRef<boolean>(false);
   const terminalAttemptIdRef = useRef<string | null>(null);
+  const notFoundStreakRef = useRef<number>(0);
   const lastIntervalSnapshotRef = useRef<number>(Date.now());
   const lastBoxesRef = useRef<any[]>([]);
   const authTokenRef = useRef<string>('');
   const flushEventsRef = useRef<() => Promise<void>>(async () => {});
+  const currentQuestionIdRef = useRef<string | null>(currentQuestionId);
+  currentQuestionIdRef.current = currentQuestionId;
+  const flushDegradedRef = useRef<boolean>(false);
+  const snapshotDegradedRef = useRef<boolean>(false);
+
+  const updateProctorHealth = useCallback((reason?: string | null) => {
+    const degraded = flushDegradedRef.current || snapshotDegradedRef.current;
+    setProctorDegraded(degraded);
+    setProctorDegradedReason(degraded ? (reason || 'Telemetry upload interrupted — retrying.') : null);
+  }, []);
+
+  const pushToEventBuffer = useCallback(
+    (incoming: EmittedProctorEvent[], { prepend = false } = {}) => {
+      const combined = prepend
+        ? [...incoming, ...eventBufferRef.current]
+        : [...eventBufferRef.current, ...incoming];
+      const { events, droppedCount } = capProctoringBuffer(
+        combined,
+        MAX_PROCTOR_BUFFER_SIZE
+      );
+      eventBufferRef.current = events;
+      if (droppedCount > 0) {
+        flushDegradedRef.current = true;
+        updateProctorHealth(
+          `Proctoring buffer reached ${MAX_PROCTOR_BUFFER_SIZE} events; oldest routine events were dropped.`
+        );
+      }
+    },
+    [updateProctorHealth]
+  );
+
+  const handleSnapshotSuccess = useCallback(() => {
+    snapshotDegradedRef.current = false;
+    updateProctorHealth();
+  }, [updateProctorHealth]);
+
+  const handleSnapshotError = useCallback(
+    (failure: SnapshotUploadFailure) => {
+      snapshotDegradedRef.current = true;
+      updateProctorHealth(failure.error || 'Snapshot upload failed — retrying.');
+      pushToEventBuffer([
+        {
+          type: 'SNAPSHOT_UPLOAD_FAILED',
+          severity: 'SAFE',
+          started_at: new Date().toISOString(),
+          offset_seconds: 0,
+          duration_seconds: 0,
+          question_id: currentQuestionIdRef.current,
+          confidence: 1.0,
+          meta: {
+            event_type: failure.eventType,
+            status: failure.status ?? null,
+            error: failure.error,
+          },
+          kind: 'system',
+        },
+      ]);
+    },
+    [pushToEventBuffer, updateProctorHealth]
+  );
+
+  const handleSnapshotTerminal = useCallback((statusCode: number) => {
+    const liveId = attemptIdRef.current;
+    if (liveId && (statusCode === 403 || statusCode === 409)) {
+      terminalAttemptIdRef.current = liveId;
+      eventBufferRef.current = [];
+    }
+  }, []);
 
   // Keep the current access token available synchronously. beforeunload cannot
   // await supabase.auth.getSession(), so the unload flush reads this ref.
@@ -131,7 +211,12 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
             liveAttemptId,
             event,
             lastBoxesRef.current,
-            API_BASE
+            API_BASE,
+            {
+              onSuccess: handleSnapshotSuccess,
+              onError: handleSnapshotError,
+              onTerminal: handleSnapshotTerminal,
+            }
           );
           if (snapshotPath) {
             event.snapshot_path = snapshotPath;
@@ -141,8 +226,8 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
         }
       }
 
-      // Queue in memory buffer
-      eventBufferRef.current.push(event);
+      // Queue in memory buffer (capped)
+      pushToEventBuffer([event]);
 
       // Auto-flush if buffer is large. Use the ref so this long-lived engine
       // callback never captures the first render's attemptId.
@@ -166,8 +251,18 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
     ruleEngineRef.current?.setQuestionId(currentQuestionId);
   }, [currentQuestionId]);
 
+  // A new attempt must not inherit a terminal/404/degraded decision from the previous one.
+  useEffect(() => {
+    terminalAttemptIdRef.current = null;
+    notFoundStreakRef.current = 0;
+    flushDegradedRef.current = false;
+    snapshotDegradedRef.current = false;
+    setProctorDegraded(false);
+    setProctorDegradedReason(null);
+  }, [attemptId]);
+
   // 2. Resilient Batched Event Flush
-  const flushEvents = useCallback(async () => {
+  const flushEvents = useCallback(async (flushOptions?: { timeoutMs?: number }) => {
     const liveAttemptId = attemptIdRef.current;
     if (!liveAttemptId || eventBufferRef.current.length === 0 || isFlushingRef.current) {
       return;
@@ -177,6 +272,7 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
       return;
     }
 
+    const timeoutMs = Math.max(1000, Number(flushOptions?.timeoutMs) || 15000);
     isFlushingRef.current = true;
     const batch = [...eventBufferRef.current];
     eventBufferRef.current = [];
@@ -191,53 +287,118 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
         // Ignore auth error and use the last known token
       }
 
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+      const body = JSON.stringify({
+        events: batch.map((e) => ({
+          event_type: e.type,
+          severity: e.severity,
+          duration_seconds: e.duration_seconds || 0,
+          confidence: e.confidence || 1.0,
+          kind: e.kind || 'violation',
+          is_update: Boolean(e.is_update),
+          started_at: e.started_at,
+          offset_seconds: e.offset_seconds || 0,
+          question_id: e.question_id,
+          meta: e.meta || {},
+          snapshot_path: e.snapshot_path || null,
+        })),
+      });
+      const send = async () => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (token) {
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+        const controller = new AbortController();
+        const timerId = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(`${API_BASE}/round3/attempts/${liveAttemptId}/events`, {
+            method: 'POST',
+            headers,
+            body,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timerId);
+        }
+      };
+
+      let response = await send();
+      if (response.status === 401) {
+        // The access token expired while the interview was running. Refresh it
+        // once and retry the same batch instead of dropping telemetry.
+        try {
+          const { data } = await supabase.auth.refreshSession();
+          token = data?.session?.access_token || token;
+          authTokenRef.current = token;
+        } catch {
+          // Keep the old token; the next flush will try again.
+        }
+        response = await send();
       }
 
-      const response = await fetch(`${API_BASE}/round3/attempts/${liveAttemptId}/events`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          events: batch.map((e) => ({
-            event_type: e.type,
-            severity: e.severity,
-            duration_seconds: e.duration_seconds || 0,
-            confidence: e.confidence || 1.0,
-            kind: e.kind || 'violation',
-            is_update: Boolean(e.is_update),
-            started_at: e.started_at,
-            offset_seconds: e.offset_seconds || 0,
-            question_id: e.question_id,
-            meta: e.meta || {},
-            snapshot_path: e.snapshot_path || null,
-          })),
-        }),
-      });
+      if (response.ok) {
+        notFoundStreakRef.current = 0;
+        flushDegradedRef.current = false;
+        updateProctorHealth();
+      } else {
+        let verifiedAttemptStatus: string | null | undefined;
+        let statusCheckTransient = false;
+        if (response.status === 404) {
+          // Verify whether the attempt is actually terminal before dropping events.
+          try {
+            const headers: Record<string, string> = {};
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            const statusResp = await fetch(
+              `${API_BASE}/round3/attempts/${liveAttemptId}/status`,
+              { method: 'GET', headers }
+            );
+            if (statusResp.ok) {
+              const statusPayload = await statusResp.json().catch(() => null);
+              verifiedAttemptStatus = statusPayload?.status || null;
+            } else if (statusResp.status === 403 || statusResp.status === 409) {
+              verifiedAttemptStatus = 'completed';
+            } else if (statusResp.status !== 404) {
+              // 503 / 5xx / 429: lookup itself is unhealthy, never mark terminal.
+              statusCheckTransient = true;
+            }
+          } catch {
+            statusCheckTransient = true;
+          }
+        }
 
-      if (!response.ok) {
-        if (
-          response.status === 409 ||
-          response.status === 404 ||
-          response.status === 403 ||
-          (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429)
-        ) {
-          // Attempt is already completed/terminal or inaccessible; stop retrying these events.
+        const action = statusCheckTransient
+          ? 'retry'
+          : classifyProctoringFailure(
+              response.status,
+              notFoundStreakRef.current,
+              verifiedAttemptStatus
+            );
+        if (action === 'terminal') {
+          // Only a confirmed terminal status (completed/forbidden or a repeated
+          // authoritative 404) stops the pipeline.
           terminalAttemptIdRef.current = liveAttemptId;
           eventBufferRef.current = [];
         } else {
-          // Put unconfirmed events back into buffer for transient error retry
-          eventBufferRef.current = [...batch, ...eventBufferRef.current];
+          if (response.status === 404 && !statusCheckTransient && verifiedAttemptStatus !== 'in_progress') {
+            notFoundStreakRef.current += 1;
+          } else {
+            notFoundStreakRef.current = 0;
+          }
+          // 401 (after refresh), non-terminal 404, 422 and 5xx keep the
+          // unconfirmed events (up to buffer cap) for a later retry.
+          pushToEventBuffer(batch, { prepend: true });
+          flushDegradedRef.current = true;
+          updateProctorHealth(`Proctoring event upload returned HTTP ${response.status} — retrying.`);
         }
       }
     } catch {
       // Re-queue with backoff without blocking candidate UI
-      eventBufferRef.current = [...batch, ...eventBufferRef.current];
+      pushToEventBuffer(batch, { prepend: true });
+      flushDegradedRef.current = true;
+      updateProctorHealth('Proctoring event upload interrupted — retrying.');
     } finally {
       isFlushingRef.current = false;
     }
-  }, []);
+  }, [pushToEventBuffer, updateProctorHealth]);
 
   useEffect(() => {
     flushEventsRef.current = flushEvents;
@@ -375,20 +536,26 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
           terminalAttemptIdRef.current !== liveAttemptId
         ) {
           lastIntervalSnapshotRef.current = now;
-          captureIntervalSnapshot(video, liveAttemptId, API_BASE).then((path) => {
+          captureIntervalSnapshot(video, liveAttemptId, API_BASE, {
+            onSuccess: handleSnapshotSuccess,
+            onError: handleSnapshotError,
+            onTerminal: handleSnapshotTerminal,
+          }).then((path) => {
             if (path) {
-              eventBufferRef.current.push({
-                type: 'INTERVAL_SNAPSHOT',
-                severity: 'SAFE',
-                started_at: new Date().toISOString(),
-                offset_seconds: 0,
-                duration_seconds: 0,
-                question_id: currentQuestionId,
-                confidence: 1.0,
-                meta: { kind: 'interval' },
-                kind: 'interval',
-                snapshot_path: path,
-              });
+              pushToEventBuffer([
+                {
+                  type: 'INTERVAL_SNAPSHOT',
+                  severity: 'SAFE',
+                  started_at: new Date().toISOString(),
+                  offset_seconds: 0,
+                  duration_seconds: 0,
+                  question_id: currentQuestionId,
+                  confidence: 1.0,
+                  meta: { kind: 'interval' },
+                  kind: 'interval',
+                  snapshot_path: path,
+                },
+              ]);
             }
           });
         }
@@ -531,6 +698,8 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
     isActive: active,
     setActive,
     detectorReady,
+    proctorDegraded,
+    proctorDegradedReason,
     simulateEvent,
     debugInfo,
     flushEvents,

@@ -122,6 +122,33 @@ describe('RuleEngine Temporal Logic & False Positive Suppression', () => {
     expect(engine.getRuleState('FACE_MISSING')).toBe('PENDING');
   });
 
+  it('episode end updates reuse the start timestamp, confidence and episode id', () => {
+    engine.setActive(true);
+
+    for (let t = 1000; t <= 3000; t += 250) {
+      engine.feedFrame(createDummyFrame({ t, phone_detected: true, phone_conf: 0.9 }));
+    }
+    for (let t = 3250; t <= 5000; t += 250) {
+      engine.feedFrame(createDummyFrame({ t, phone_detected: false, phone_conf: 0 }));
+    }
+
+    const start = emittedEvents.find(
+      (event) => event.type === 'PHONE_DETECTED' && !event.is_update
+    );
+    const end = emittedEvents.find(
+      (event) => event.type === 'PHONE_DETECTED' && event.is_update
+    );
+
+    expect(start).toBeDefined();
+    expect(end).toBeDefined();
+    expect(start.meta.episode_id).toBeTruthy();
+    expect(end.meta.episode_id).toBe(start.meta.episode_id);
+    expect(end.started_at).toBe(start.started_at);
+    expect(new Date(end.started_at).getUTCFullYear()).toBeGreaterThan(2000);
+    expect(end.confidence).toBeCloseTo(0.9);
+    expect(end.duration_seconds).toBeGreaterThan(0);
+  });
+
   it('respects per-type cooldown between distinct episodes', () => {
     engine.setActive(true);
 

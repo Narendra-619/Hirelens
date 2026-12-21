@@ -353,9 +353,13 @@ export default function RecruiterDashboard() {
                             </thead>
                             <tbody>
                                 {visibleApplications.map((app) => {
-                                    const score = app.composite_score ?? app.overall_score;
-                                    const bandLabel = app.composite_score && app.composite_score !== app.overall_score
-                                        ? 'Composite'
+                                    const hasComposite =
+                                        app.composite_score !== null && app.composite_score !== undefined;
+                                    const score = hasComposite ? app.composite_score : app.overall_score;
+                                    const bandLabel = hasComposite
+                                        ? app.composite_provisional
+                                            ? 'Composite \u00b7 Provisional'
+                                            : 'Composite'
                                         : app.ats_band;
 
                                     return (

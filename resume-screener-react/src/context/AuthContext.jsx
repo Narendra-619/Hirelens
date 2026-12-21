@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { authMe } from '../api';
+import { describeAuthError } from '../lib/authErrors';
 import { supabase } from '../lib/supabase';
 
 const AuthContext = createContext(null);
@@ -29,7 +30,7 @@ export function AuthProvider({ children }) {
                 setProfile(null);
                 setProfileError('Your session is no longer valid. Please sign in again.');
             } else {
-                setProfileError(error.message);
+                setProfileError(describeAuthError(error, 'Could not load your profile.'));
             }
             return null;
         } finally {

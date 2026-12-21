@@ -10,12 +10,119 @@ import { supabase } from '../../lib/supabase';
 const LAST_EVIDENCE_TIME: Record<string, number> = {};
 const EVIDENCE_THROTTLE_MS = 10000; // Max 1 evidence image per type per 10s
 
+export interface SnapshotUploadFailure {
+  status?: number;
+  error: string;
+  eventType: string;
+}
+
+export interface SnapshotUploadOptions {
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  onSuccess?: () => void;
+  onError?: (failure: SnapshotUploadFailure) => void;
+  onTerminal?: (status: number) => void;
+}
+
+const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function uploadSnapshotBlob(
+  blob: Blob,
+  attemptId: string,
+  eventType: string,
+  apiBaseUrl: string = '',
+  options: SnapshotUploadOptions = {}
+): Promise<string | null> {
+  const maxAttempts = Math.max(1, Number(options.maxAttempts) || 2);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 400);
+  const targetUrl = `${apiBaseUrl}/round3/attempts/${attemptId}/snapshots?event_type=${encodeURIComponent(eventType)}`;
+
+  let token = '';
+  try {
+    const { data } = await supabase.auth.getSession();
+    token = data?.session?.access_token || '';
+  } catch {
+    // Proceed; a 401 below will attempt refreshSession.
+  }
+
+  let refreshed = false;
+  let lastStatus: number | undefined;
+  let lastError = 'Snapshot upload failed';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const formData = new FormData();
+      formData.append('file', blob, `${eventType}_${Date.now()}.jpg`);
+
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: formData,
+      });
+
+      if (response.status === 401 && !refreshed) {
+        refreshed = true;
+        try {
+          const { data } = await supabase.auth.refreshSession();
+          token = data?.session?.access_token || token;
+        } catch {
+          // Keep existing token and allow retry loop to handle failure.
+        }
+        const retryForm = new FormData();
+        retryForm.append('file', blob, `${eventType}_${Date.now()}.jpg`);
+        const retryResp = await fetch(targetUrl, {
+          method: 'POST',
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          body: retryForm,
+        });
+        if (retryResp.ok) {
+          const data = await retryResp.json();
+          options.onSuccess?.();
+          return data?.storage_path || null;
+        }
+        lastStatus = retryResp.status;
+        lastError = `Snapshot upload HTTP ${retryResp.status}`;
+      } else if (response.ok) {
+        const data = await response.json();
+        options.onSuccess?.();
+        return data?.storage_path || null;
+      } else {
+        lastStatus = response.status;
+        lastError = `Snapshot upload HTTP ${response.status}`;
+      }
+
+      if (lastStatus === 403 || lastStatus === 409) {
+        options.onTerminal?.(lastStatus);
+        options.onError?.({ status: lastStatus, error: lastError, eventType });
+        return null;
+      }
+    } catch (uploadErr: any) {
+      lastStatus = undefined;
+      lastError = uploadErr?.message || String(uploadErr || 'Network error');
+    }
+
+    if (attempt < maxAttempts && retryDelayMs > 0) {
+      await waitMs(retryDelayMs * attempt);
+    }
+  }
+
+  console.warn('Evidence snapshot upload failed after retries:', {
+    attemptId,
+    eventType,
+    status: lastStatus,
+    error: lastError,
+  });
+  options.onError?.({ status: lastStatus, error: lastError, eventType });
+  return null;
+}
+
 export async function captureAndUploadEvidence(
   video: HTMLVideoElement,
   attemptId: string,
   event: EmittedProctorEvent,
   boxes: DetectedBox[] = [],
-  apiBaseUrl: string = ''
+  apiBaseUrl: string = '',
+  options: SnapshotUploadOptions = {}
 ): Promise<string | null> {
   const type = event.type;
   const now = Date.now();
@@ -83,44 +190,20 @@ export async function captureAndUploadEvidence(
   const metaText = `Severity: ${event.severity} | Question: ${event.question_id || 'N/A'} | ${timeStr}`;
   ctx.fillText(metaText, targetWidth - ctx.measureText(metaText).width - 12, targetHeight - 18);
 
-  // 4. Export JPEG blob & upload
+  // 4. Export JPEG blob & upload with retry and error reporting
   return new Promise((resolve) => {
     canvas.toBlob(
       async (blob) => {
         if (!blob) {
+          options.onError?.({
+            error: 'Could not encode snapshot image',
+            eventType: type,
+          });
           resolve(null);
           return;
         }
-
-        try {
-          let token = '';
-          try {
-            const { data } = await supabase.auth.getSession();
-            token = data?.session?.access_token || '';
-          } catch {
-            // Ignore auth session error
-          }
-
-          const formData = new FormData();
-          formData.append('file', blob, `evidence_${type}_${Date.now()}.jpg`);
-
-          const targetUrl = `${apiBaseUrl}/round3/attempts/${attemptId}/snapshots?event_type=${encodeURIComponent(type)}`;
-          const response = await fetch(targetUrl, {
-            method: 'POST',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-            body: formData,
-          });
-
-          if (response.ok) {
-            const data = await response.json();
-            resolve(data.storage_path || null);
-          } else {
-            resolve(null);
-          }
-        } catch (uploadErr) {
-          console.warn('Evidence snapshot upload non-fatal failure:', uploadErr);
-          resolve(null);
-        }
+        const path = await uploadSnapshotBlob(blob, attemptId, type, apiBaseUrl, options);
+        resolve(path);
       },
       'image/jpeg',
       0.7
@@ -131,7 +214,8 @@ export async function captureAndUploadEvidence(
 export async function captureIntervalSnapshot(
   video: HTMLVideoElement,
   attemptId: string,
-  apiBaseUrl: string = ''
+  apiBaseUrl: string = '',
+  options: SnapshotUploadOptions = {}
 ): Promise<string | null> {
   const canvas = document.createElement('canvas');
   const targetWidth = 640;
@@ -151,35 +235,21 @@ export async function captureIntervalSnapshot(
     canvas.toBlob(
       async (blob) => {
         if (!blob) {
+          options.onError?.({
+            error: 'Could not encode interval snapshot image',
+            eventType: 'interval',
+          });
           resolve(null);
           return;
         }
-        try {
-          let token = '';
-          try {
-            const { data } = await supabase.auth.getSession();
-            token = data?.session?.access_token || '';
-          } catch {
-            // Ignore auth session error
-          }
-
-          const formData = new FormData();
-          formData.append('file', blob, `interval_${Date.now()}.jpg`);
-          const targetUrl = `${apiBaseUrl}/round3/attempts/${attemptId}/snapshots?event_type=interval`;
-          const response = await fetch(targetUrl, {
-            method: 'POST',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-            body: formData,
-          });
-          if (response.ok) {
-            const data = await response.json();
-            resolve(data.storage_path || null);
-          } else {
-            resolve(null);
-          }
-        } catch {
-          resolve(null);
-        }
+        const path = await uploadSnapshotBlob(
+          blob,
+          attemptId,
+          'interval',
+          apiBaseUrl,
+          options
+        );
+        resolve(path);
       },
       'image/jpeg',
       0.7

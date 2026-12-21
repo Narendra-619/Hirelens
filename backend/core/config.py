@@ -42,18 +42,52 @@ class Settings(BaseSettings):
     stt_low_word_confidence: float = 0.55
     stt_max_unclear_ratio: float = 0.20
 
+    # Round 3 answer latency budget. One deadline covers the whole answer
+    # pipeline, and each stage may only use the time that remains. Without
+    # this, STT and the model chain can each exhaust their own retry budget and
+    # hold a candidate request open for several minutes.
+    round3_answer_budget_seconds: float = 60.0
+    round3_stt_timeout_seconds: float = 12.0
+    round3_stt_max_attempts: int = 2
+    round3_llm_timeout_seconds: float = 10.0
+    round3_llm_max_models: int = 2
+    round3_llm_max_retries: int = 1
+    # After this many consecutive exhausted evaluations, stop paying the full
+    # model budget on every answer. One short probe is allowed per cooldown
+    # window; the rest are saved immediately for recruiter review.
+    round3_evaluator_breaker_failures: int = 2
+    round3_evaluator_breaker_cooldown_seconds: float = 60.0
+    round3_evaluator_probe_timeout_seconds: float = 8.0
+
+    # Round 3 answer ingestion is decoupled from AI evaluation: the upload
+    # request stores the clip and returns immediately while a background worker
+    # transcribes and scores it. These settings control that worker and the
+    # bounded microphone check on the practice question.
+    round3_embedded_worker: bool = True
+    round3_worker_poll_seconds: float = 15.0
+    round3_worker_batch_size: int = 10
+    round3_worker_concurrency: int = 2
+    round3_eval_lease_seconds: float = 180.0
+    round3_eval_max_attempts: int = 3
+    round3_practice_check_timeout_seconds: float = 8.0
+
     app_env: str = "development"
     # Public base URL of the candidate/recruiter web app. Notification emails
     # link here, so a production deployment must set FRONTEND_URL or every
     # "Open candidate portal" button points at localhost.
     frontend_url: str = "http://localhost:5173"
-    allowed_origins: str = "http://localhost:3000,http://localhost:5173"
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
     max_upload_mb: int = 10
     resume_bucket: str = "resumes"
     hr_snapshots_bucket: str = "hr-snapshots"
     hr_audio_bucket: str = "hr-audio"
     storage_provider: str = "supabase"
     supabase_db_url: str = ""
+    # A hung PostgREST or storage call must not hold a candidate request open
+    # indefinitely. These are deliberately explicit: the Supabase defaults are
+    # much longer than the browser's answer-upload deadline.
+    supabase_postgrest_timeout_seconds: float = 15.0
+    supabase_storage_timeout_seconds: int = 15
     # Signup OTP persistence: "supabase" uses public.signup_otps (sql/007) and
     # falls back to per-process memory when the table is unreachable; "memory"
     # keeps codes in the process only (single-worker development).

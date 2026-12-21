@@ -328,7 +328,8 @@ def test_stored_answer_response_marks_duplicates():
 
     assert response["duplicate"] is True
     assert response["question_id"] == "q1"
-    assert response["audio_url"] == "/round3/audio/attempt-1/audio/q1.webm"
+    # Signed URLs belong to the recruiter report, not the answer response.
+    assert "audio_url" not in response
     assert response["evaluation"]["scores"] == {"overall": 82.0}
 
 

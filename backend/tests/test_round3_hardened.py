@@ -69,10 +69,15 @@ def _scored_answers(*overall_scores):
 def test_derive_round3_recommendation_uses_pass_mark():
     answers = _scored_answers(69.9)
     assert derive_round3_recommendation(69.9, answers) == "Advance"
-    assert derive_round3_recommendation(65.0, answers) == "Advance"
+    # Scores within the +/-3 review margin of 65 are a Hold even at/above the
+    # nominal pass mark, and within +/-3 of 55 are a Hold rather than Reject.
+    assert derive_round3_recommendation(68.1, answers) == "Advance"
+    assert derive_round3_recommendation(68.0, answers) == "Hold"
+    assert derive_round3_recommendation(65.0, answers) == "Hold"
     assert derive_round3_recommendation(64.9, answers) == "Hold"
     assert derive_round3_recommendation(55.0, answers) == "Hold"
-    assert derive_round3_recommendation(54.9, answers) == "Reject"
+    assert derive_round3_recommendation(54.9, answers) == "Hold"
+    assert derive_round3_recommendation(51.9, answers) == "Reject"
     assert derive_round3_recommendation(None, answers) == "Hold"
 
     unscored = dict(answers)
@@ -89,16 +94,24 @@ def test_derive_round3_recommendation_uses_pass_mark():
 
 
 def test_normalize_round3_status():
-    # Legacy rows saved as "In Progress" because the DB constraint rejected
-    # "Under Review" are normalized from the completion flag and score.
-    assert normalize_round3_status(69.9, True, "In Progress") == "Passed"
+    # A completed score is never a decision. It stays Under Review until a
+    # recruiter records a final decision explicitly.
+    assert normalize_round3_status(69.9, True, "In Progress") == "Under Review"
     assert normalize_round3_status(64.9, True, "In Progress") == "Under Review"
-    assert normalize_round3_status(69.9, True, "Under Review") == "Passed"
+    assert normalize_round3_status(69.9, True, "Under Review") == "Under Review"
+    assert normalize_round3_status(69.9, True, "Passed") == "Under Review"
+    assert normalize_round3_status(40.0, True, "Failed") == "Under Review"
     assert normalize_round3_status(69.9, False, "In Progress") == "In Progress"
     assert normalize_round3_status(None, False, None) == "Pending"
     # Explicit recruiter decisions are preserved.
-    assert normalize_round3_status(90.0, True, "Failed") == "Failed"
-    assert normalize_round3_status(40.0, True, "Passed") == "Passed"
+    assert (
+        normalize_round3_status(69.9, True, "Under Review", final_decision="Passed")
+        == "Passed"
+    )
+    assert (
+        normalize_round3_status(40.0, True, "Under Review", final_decision="Failed")
+        == "Failed"
+    )
 
 
 def test_evaluate_answer_silence_duration_too_short():
@@ -368,6 +381,41 @@ def test_evaluate_answer_unavailable_on_api_failure():
     assert res["scores"] == {}
     assert res["needs_human_review"] is True
     assert "AI evaluation could not be completed" in res["ai_reasoning"]
+
+
+def test_evaluator_failure_retries_the_same_transcript_once():
+    transcript_text = (
+        "In my last role I led the migration to Kubernetes and wrote the post mortem."
+    )
+    stt = _stt_result(transcript=transcript_text, duration_sec=20.0)
+    mock_llm_out = SpokenHREvaluationOutput(
+        transcript=transcript_text,
+        audible=True,
+        evidence_quotes=["led the migration to Kubernetes"],
+        reasoning="Clear ownership of a technical migration.",
+        scores=SpokenHRScores(relevance=82.0, clarity=80.0, behavioral=84.0),
+        injection_attempt=False,
+        strengths=["Clear ownership"],
+        improvements=["Add measurable impact"],
+    )
+    mock_result = _llm_result(mock_llm_out)
+
+    with patch("backend.routers.round3.transcribe_spoken_audio", return_value=stt), \
+         patch("backend.routers.round3.get_settings", return_value=_stub_settings()), \
+         patch(
+             "backend.utils.llm_client.call_llm",
+             side_effect=[Exception("503 UNAVAILABLE"), mock_result],
+         ) as call_llm:
+        res = _evaluate_answer_with_ai(
+            audio_bytes=b"x" * 2000,
+            mime_type="audio/webm",
+            question_prompt="Tell me about a migration.",
+            category="behavioral",
+            duration_sec=20.0,
+        )
+
+    assert res["evaluation_status"] == "completed"
+    assert call_llm.call_count == 2
 
 
 # ==============================================================================

@@ -41,3 +41,37 @@ def resolve_severity(score: int) -> str:
             return label
     return "CRITICAL"
 
+
+# Event-level severity is derived from the event type on the server. The client
+# value is audit data only: a candidate-controlled browser could otherwise
+# label a phone detection as SAFE or a tab switch as CRITICAL.
+EVENT_SEVERITIES: Dict[str, str] = {
+    "PHONE_DETECTED": "HIGH",
+    "MULTIPLE_PERSONS": "HIGH",
+    "LAPTOP_DETECTED": "HIGH",
+    "SUSPICIOUS_OBJECT": "MEDIUM",
+    "FACE_MISSING": "MEDIUM",
+    "PERMISSION_LOST": "MEDIUM",
+    "GAZE_AWAY": "LOW",
+    "TAB_SWITCH": "LOW",
+    "FULLSCREEN_EXIT": "LOW",
+    "DETECTOR_UNAVAILABLE": "LOW",
+}
+
+# These event types remain violations even when they arrive with a direct or
+# system kind because they describe candidate behaviour, not telemetry noise.
+_BEHAVIOURAL_EVENT_TYPES = {
+    "TAB_SWITCH",
+    "FULLSCREEN_EXIT",
+    "PERMISSION_LOST",
+}
+
+
+def derive_event_severity(event_type: str, kind: str = "violation") -> str:
+    """Returns the server-authoritative severity for a stored event."""
+    event = str(event_type or "").upper().strip()
+    event_kind = str(kind or "violation").lower().strip()
+    if event_kind in {"interval", "system"} and event not in _BEHAVIOURAL_EVENT_TYPES:
+        return "SAFE"
+    return EVENT_SEVERITIES.get(event, "LOW")
+

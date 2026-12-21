@@ -6,6 +6,7 @@ from backend.schemas.application import (
     FinalInterviewRequest,
     NoteCreate,
     RejectWithFeedbackRequest,
+    Round3DecisionRequest,
     StatusUpdate,
 )
 from backend.services.applications import (
@@ -16,6 +17,7 @@ from backend.services.applications import (
     list_candidate_complaints,
     list_recruiter_applications,
     promote_candidate_to_round_3,
+    record_round3_decision,
     recruiter_stats,
     reject_candidate_with_feedback,
     resume_signed_url,
@@ -70,6 +72,22 @@ async def change_status(
         user,
         reason=payload.reason,
         stage=payload.stage,
+        override_reason=payload.override_reason,
+    )
+
+
+@router.patch("/applications/{application_id}/round3-decision")
+async def round3_decision(
+    application_id: str,
+    payload: Round3DecisionRequest,
+    user: dict = Depends(require_recruiter),
+) -> dict:
+    return record_round3_decision(
+        application_id=application_id,
+        recruiter=user,
+        decision=payload.decision,
+        reason=payload.reason,
+        override_reason=payload.override_reason,
     )
 
 

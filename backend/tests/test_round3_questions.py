@@ -1,4 +1,4 @@
-"""Tests for Round 3 question selection: a shared bank, drawn once per job role."""
+"""Tests for Round 3 question selection: a shared bank, drawn once per application."""
 
 from unittest.mock import MagicMock, patch
 
@@ -64,16 +64,29 @@ def test_selection_shape_is_one_practice_plus_one_per_category():
     assert all(q["prompt"] for q in questions)
 
 
-def test_every_applicant_to_a_role_gets_the_same_questions():
+def test_applicants_to_the_same_role_get_different_questions():
     first = select_round3_questions(application_id="app-1", job_role_id=ROLE_A)
     second = select_round3_questions(application_id="app-2", job_role_id=ROLE_A)
 
-    assert [q["id"] for q in first] == [q["id"] for q in second]
+    assert [q["id"] for q in first] != [q["id"] for q in second]
 
 
-def test_different_roles_are_not_all_pinned_to_one_set():
+def test_many_applications_are_not_pinned_to_one_set():
     seen = {
-        tuple(q["id"] for q in select_round3_questions(application_id="app", job_role_id=f"role-{i}"))
+        tuple(
+            q["id"]
+            for q in select_round3_questions(
+                application_id=f"app-{i}", job_role_id=ROLE_A
+            )
+        )
+        for i in range(20)
+    }
+    assert len(seen) > 1
+
+
+def test_role_seeded_fallback_is_not_pinned_to_one_set():
+    seen = {
+        tuple(q["id"] for q in select_round3_questions(job_role_id=f"role-{i}"))
         for i in range(20)
     }
     assert len(seen) > 1

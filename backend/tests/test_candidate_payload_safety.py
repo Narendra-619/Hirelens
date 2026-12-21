@@ -2,6 +2,7 @@
 
 from backend.services.applications import (
     _application_summary,
+    _candidate_visible_hr_attempt,
     _normalize_round3_row,
     _sanitize_event_for_candidate,
 )
@@ -126,7 +127,7 @@ def test_normalize_round3_row_applies_current_pass_policy():
 
     normalized = _normalize_round3_row(row)
 
-    assert normalized["round_status"] == "Passed"
+    assert normalized["round_status"] == "Under Review"
     assert normalized["pass_mark"] == 65.0
     assert normalized["details"]["ai_recommendation"] == "Advance"
     # The stored row is not mutated.
@@ -163,9 +164,41 @@ def test_application_summary_normalizes_existing_round3_row():
     summary = _application_summary(application, None, None, rounds)
     round_3 = summary["rounds"][0]
 
-    assert round_3["round_status"] == "Passed"
+    assert round_3["round_status"] == "Under Review"
     assert round_3["pass_mark"] == 65.0
     assert round_3["details"]["ai_recommendation"] == "Advance"
+
+
+def test_candidate_hides_abandoned_and_disqualified_attempts():
+    abandoned = {
+        "id": "old-attempt",
+        "status": "abandoned",
+        "overall_score": 80.3,
+        "integrity_score": 100,
+    }
+    disqualified = {**abandoned, "id": "dq-attempt", "status": "disqualified"}
+
+    assert _candidate_visible_hr_attempt(abandoned) is None
+    assert _candidate_visible_hr_attempt(disqualified) is None
+
+
+def test_candidate_keeps_active_attempt_but_strips_internal_fields():
+    active = {
+        "id": "active-attempt",
+        "status": "in_progress",
+        "recruiter_notes": "internal",
+        "recruiter_override": {"reason": "internal"},
+        "integrity_score": 100,
+    }
+
+    visible = _candidate_visible_hr_attempt(active)
+
+    assert visible["id"] == "active-attempt"
+    assert visible["status"] == "in_progress"
+    assert "recruiter_notes" not in visible
+    assert "recruiter_override" not in visible
+    assert "integrity_score" not in visible
+    assert _candidate_visible_hr_attempt(None) is None
 
 
 def test_event_sanitizer_keeps_candidate_context_only():

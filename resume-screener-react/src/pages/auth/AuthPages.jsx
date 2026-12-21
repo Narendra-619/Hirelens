@@ -4,6 +4,7 @@ import { sendAuthOtp, verifyAuthOtp } from '../../api';
 import { Alert, Spinner } from '../../components/Shared';
 import BrandMark from '../../components/BrandMark';
 import { useAuth } from '../../context/AuthContext';
+import { describeAuthError } from '../../lib/authErrors';
 import { roleHome } from '../../lib/roles';
 import { supabase } from '../../lib/supabase';
 import { useDocumentTitle } from '../../lib/useDocumentTitle';
@@ -212,7 +213,7 @@ export function LoginPage() {
             const profile = await signIn(email.trim(), password);
             navigate(roleHome(profile?.role), { replace: true });
         } catch (err) {
-            setError(err.message || 'Could not sign in.');
+            setError(describeAuthError(err, 'Could not sign in.'));
         } finally {
             setSubmitting(false);
         }
@@ -237,7 +238,7 @@ export function LoginPage() {
                 setResendCooldown(seconds);
                 setNotice(`Please wait ${seconds}s before requesting another verification code.`);
             } else {
-                setError(err.message || 'Could not resend the verification code.');
+                setError(describeAuthError(err, 'Could not resend the verification code.'));
             }
         } finally {
             setResending(false);
@@ -422,7 +423,12 @@ export function SignupPage() {
                 setResendCooldown(seconds);
                 setError(`Too many attempts. Please wait ${seconds} seconds before trying again.`);
             } else {
-                setError(err.message || 'Could not send verification code. Please make sure the backend is running.');
+                setError(
+                    describeAuthError(
+                        err,
+                        'Could not send verification code. Please make sure the backend is running.'
+                    )
+                );
             }
         } finally {
             setSubmitting(false);
@@ -453,7 +459,7 @@ export function SignupPage() {
             const nextRole = nextProfile?.role || 'candidate';
             navigate(roleHome(nextRole), { replace: true });
         } catch (err) {
-            setVerifyError(err.message || 'Invalid or expired verification code.');
+            setVerifyError(describeAuthError(err, 'Invalid or expired verification code.'));
         } finally {
             setVerifying(false);
         }
@@ -479,7 +485,7 @@ export function SignupPage() {
                 setResendCooldown(seconds);
                 setResendNotice(`Please wait ${seconds}s before requesting another verification code.`);
             } else {
-                setResendError(err.message || 'Could not resend the verification code.');
+                setResendError(describeAuthError(err, 'Could not resend the verification code.'));
             }
         } finally {
             setResending(false);
@@ -822,7 +828,7 @@ export function ForgotPasswordPage() {
             await requestPasswordReset(email.trim());
             setSuccess('If an account exists for that email, a reset link is on its way.');
         } catch (err) {
-            setError(err.message || 'Could not send the reset email.');
+            setError(describeAuthError(err, 'Could not send the reset email.'));
         } finally {
             setSubmitting(false);
         }
@@ -977,7 +983,7 @@ export function ResetPasswordPage() {
             setCompleted(true);
             await signOut();
         } catch (err) {
-            setError(err.message || 'Could not update your password.');
+            setError(describeAuthError(err, 'Could not update your password.'));
         } finally {
             setSubmitting(false);
         }
@@ -1082,7 +1088,7 @@ export function ConfirmEmailPage() {
             setExchanging(true);
             supabase.auth.exchangeCodeForSession(code)
                 .catch((err) => {
-                    setHashError(err.message || 'Verification link expired or invalid.');
+                    setHashError(describeAuthError(err, 'Verification link expired or invalid.'));
                 })
                 .finally(() => {
                     setExchanging(false);

@@ -8,6 +8,7 @@ import {
     extendCandidateOffer,
     inviteToFinalInterview,
     reconductRound,
+    recordRound3Decision,
     recruiterDetail,
     recruiterResumeUrl,
     rejectWithFeedback,
@@ -46,6 +47,7 @@ import { ScreeningGuide } from '../components/ScreeningGuide';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { isRound3Evaluating } from '../lib/round3Interview';
 
 export default function RecruiterApplication() {
     useDocumentTitle('Candidate Review');
@@ -71,6 +73,7 @@ export default function RecruiterApplication() {
     const [showHRReportModal, setShowHRReportModal] = useState(false);
     const [showSnapshotsModal, setShowSnapshotsModal] = useState(false);
     const [showRound2Breakdown, setShowRound2Breakdown] = useState(false);
+    const [round3DecisionModal, setRound3DecisionModal] = useState({ isOpen: false, decision: 'Passed' });
     const [showReconductModal, setShowReconductModal] = useState(false);
     const [reconductRoundNum, setReconductRoundNum] = useState(null);
     const [reconductReason, setReconductReason] = useState('');
@@ -239,6 +242,31 @@ export default function RecruiterApplication() {
         }
     };
 
+    const handleRecordRound3Decision = async (reason) => {
+        const { decision } = round3DecisionModal;
+        setBusy(true);
+        setActionError('');
+        try {
+            await recordRound3Decision(
+                id,
+                decision,
+                reason || null,
+                decision === 'Passed' && round3NeedsOfferOverride ? reason || null : null
+            );
+            toast.success(
+                `Round 3 decision recorded as ${decision}.`,
+                'Final Decision Saved'
+            );
+            setRound3DecisionModal({ isOpen: false, decision: 'Passed' });
+            await load();
+        } catch (err) {
+            setActionError(err.message);
+            toast.error(err.message, 'Could Not Record Decision');
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const handleConfirmConstructiveRejection = async (payload) => {
         setBusy(true);
         setActionError('');
@@ -266,11 +294,19 @@ export default function RecruiterApplication() {
 
     const handleConfirmReconductRound = async () => {
         if (!reconductRoundNum) return;
+        const reason = reconductReason.trim();
+        if (!reason) {
+            toast.error(
+                'Write a reason before reconducting a round. It is stored in the audit log.',
+                'Reason Required'
+            );
+            return;
+        }
         setReconducting(true);
         try {
             await reconductRound(id, {
                 round_number: reconductRoundNum,
-                reason: reconductReason || 'Recruiter reconducted assessment round following review.',
+                reason,
             });
             toast.success(
                 `Round ${reconductRoundNum} assessment was successfully reset. The candidate can now re-enter.`,
@@ -335,51 +371,50 @@ export default function RecruiterApplication() {
     const round3Proctoring = round3Details.proctoring || {};
     const round3AttemptId = detail?.hr_attempt?.id || (round3 ? application.id : null);
     const proctoringSeverity = detail?.hr_attempt?.proctoring_severity || round3Proctoring.severity;
+    const round3Evaluating = isRound3Evaluating(round3);
     const round3Completed = Boolean(
-        round3?.completed_at ||
-        round3Details.completed_at ||
-        (round3?.score !== null && round3?.score !== undefined) ||
-        (round3Details?.score !== null && round3Details?.score !== undefined) ||
-        ['Passed', 'Failed', 'Completed', 'Under Review'].includes(round3?.round_status)
+        !round3Evaluating &&
+        (round3?.completed_at ||
+            round3Details.completed_at ||
+            (round3?.score !== null && round3?.score !== undefined) ||
+            (round3Details?.score !== null && round3Details?.score !== undefined) ||
+            ['Passed', 'Failed', 'Completed', 'Under Review'].includes(round3?.round_status))
     );
-    const r3Score = round3?.score ?? round3Details?.score ?? null;
+    const r3Score = round3?.score ?? round3Details?.overall_score ?? round3Details?.score ?? null;
     const isRound3Passed =
-        round3?.round_status === 'Passed' ||
-        (round3Completed &&
-            r3Score !== null &&
-            r3Score !== undefined &&
-            Number(r3Score) >= round3PassMark);
-    const isRound3UnderReview =
-        !isRound3Passed &&
-        (round3?.round_status === 'Under Review' || round3Details.review_status === 'Under Review');
+        round3?.round_status === 'Passed' || round3Details.final_decision === 'Passed';
+    const isRound3Failed =
+        round3?.round_status === 'Failed' || round3Details.final_decision === 'Failed';
+    const isRound3UnderReview = round3Completed && !isRound3Passed && !isRound3Failed;
+    const round3RiskSeverity = String(
+        detail?.hr_attempt?.proctoring_severity || round3Proctoring.severity || ''
+    ).toUpperCase();
+    const round3NeedsOfferOverride = Boolean(
+        round3Completed &&
+        (r3Score === null ||
+            r3Score === undefined ||
+            Number(r3Score) < round3PassMark ||
+            ['HIGH', 'CRITICAL'].includes(round3RiskSeverity) ||
+            isRound3Failed)
+    );
 
-    // Multi-round composite hiring score calculation (R1: 20%, R2: 45%, R3: 35%)
-    // Fall back gracefully to details.score or earned_points if top-level score column was not set
-    const r1Score = round1?.score ?? application?.overall_score ?? null;
-    let r2Score = round2?.score ?? round2Details?.score ?? null;
-    if (r2Score === null && round2Details?.total_points) {
-        try {
-            r2Score = Math.round((Number(round2Details.earned_points || 0) / Number(round2Details.total_points)) * 1000) / 10;
-        } catch {
-            r2Score = null;
-        }
-    }
-
-    let weightsSum = 0;
-    let weightedAcc = 0;
-    if (r1Score !== null && r1Score !== undefined) {
-        weightsSum += 0.20;
-        weightedAcc += Number(r1Score) * 0.20;
-    }
-    if (r2Score !== null && r2Score !== undefined) {
-        weightsSum += 0.45;
-        weightedAcc += Number(r2Score) * 0.45;
-    }
-    if (r3Score !== null && r3Score !== undefined) {
-        weightsSum += 0.35;
-        weightedAcc += Number(r3Score) * 0.35;
-    }
-    const compositeScore = weightsSum > 0 ? Math.round((weightedAcc / weightsSum) * 10) / 10 : (r1Score || null);
+    // The backend owns composite weighting and missing-round handling. The UI
+    // only renders the fields it returns so no screen can drift from it.
+    const compositeBreakdown = application.composite_breakdown || {};
+    const r1Score =
+        compositeBreakdown.round_1_ats?.score ??
+        round1?.score ??
+        application?.overall_score ??
+        null;
+    const r2Score =
+        compositeBreakdown.round_2_tech?.score ??
+        round2?.score ??
+        null;
+    const compositeScore = application.composite_score ?? null;
+    const compositeProvisional = Boolean(application.composite_provisional);
+    const compositeLabel = application.composite_label || (compositeProvisional ? 'Provisional' : 'Final');
+    const compositeMissingRounds = application.composite_missing_rounds || [];
+    const compositeWeightCoverage = application.composite_weight_coverage_pct;
 
     const canExtendOffer =
         round3Completed &&
@@ -496,7 +531,17 @@ export default function RecruiterApplication() {
                         <h2 className="text-xl font-bold text-slate-900 m-0">{application.decision_status}</h2>
                         <div className="grid grid-cols-2 gap-3 my-4 p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs">
                             <div><small className="text-slate-400 block">ATS Score</small><strong className="text-sm font-bold text-slate-900">{formatScore(application.overall_score)}</strong></div>
-                            <div><small className="text-slate-400 block">Composite</small><strong className={`text-sm font-bold ${(compositeScore !== null && compositeScore !== undefined) ? 'text-indigo-600' : 'text-slate-900'}`}>{(compositeScore !== null && compositeScore !== undefined) ? `${compositeScore}%` : '\u2014'}</strong></div>
+                            <div>
+                                <small className="text-slate-400 block">
+                                    Composite {compositeProvisional ? '(Provisional)' : ''}
+                                </small>
+                                <strong className={`text-sm font-bold ${(compositeScore !== null && compositeScore !== undefined) ? 'text-indigo-600' : 'text-slate-900'}`}>{(compositeScore !== null && compositeScore !== undefined) ? `${compositeScore}%` : '\u2014'}</strong>
+                                {compositeProvisional && compositeMissingRounds.length > 0 && (
+                                    <span className="block text-2xs text-amber-700 mt-0.5">
+                                        Round {compositeMissingRounds.join(', ')} pending
+                                    </span>
+                                )}
+                            </div>
                             <div><small className="text-slate-400 block">Stage</small><strong className="text-sm font-bold text-slate-900">{application.current_stage}</strong></div>
                             <div><small className="text-slate-400 block">Review Band</small><strong className="text-sm font-bold text-slate-900">{application.ats_band || '\u2014'}</strong></div>
                         </div>
@@ -894,32 +939,43 @@ export default function RecruiterApplication() {
                             <h2 className="text-lg font-bold text-slate-900">Spoken Audio &amp; Proctoring Assessment</h2>
                             <div className="flex gap-2 items-center mt-2 flex-wrap">
                                 <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                                    isRound3Passed
+                                    round3Evaluating
+                                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                        : isRound3Passed
                                         ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                        : isRound3UnderReview
-                                          ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                          : round3Completed
-                                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : isRound3Failed
+                                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                          : isRound3UnderReview
+                                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
                                             : 'bg-slate-100 text-slate-600 border border-slate-200'
                                 }`}>
-                                    {isRound3Passed
-                                        ? `Passed (${round3PassMark}%+)`
-                                        : isRound3UnderReview
-                                          ? 'Under Recruiter Review'
-                                          : round3Completed
-                                            ? 'Completed'
+                                    {round3Evaluating
+                                        ? 'Still Evaluating (AI Background)'
+                                        : isRound3Passed
+                                        ? 'Passed (Recruiter Decision)'
+                                        : isRound3Failed
+                                          ? 'Failed (Recruiter Decision)'
+                                          : isRound3UnderReview
+                                            ? 'Under Recruiter Review'
                                             : 'Pending Candidate Attendance'}
                                 </span>
-                                {round3Details.ai_recommendation && (
-                                    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${
-                                        round3Details.ai_recommendation === 'Advance'
-                                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                            : round3Details.ai_recommendation === 'Hold'
-                                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                              : 'bg-rose-50 text-rose-700 border border-rose-200'
-                                    }`}>
-                                        Recommendation: {round3Details.ai_recommendation}
+                                {round3Evaluating ? (
+                                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                        <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
+                                        Evaluation in progress
                                     </span>
+                                ) : (
+                                    round3Details.ai_recommendation && (
+                                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${
+                                            round3Details.ai_recommendation === 'Advance'
+                                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                                : round3Details.ai_recommendation === 'Hold'
+                                                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                                  : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                        }`}>
+                                            Recommendation: {round3Details.ai_recommendation}
+                                        </span>
+                                    )
                                 )}
                                 {round3Details.proctoring && (
                                     <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${
@@ -939,15 +995,26 @@ export default function RecruiterApplication() {
                                 <strong className={`text-2xl font-black ${
                                     isRound3Passed
                                         ? 'text-emerald-600'
-                                        : isRound3UnderReview
-                                          ? 'text-amber-600'
-                                          : 'text-slate-400'
+                                        : isRound3Failed
+                                          ? 'text-rose-600'
+                                          : isRound3UnderReview
+                                            ? 'text-amber-600'
+                                            : 'text-slate-400'
                                 }`}>
-                                    {round3?.score !== null && round3?.score !== undefined ? `${round3.score}%` : 'Pending'}
+                                    {round3?.score !== null && round3?.score !== undefined
+                                        ? `${round3.score}%`
+                                        : round3Evaluating
+                                          ? 'Evaluating…'
+                                          : 'Pending'}
                                 </strong>
                                 <span className="block text-xs text-slate-500 mt-0.5">
                                     Passing Mark: {round3PassMark}%
                                 </span>
+                                {round3Details.finalized_by && (
+                                    <span className="block text-2xs text-slate-400 mt-0.5">
+                                        Decided by {round3Details.finalized_by}
+                                    </span>
+                                )}
                             </div>
                             <div className="flex items-center gap-2">
                                 <button
@@ -961,6 +1028,16 @@ export default function RecruiterApplication() {
                                 >
                                     View Snapshots &rarr;
                                 </button>
+                                {round3Evaluating && (
+                                    <button
+                                        type="button"
+                                        disabled
+                                        title="The AI evaluator is still scoring this interview. The full report unlocks once processing completes."
+                                        className="px-3.5 py-1.5 text-xs font-semibold text-slate-400 bg-slate-50 border border-slate-200 rounded-lg cursor-not-allowed"
+                                    >
+                                        Report pending evaluation
+                                    </button>
+                                )}
                                 {round3Completed && (
                                     <button
                                         type="button"
@@ -969,6 +1046,28 @@ export default function RecruiterApplication() {
                                     >
                                         View Audio &amp; Full HR Report
                                     </button>
+                                )}
+                                {round3Completed && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={() => setRound3DecisionModal({ isOpen: true, decision: 'Passed' })}
+                                            disabled={busy}
+                                            className="px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition shadow-2xs cursor-pointer"
+                                            title="Record a recruiter Passed decision for Round 3"
+                                        >
+                                            Record Pass
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setRound3DecisionModal({ isOpen: true, decision: 'Failed' })}
+                                            disabled={busy}
+                                            className="px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg transition shadow-2xs cursor-pointer"
+                                            title="Record a recruiter Failed decision for Round 3"
+                                        >
+                                            Record Fail
+                                        </button>
+                                    </>
                                 )}
                                 <button
                                     type="button"
@@ -982,6 +1081,20 @@ export default function RecruiterApplication() {
                             </div>
                         </div>
                     </div>
+
+                    {round3Evaluating && (
+                        <div
+                            role="status"
+                            className="mt-3.5 p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900"
+                        >
+                            <strong className="font-bold text-amber-950">
+                                HR interview is still being evaluated.
+                            </strong>{' '}
+                            All candidate answers were received. The background AI evaluator is scoring
+                            them now; the score, report, and decision actions will unlock automatically
+                            once processing completes.
+                        </div>
+                    )}
 
                     {round3Details?.issue_pending && (
                         <div className="mt-3.5 p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 flex justify-between items-center flex-wrap gap-2">
@@ -1015,14 +1128,32 @@ export default function RecruiterApplication() {
                             </h2>
                             <p className="text-xs text-slate-500 mt-1 max-w-xl">
                                 Weighted candidate performance index across ATS Screening (20%), Technical Assessment (45%), and AI HR Interview (35%).
+                                {compositeProvisional && ' Provisional until every round is present; missing rounds are excluded, not scored as zero.'}
                             </p>
                         </div>
                         <div className="text-right">
                             <div className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight">
-                                {compositeScore ? `${compositeScore}%` : 'Calculating'}
+                                {(compositeScore !== null && compositeScore !== undefined) ? `${compositeScore}%` : '—'}
                             </div>
                             <span className="text-xs text-slate-500 block mt-0.5">
                                 Composite Hiring Index
+                            </span>
+                            <span
+                                className={`inline-flex items-center mt-1.5 px-2 py-0.5 rounded-full text-2xs font-semibold border ${
+                                    compositeProvisional
+                                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                                title={
+                                    compositeProvisional && compositeMissingRounds.length > 0
+                                        ? `Missing Round ${compositeMissingRounds.join(', ')}; computed from completed rounds only.`
+                                        : 'All three rounds are present.'
+                                }
+                            >
+                                {compositeLabel}
+                                {compositeProvisional && compositeWeightCoverage !== undefined
+                                    ? ` · ${compositeWeightCoverage}% weight coverage`
+                                    : ''}
                             </span>
                         </div>
                     </div>
@@ -1061,16 +1192,42 @@ export default function RecruiterApplication() {
                         <div className="bg-slate-50 rounded-xl border border-slate-200/80 p-4">
                             <div className="flex justify-between items-center">
                                 <span className="text-xs text-slate-600 font-medium">Round 3: AI HR Interview (35%)</span>
-                                {r3Score !== null && r3Score !== undefined ? (
-                                    <span className={`inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold ${r3Score >= round3PassMark ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}`}>
-                                        {r3Score >= round3PassMark ? 'Passed' : 'Under Review'}
-                                    </span>
-                                ) : (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-medium bg-slate-200 text-slate-600">Pending</span>
-                                )}
+                                <span className={`inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold border ${
+                                    isRound3Passed
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : isRound3Failed
+                                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                          : round3Evaluating
+                                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                            : round3Completed
+                                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                              : 'bg-slate-200 text-slate-600 border-slate-200'
+                                }`}>
+                                    {isRound3Passed
+                                        ? 'Passed'
+                                        : isRound3Failed
+                                          ? 'Failed'
+                                          : round3Evaluating
+                                            ? 'Evaluating'
+                                            : round3Completed
+                                              ? 'Under Review'
+                                              : 'Pending'}
+                                </span>
                             </div>
-                            <div className={`text-xl font-black mt-2 ${(r3Score !== null && r3Score !== undefined && r3Score >= round3PassMark) ? 'text-emerald-600' : (r3Score !== null && r3Score !== undefined) ? 'text-amber-600' : 'text-slate-400'}`}>
-                                {r3Score !== null && r3Score !== undefined ? `${r3Score}%` : 'Pending'}
+                            <div className={`text-xl font-black mt-2 ${
+                                isRound3Passed
+                                    ? 'text-emerald-600'
+                                    : isRound3Failed
+                                      ? 'text-rose-600'
+                                      : round3Completed
+                                        ? 'text-amber-600'
+                                        : 'text-slate-400'
+                            }`}>
+                                {r3Score !== null && r3Score !== undefined
+                                    ? `${r3Score}%`
+                                    : round3Evaluating
+                                      ? 'Evaluating…'
+                                      : 'Pending'}
                             </div>
                             <small className="text-xs text-slate-500 mt-1 block">Spoken Response &amp; Fit</small>
                         </div>
@@ -1322,6 +1479,28 @@ export default function RecruiterApplication() {
                 candidate={candidate}
                 roleTitle={job?.title || app.role_title}
                 compositeScore={compositeScore}
+                requiresOverride={round3NeedsOfferOverride}
+                busy={busy}
+            />
+
+            <PromptModal
+                isOpen={round3DecisionModal.isOpen}
+                onClose={() => setRound3DecisionModal({ isOpen: false, decision: 'Passed' })}
+                onSubmit={handleRecordRound3Decision}
+                title={`Record Round 3 ${round3DecisionModal.decision}`}
+                description={
+                    round3DecisionModal.decision === 'Passed'
+                        ? 'This is the recruiter final decision. If the score is failing/missing or proctoring risk is HIGH/CRITICAL, include the written override reason.'
+                        : 'This records a recruiter Failed decision for Round 3. The candidate can still be considered for other roles.'
+                }
+                label={round3DecisionModal.decision === 'Passed' ? 'Decision / override reason' : 'Reason'}
+                placeholder={
+                    round3DecisionModal.decision === 'Passed'
+                        ? 'Explain why the candidate passes despite the automated result, if applicable...'
+                        : 'Explain the failed decision...'
+                }
+                confirmText={`Record ${round3DecisionModal.decision}`}
+                tone={round3DecisionModal.decision === 'Failed' ? 'danger' : 'primary'}
                 busy={busy}
             />
 
@@ -1343,6 +1522,7 @@ export default function RecruiterApplication() {
                     applicationId={application.id}
                     isOpen={showHRReportModal}
                     onClose={() => setShowHRReportModal(false)}
+                    canRescore
                     onViewSnapshots={() => {
                         setShowHRReportModal(false);
                         setProctoringRound('round3');
@@ -1391,7 +1571,7 @@ export default function RecruiterApplication() {
                         </p>
                         <div className="mb-4">
                             <label className="block text-xs font-semibold text-slate-700 mb-1">
-                                Reconduct Justification Note (Audit log):
+                                Reconduct Justification Note (required, audit log):
                             </label>
                             <textarea
                                 value={reconductReason}
@@ -1399,6 +1579,13 @@ export default function RecruiterApplication() {
                                 placeholder="E.g. Candidate experienced power/browser outage or reported glitch."
                                 className="w-full text-xs p-2.5 border border-slate-300 rounded-lg focus:ring-1 focus:ring-slate-900 outline-none resize-none h-20"
                             />
+                            {reconductRoundNum === 3 && (
+                                <p className="text-2xs text-amber-700 mt-1.5 mb-0">
+                                    Round 3 can be reconducted once by default. Every prior attempt,
+                                    score, and proctoring log is retained, and the new questions must
+                                    differ from those already asked.
+                                </p>
+                            )}
                         </div>
                         <div className="flex justify-end gap-2">
                             <button
@@ -1411,7 +1598,7 @@ export default function RecruiterApplication() {
                             <button
                                 type="button"
                                 onClick={handleConfirmReconductRound}
-                                disabled={reconducting}
+                                disabled={reconducting || !reconductReason.trim()}
                                 className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition cursor-pointer"
                             >
                                 {reconducting ? 'Resetting Round...' : `Confirm Reconduct Round ${reconductRoundNum}`}

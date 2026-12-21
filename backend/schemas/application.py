@@ -6,6 +6,7 @@ class StatusUpdate(BaseModel):
     status: str = Field(pattern="^(Submitted|Shortlisted|On Hold|Rejected|Withdrawn)$")
     stage: str | None = Field(default=None, pattern="^(ATS|Technical Quiz|Interview|Offer|Closed)$")
     reason: str | None = None
+    override_reason: str | None = Field(default=None, max_length=2000)
 
 
 class AdvanceRoundRequest(BaseModel):
@@ -19,6 +20,14 @@ class FinalInterviewRequest(BaseModel):
     poc_name: str | None = None
     poc_email: str | None = None
     notes: str | None = None
+    # Required when Round 3 is failing/missing or carries HIGH/CRITICAL risk.
+    override_reason: str | None = Field(default=None, max_length=2000)
+
+
+class Round3DecisionRequest(BaseModel):
+    decision: str = Field(pattern="^(Passed|Failed)$")
+    reason: str | None = Field(default=None, max_length=2000)
+    override_reason: str | None = Field(default=None, max_length=2000)
 
 
 class RejectWithFeedbackRequest(BaseModel):

@@ -1,6 +1,7 @@
 import logging
 import sys
 import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 _CONFIGURED = False
@@ -36,16 +37,35 @@ def configure_logging(level: str = "INFO") -> None:
     global _CONFIGURED
     if _CONFIGURED:
         return
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s %(levelname)s %(name)s %(message)s",
-            datefmt="%Y-%m-%dT%H:%M:%S",
-        )
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
     )
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(formatter)
+
+    handlers: list[logging.Handler] = [handler]
+    # The incident that triggered this work was unrecoverable because the
+    # backend only logged to an IDE terminal. Keep a bounded on-disk copy so a
+    # transient database error can be inspected after the fact.
+    try:
+        log_dir = Path(__file__).resolve().parents[1] / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "app.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        handlers.append(file_handler)
+    except OSError:
+        # A read-only deployment must still start and log to stdout.
+        pass
+
     root = logging.getLogger()
     root.setLevel(level.upper())
-    root.handlers = [handler]
+    root.handlers = handlers
     _CONFIGURED = True
 
 

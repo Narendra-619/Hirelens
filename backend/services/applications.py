@@ -17,6 +17,7 @@ from backend.scoring_config import (
     normalize_round3_status,
     screening_config,
 )
+from backend.services.proctoring_config import resolve_severity
 from backend.services.scoring import get_scoring_service
 from backend.services.storage import (
     build_resume_storage_path,
@@ -130,6 +131,344 @@ def _float(value):
         return None
 
 
+# The single source of truth for the multi-round composite. Round 1 is the ATS
+# evaluation, Round 2 the technical assessment, Round 3 the HR interview.
+COMPOSITE_WEIGHTS = {1: 0.20, 2: 0.45, 3: 0.35}
+COMPOSITE_BREAKDOWN_KEYS = {
+    1: "round_1_ats",
+    2: "round_2_tech",
+    3: "round_3_hr",
+}
+
+
+def _round_score_for_composite(
+    round_row: dict | None,
+    application: dict,
+    round_number: int,
+) -> float | None:
+    row = round_row if isinstance(round_row, dict) else {}
+    details = row.get("details") or {}
+    score = _float(row.get("score"))
+
+    if round_number == 1:
+        # Round 1 is the resume/ATS evaluation stored on the application.
+        score = score if score is not None else _float(application.get("overall_score"))
+    elif round_number == 2:
+        if score is None:
+            score = _float(details.get("score"))
+        if score is None and details.get("total_points"):
+            try:
+                score = round(
+                    (
+                        float(details.get("earned_points", 0))
+                        / float(details["total_points"])
+                    )
+                    * 100,
+                    1,
+                )
+            except (TypeError, ValueError, ZeroDivisionError):
+                score = None
+    elif round_number == 3:
+        if score is None:
+            score = _float(details.get("overall_score"))
+        if score is None:
+            score = _float(details.get("score"))
+
+    return score
+
+
+def compute_composite(
+    rounds: list[dict] | None,
+    application: dict | None,
+) -> dict:
+    """Computes the weighted composite without treating missing rounds as zero.
+
+    Only observed rounds contribute to the numerator and denominator. A
+    two-round composite is therefore an average over the weights that actually
+    exist, and is marked ``provisional`` until Round 3 is present.
+    """
+    application = application or {}
+    round_rows = [row for row in (rounds or []) if isinstance(row, dict)]
+    r_map = {
+        row.get("round_number"): row
+        for row in round_rows
+        if isinstance(row.get("round_number"), int)
+    }
+
+    scores: dict[int, float | None] = {
+        number: _round_score_for_composite(r_map.get(number), application, number)
+        for number in COMPOSITE_WEIGHTS
+    }
+
+    weight_sum = 0.0
+    weighted_acc = 0.0
+    rounds_present: list[int] = []
+    missing_rounds: list[int] = []
+    for number, weight in COMPOSITE_WEIGHTS.items():
+        score = scores[number]
+        if score is None:
+            missing_rounds.append(number)
+            continue
+        rounds_present.append(number)
+        weight_sum += weight
+        weighted_acc += score * weight
+
+    composite_score = (
+        round(weighted_acc / weight_sum, 1) if weight_sum > 0 else None
+    )
+    provisional = bool(missing_rounds)
+
+    breakdown = {
+        COMPOSITE_BREAKDOWN_KEYS[number]: {
+            "score": scores[number],
+            "weight_pct": int(COMPOSITE_WEIGHTS[number] * 100),
+        }
+        for number in COMPOSITE_WEIGHTS
+    }
+
+    return {
+        "score": composite_score,
+        "provisional": provisional,
+        "label": "Provisional" if provisional else "Final",
+        "rounds_present": rounds_present,
+        "missing_rounds": missing_rounds,
+        "weight_coverage_pct": int(round(weight_sum * 100)),
+        "breakdown": breakdown,
+    }
+
+
+ROUND3_REVIEW_SEVERITIES = {"HIGH", "CRITICAL"}
+_ROUND3_COMPLETED_STATUSES = {"Completed", "Under Review", "Passed", "Failed"}
+
+
+def _round3_row_completed(round_row: dict | None) -> bool:
+    if not isinstance(round_row, dict):
+        return False
+    details = round_row.get("details") or {}
+    return bool(
+        round_row.get("completed_at")
+        or details.get("completed_at")
+        or round_row.get("round_status") in _ROUND3_COMPLETED_STATUSES
+        or details.get("round_status") in _ROUND3_COMPLETED_STATUSES
+    )
+
+
+def _round3_row_score(round_row: dict | None) -> float | None:
+    if not isinstance(round_row, dict):
+        return None
+    details = round_row.get("details") or {}
+    score = _float(round_row.get("score"))
+    if score is None:
+        score = _float(details.get("overall_score"))
+    if score is None:
+        score = _float(details.get("score"))
+    return score
+
+
+def _round3_row_risk(round_row: dict | None) -> tuple[float | None, str]:
+    if not isinstance(round_row, dict):
+        return None, ""
+    details = round_row.get("details") or {}
+    proctoring = details.get("proctoring") or {}
+    risk = _float(proctoring.get("risk_score"))
+    if risk is None:
+        risk = _float(details.get("proctoring_risk_score"))
+    severity = str(
+        proctoring.get("severity") or details.get("proctoring_severity") or ""
+    ).upper()
+    if risk is not None:
+        derived = resolve_severity(int(max(0, min(100, risk))))
+        if derived in ROUND3_REVIEW_SEVERITIES:
+            severity = derived
+    return risk, severity
+
+
+def _round3_offer_override_required(round_row: dict | None) -> bool:
+    """True when the Round 3 result needs a written offer override."""
+    details = (round_row or {}).get("details") or {}
+    score = _round3_row_score(round_row)
+    _risk, severity = _round3_row_risk(round_row)
+    decision = str(details.get("final_decision") or "").strip()
+    return (
+        score is None
+        or score < ROUND3_PASS_MARK
+        or severity in ROUND3_REVIEW_SEVERITIES
+        or decision == "Failed"
+    )
+
+
+def _round3_offer_gate_reason(
+    round_row: dict | None,
+    override_reason: str | None,
+) -> str | None:
+    """Returns a blocking message when an offer needs more than completion.
+
+    Round 3 completion is mandatory. A failing or missing score, a recorded
+    Failed decision, and HIGH/CRITICAL proctoring risk are allowed only with a
+    written override reason. This is the server-side authority; the frontend
+    copy is only a convenience.
+    """
+    if not _round3_row_completed(round_row):
+        return "An offer cannot be extended until the Round 3 HR interview is complete."
+
+    if _round3_offer_override_required(round_row) and not str(override_reason or "").strip():
+        return (
+            "A written override reason is required when the Round 3 score is "
+            "failing or missing, the recruiter recorded a Failed decision, or "
+            "proctoring risk is HIGH/CRITICAL."
+        )
+    return None
+
+
+def _round3_decision_payload(
+    decision: str,
+    recruiter: dict,
+    reason: str | None,
+    override_reason: str | None,
+    *,
+    now_str: str,
+) -> dict:
+    details = {
+        "final_decision": decision,
+        "finalized_by": recruiter.get("email") or recruiter.get("user_id") or "Recruiter",
+        "finalized_at": now_str,
+        "decision_reason": (reason or "").strip(),
+        "round_status": decision,
+    }
+    override = (override_reason or "").strip()
+    if override:
+        details["recruiter_override_reason"] = override
+    return details
+
+
+def _write_round3_decision(
+    application_id: str,
+    round_row: dict,
+    decision: str,
+    recruiter: dict,
+    reason: str | None = None,
+    override_reason: str | None = None,
+) -> dict:
+    """Writes a recruiter decision into the Round 3 row and its attempt."""
+    now_str = _now()
+    details = dict(round_row.get("details") or {})
+    details.update(
+        _round3_decision_payload(
+            decision,
+            recruiter,
+            reason,
+            override_reason,
+            now_str=now_str,
+        )
+    )
+    get_supabase().table("application_rounds").update(
+        {
+            "round_status": decision,
+            "details": details,
+        }
+    ).eq("application_id", application_id).eq("round_number", 3).execute()
+
+    # The optional table is the canonical attempt record once migration 004 is
+    # applied. Preserve the same decision there when it exists.
+    try:
+        get_supabase().table("hr_attempts").update(
+            {
+                "recruiter_override": {
+                    "decision": decision,
+                    "reason": (reason or "").strip(),
+                    "override_reason": (override_reason or "").strip(),
+                    "finalized_by": details["finalized_by"],
+                    "finalized_at": now_str,
+                }
+            }
+        ).eq("application_id", application_id).execute()
+    except Exception as attempt_err:
+        logger.debug("Could not write recruiter decision to hr_attempts: %s", attempt_err)
+
+    return details
+
+
+def record_round3_decision(
+    application_id: str,
+    recruiter: dict,
+    decision: str,
+    reason: str | None = None,
+    override_reason: str | None = None,
+) -> dict:
+    """Records a recruiter-only Round 3 Passed/Failed decision.
+
+    A passing decision on a failing/missing score or HIGH/CRITICAL risk needs a
+    written override. The reason accepted here is the same reason stored on the
+    Round 3 row and the eventual offer gate.
+    """
+    normalized = str(decision or "").strip().title()
+    if normalized not in {"Passed", "Failed"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Round 3 decision must be 'Passed' or 'Failed'.",
+        )
+
+    fetch_application(application_id)
+    rounds = _fetch_rounds(application_id)
+    round_row = next(
+        (row for row in rounds if isinstance(row, dict) and row.get("round_number") == 3),
+        None,
+    )
+    if not _round3_row_completed(round_row):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A decision can only be recorded after the Round 3 interview is complete.",
+        )
+
+    override = (override_reason or "").strip()
+    if normalized == "Passed" and _round3_offer_override_required(round_row):
+        override = override or (reason or "").strip()
+        if not override:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "A written override reason is required when the Round 3 "
+                    "score is failing or missing, or proctoring risk is "
+                    "HIGH/CRITICAL."
+                ),
+            )
+
+    details = _write_round3_decision(
+        application_id,
+        round_row,
+        normalized,
+        recruiter,
+        reason=reason,
+        override_reason=override or None,
+    )
+
+    try:
+        get_supabase().table("application_events").insert(
+            {
+                "application_id": application_id,
+                "actor_id": recruiter.get("user_id"),
+                "action": "round3_decision_recorded",
+                "to_status": normalized,
+                "metadata": {
+                    "decision": normalized,
+                    "reason": (reason or "").strip(),
+                    "override_reason": (override or "").strip(),
+                },
+            }
+        ).execute()
+    except Exception as event_err:
+        logger.warning("Could not record Round 3 decision event for %s: %s", application_id, event_err)
+
+    invalidate_application_list_cache()
+    return {
+        "id": application_id,
+        "final_decision": normalized,
+        "round_status": normalized,
+        "finalized_by": details["finalized_by"],
+        "finalized_at": details["finalized_at"],
+    }
+
+
 def _normalize_round3_row(round_row: dict) -> dict:
     """Applies the current Round 3 pass policy to a stored round row.
 
@@ -154,7 +493,18 @@ def _normalize_round3_row(round_row: dict) -> dict:
     stored_status = details.get("round_status") or cleaned.get("round_status")
     if stored_status in {"Completed", "Under Review", "Passed", "Failed"}:
         completed = True
-    cleaned["round_status"] = normalize_round3_status(score, completed, stored_status)
+    normalized_status = normalize_round3_status(
+        score,
+        completed,
+        stored_status,
+        final_decision=details.get("final_decision"),
+    )
+    cleaned["round_status"] = normalized_status
+    # Keep the nested status consistent for recruiters because the UI reads
+    # details.first in several places. This is response normalization only; the
+    # stored row is not rewritten.
+    if "round_status" in details or completed:
+        details["round_status"] = normalized_status
     # A round row with no start marker, no answers and no result was never
     # attended. Older telemetry writes could create such a Round 3 row as
     # "In Progress" for candidates who only ever took Round 2.
@@ -489,6 +839,19 @@ def _sanitize_hr_attempt_for_candidate(attempt: dict | None) -> dict | None:
     return cleaned
 
 
+def _candidate_visible_hr_attempt(attempt: dict | None) -> dict | None:
+    """Hides terminal stale attempts from the candidate detail payload.
+
+    The candidate interview page must resolve its session through /start. An
+    abandoned or disqualified row is historical state, not an active session;
+    exposing its id caused the page to reuse it and receive 409s on every
+    answer. Recruiters still receive the full attempt history.
+    """
+    if attempt and str(attempt.get("status") or "") in {"abandoned", "disqualified"}:
+        return None
+    return _sanitize_hr_attempt_for_candidate(attempt)
+
+
 _CANDIDATE_SAFE_EVENT_METADATA_KEYS = {"reason", "stage", "note", "message"}
 
 
@@ -518,42 +881,9 @@ def _application_summary(application: dict, role: dict | None, analysis: dict | 
         application,
     )
 
-    # Extract round scores with robust fallback to details payload
-    r_map = {r.get("round_number"): r for r in rounds}
-    r1_val = _float(r_map.get(1, {}).get("score") or application.get("overall_score"))
-
-    r2_row = r_map.get(2, {})
-    r2_val = _float(r2_row.get("score"))
-    if r2_val is None and r2_row.get("details"):
-        r2_details = r2_row.get("details") or {}
-        r2_val = _float(r2_details.get("score"))
-        if r2_val is None and r2_details.get("total_points"):
-            try:
-                r2_val = round((float(r2_details.get("earned_points", 0)) / float(r2_details["total_points"])) * 100, 1)
-            except Exception:
-                pass
-
-    r3_row = r_map.get(3, {})
-    r3_val = _float(r3_row.get("score"))
-    if r3_val is None and r3_row.get("details"):
-        r3_details = r3_row.get("details") or {}
-        r3_val = _float(r3_details.get("score"))
-
-    # Compute multi-round composite hiring score
-    # Round 1 (ATS): 20%, Round 2 (Technical & Coding): 45%, Round 3 (AI HR Interview): 35%
-    weights_sum = 0.0
-    weighted_acc = 0.0
-    if r1_val is not None:
-        weights_sum += 0.20
-        weighted_acc += r1_val * 0.20
-    if r2_val is not None:
-        weights_sum += 0.45
-        weighted_acc += r2_val * 0.45
-    if r3_val is not None:
-        weights_sum += 0.35
-        weighted_acc += r3_val * 0.35
-
-    composite_score = round(weighted_acc / weights_sum, 1) if weights_sum > 0 else overall_score
+    # The composite is computed in one place so every surface agrees and a
+    # missing round is excluded rather than scored as zero.
+    composite = compute_composite(rounds, application)
 
     return {
         "id": application["id"],
@@ -564,12 +894,13 @@ def _application_summary(application: dict, role: dict | None, analysis: dict | 
         "current_stage": application["current_stage"],
         "current_round_number": application["current_round_number"],
         "overall_score": overall_score,
-        "composite_score": composite_score,
-        "composite_breakdown": {
-            "round_1_ats": {"score": r1_val, "weight_pct": 20},
-            "round_2_tech": {"score": r2_val, "weight_pct": 45},
-            "round_3_hr": {"score": r3_val, "weight_pct": 35},
-        },
+        "composite_score": composite["score"],
+        "composite_provisional": composite["provisional"],
+        "composite_label": composite["label"],
+        "composite_rounds_present": composite["rounds_present"],
+        "composite_missing_rounds": composite["missing_rounds"],
+        "composite_weight_coverage_pct": composite["weight_coverage_pct"],
+        "composite_breakdown": composite["breakdown"],
         "ai_score": None,
         "ats_band": classify_ats_band(overall_score),
         "recommendation": (analysis or {}).get("recommendation"),
@@ -779,7 +1110,7 @@ def get_application_detail(application_id: str, user: dict, recruiter_view: bool
             .execute()
         ).data or []
         hr_attempt = hr_att_rows[0] if hr_att_rows else None
-        detail["hr_attempt"] = hr_attempt if recruiter_view else _sanitize_hr_attempt_for_candidate(hr_attempt)
+        detail["hr_attempt"] = hr_attempt if recruiter_view else _candidate_visible_hr_attempt(hr_attempt)
     except Exception:
         detail["hr_attempt"] = None
 
@@ -1445,9 +1776,14 @@ def list_recruiter_applications(
                 or r3.get("round_status") in {"Completed", "Under Review", "Passed", "Failed"}
                 or r3_details.get("completed_at")
             )
-            r3_status = r3_details.get("round_status") or r3.get("round_status")
-            if r3_status in ("In Progress", "Completed") and r3_completed:
-                r3_status = normalize_round3_status(r3_score, True, r3_status)
+            r3_status = r3.get("round_status") or r3_details.get("round_status")
+            if r3_completed:
+                r3_status = normalize_round3_status(
+                    r3_score,
+                    True,
+                    r3_status,
+                    final_decision=r3_details.get("final_decision"),
+                )
 
             summary["round_3"] = {
                 "round_status": r3_status,
@@ -1455,6 +1791,9 @@ def list_recruiter_applications(
                 "pass_mark": ROUND3_PASS_MARK,
                 "review_status": r3_details.get("review_status") or ("Under Review" if r3_completed else None),
                 "ai_recommendation": r3_details.get("ai_recommendation"),
+                "final_decision": r3_details.get("final_decision"),
+                "finalized_by": r3_details.get("finalized_by"),
+                "finalized_at": r3_details.get("finalized_at"),
             }
         else:
             summary["round_3"] = None
@@ -1534,6 +1873,7 @@ def update_application_status(
     recruiter: dict,
     reason: str | None = None,
     stage: str | None = None,
+    override_reason: str | None = None,
 ) -> dict:
     application = fetch_application(application_id)
     old_status = application["decision_status"]
@@ -1571,26 +1911,26 @@ def update_application_status(
         target_round = old_round
 
     offer_rounds: list[dict] | None = None
-    if target_stage == "Offer":
-        # An offer may only be extended after the candidate has completed the
-        # Round 3 HR interview. Round 2 completion alone is not sufficient.
+    round3_row: dict | None = None
+    if target_stage == "Offer" or new_status == "Rejected":
         offer_rounds = _fetch_rounds(application_id)
-        r3 = next(
+        round3_row = next(
             (row for row in offer_rounds if row.get("round_number") == 3),
             None,
         )
-        r3_completed = bool(
-            r3
-            and (
-                r3.get("completed_at")
-                or r3.get("round_status") in {"Completed", "Under Review", "Passed", "Failed"}
+
+    if target_stage == "Offer":
+        # An offer may only be extended after the candidate has completed the
+        # Round 3 HR interview. A failing/missing score, a Failed decision, or
+        # HIGH/CRITICAL risk additionally needs a written override reason.
+        gate_reason = _round3_offer_gate_reason(round3_row, override_reason)
+        if gate_reason:
+            status_code = (
+                status.HTTP_409_CONFLICT
+                if "complete" in gate_reason.lower()
+                else status.HTTP_422_UNPROCESSABLE_ENTITY
             )
-        )
-        if not r3_completed:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An offer cannot be extended until the Round 3 HR interview is complete.",
-            )
+            raise HTTPException(status_code=status_code, detail=gate_reason)
 
     get_supabase().table("applications").update(
         {
@@ -1612,26 +1952,43 @@ def update_application_status(
         }
     ).execute()
 
+    # Write the recruiter's decision back to Round 3. A rejection is a Failed
+    # decision; an offer is a Passed decision (possibly with an override). This
+    # is what changes the round from "Under Review" to its final state.
+    if round3_row and _round3_row_completed(round3_row):
+        decision = None
+        if target_stage == "Offer":
+            decision = "Passed"
+        elif new_status == "Rejected":
+            decision = "Failed"
+        if decision:
+            write_override = (
+                ((override_reason or "").strip() or None)
+                if target_stage == "Offer"
+                else None
+            )
+            try:
+                _write_round3_decision(
+                    application_id,
+                    round3_row,
+                    decision,
+                    recruiter,
+                    reason=reason,
+                    override_reason=write_override,
+                )
+            except Exception as decision_err:
+                logger.warning(
+                    "Could not write Round 3 %s decision for %s: %s",
+                    decision,
+                    application_id,
+                    decision_err,
+                )
+
     # Handle Offer stage record
     if target_stage == "Offer":
-        # Calculate composite score from all rounds
         rounds_data = offer_rounds or _fetch_rounds(application_id)
-        r_map = {r.get("round_number"): r for r in rounds_data if isinstance(r, dict)}
-        r1_val = _float(r_map.get(1, {}).get("score") or application.get("overall_score"))
-        r2_val = _float(r_map.get(2, {}).get("score"))
-        r3_val = _float(r_map.get(3, {}).get("score"))
-        weights_sum = 0.0
-        weighted_acc = 0.0
-        if r1_val is not None:
-            weights_sum += 0.20
-            weighted_acc += r1_val * 0.20
-        if r2_val is not None:
-            weights_sum += 0.45
-            weighted_acc += r2_val * 0.45
-        if r3_val is not None:
-            weights_sum += 0.35
-            weighted_acc += r3_val * 0.35
-        composite = round(weighted_acc / weights_sum, 1) if weights_sum > 0 else _float(application.get("overall_score"))
+        composite_info = compute_composite(rounds_data, application)
+        composite = composite_info["score"]
 
         get_supabase().table("application_rounds").upsert(
             {
@@ -1646,6 +2003,10 @@ def update_application_status(
                     "offered_by": recruiter.get("email") or "Recruiter",
                     "reason": reason or "Candidate selected for Job Offer following completion of all assessment rounds.",
                     "composite_score": composite,
+                    "composite_provisional": composite_info["provisional"],
+                    "composite_rounds_present": composite_info["rounds_present"],
+                    "composite_missing_rounds": composite_info["missing_rounds"],
+                    "round3_override_reason": (override_reason or "").strip() or None,
                 },
             },
             on_conflict="application_id,round_number",
@@ -1743,6 +2104,7 @@ def schedule_final_interview_or_offer(
     poc_name = getattr(payload, "poc_name", "") or ""
     poc_email = getattr(payload, "poc_email", "") or ""
     notes = getattr(payload, "notes", "") or ""
+    override_reason = getattr(payload, "override_reason", None) or ""
 
     reason = f"Final Interview scheduled for {interview_date} {interview_time} at {interview_location}." if interview_date else "Candidate selected for Final In-Person Interview / Job Offer."
     if notes:
@@ -1754,6 +2116,7 @@ def schedule_final_interview_or_offer(
         recruiter=recruiter,
         reason=reason,
         stage="Offer",
+        override_reason=override_reason or None,
     )
 
     rounds_data = _fetch_rounds(application_id)
@@ -1772,6 +2135,7 @@ def schedule_final_interview_or_offer(
         "poc_email": poc_email,
         "notes": notes,
         "composite_score": composite,
+        "round3_override_reason": override_reason or None,
     })
     try:
         get_supabase().table("application_rounds").update(
@@ -1826,6 +2190,7 @@ def extend_offer_to_candidate(
             interview_time="",
             interview_location="HireLens Regional Headquarters / Virtual Partner Room",
             notes=reason or "Candidate selected for Job Offer following completion of all 3 assessment rounds.",
+            override_reason=reason,
         ),
     )
 
@@ -1846,22 +2211,11 @@ def get_rejection_feedback_preview(application_id: str) -> dict:
     rounds_data = _fetch_rounds(application_id)
     r_map = {r.get("round_number"): r for r in rounds_data if isinstance(r, dict)}
 
-    # Calculate multi-round composite score
-    r1_val = _float(r_map.get(1, {}).get("score") or application.get("overall_score"))
-    r2_val = _float(r_map.get(2, {}).get("score"))
-    r3_val = _float(r_map.get(3, {}).get("score"))
-    weights_sum = 0.0
-    weighted_acc = 0.0
-    if r1_val is not None:
-        weights_sum += 0.20
-        weighted_acc += r1_val * 0.20
-    if r2_val is not None:
-        weights_sum += 0.45
-        weighted_acc += r2_val * 0.45
-    if r3_val is not None:
-        weights_sum += 0.35
-        weighted_acc += r3_val * 0.35
-    composite = round(weighted_acc / weights_sum, 1) if weights_sum > 0 else _float(application.get("overall_score"))
+    # Use the same composite calculation as the dashboard and offer flow.
+    composite_info = compute_composite(rounds_data, application)
+    composite = composite_info["score"]
+    r2_val = composite_info["breakdown"]["round_2_tech"]["score"]
+    r3_val = composite_info["breakdown"]["round_3_hr"]["score"]
 
     # Extract strengths
     strengths: list[str] = []
@@ -1933,6 +2287,10 @@ def get_rejection_feedback_preview(application_id: str) -> dict:
         "candidate_email": candidate_profile.get("email") or "",
         "role_title": role_title,
         "composite_score": composite,
+        "composite_provisional": composite_info["provisional"],
+        "composite_label": composite_info["label"],
+        "composite_rounds_present": composite_info["rounds_present"],
+        "composite_missing_rounds": composite_info["missing_rounds"],
         "strengths": _dedup(strengths)[:4],
         "growth_areas": _dedup(growth_areas)[:4],
         "default_note": "Thank you for participating in our multi-round interview process. We encourage you to re-apply in 3-6 months as new positions open.",
@@ -2445,15 +2803,53 @@ def reconduct_application_round(
             logger.warning("Could not auto-enqueue assessment on reconduct: %s", enq_err)
 
     elif round_number == 3:
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="A written reason is required to reconduct the Round 3 interview.",
+            )
+        reason = clean_reason
+
         r_res = (
             get_supabase()
             .table("application_rounds")
-            .select("details")
+            .select("score, details")
             .eq("application_id", application_id)
             .eq("round_number", 3)
             .execute()
         )
-        details = (r_res.data[0].get("details") or {}) if r_res.data else {}
+        round_row = dict((r_res.data[0] or {}) if r_res.data else {})
+        # Copy so the archived attempt is built from the values the candidate
+        # actually submitted before any field is cleared below.
+        details = dict(round_row.get("details") or {})
+        # The score can live on the row, in details, or both. Archive whichever
+        # representation exists before the reset nulls the row score.
+        stored_round_score = round_row.get("score")
+        archived_overall_score = details.get("overall_score")
+        if archived_overall_score is None and stored_round_score is not None:
+            archived_overall_score = stored_round_score
+
+        # Reconducts are recruiter-controlled and capped by default. The cap
+        # lives in the row details so a future admin policy can raise it
+        # without a schema change, but the client cannot override it.
+        try:
+            reconduct_count = int(details.get("reconduct_count") or 0)
+        except (TypeError, ValueError):
+            reconduct_count = 0
+        try:
+            max_reconducts = int(details.get("max_reconducts") or 1)
+        except (TypeError, ValueError):
+            max_reconducts = 1
+        if reconduct_count >= max_reconducts:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This Round 3 interview has already been reconducted the "
+                    "maximum number of times. Contact an administrator to "
+                    "authorize another reconduct."
+                ),
+            )
 
         # Preserve the attempt the recruiter is resetting. Without this, a
         # reconduct would erase the only copy of the answers and proctoring
@@ -2462,24 +2858,58 @@ def reconduct_application_round(
             details.get("answers")
             or details.get("proctoring")
             or details.get("proctoring_events")
+            or details.get("served_questions")
+            or archived_overall_score is not None
         )
+        history = details.get("previous_attempts")
+        if not isinstance(history, list):
+            history = []
+
+        # Every question this candidate has already seen must be avoided by the
+        # new draw. Gather them before the active attempt is archived.
+        excluded_ids = {
+            str(value).strip()
+            for value in (details.get("excluded_question_ids") or [])
+            if str(value).strip()
+        }
+        for attempt in [*history, details]:
+            if not isinstance(attempt, dict):
+                continue
+            answers = attempt.get("answers")
+            if isinstance(answers, dict):
+                excluded_ids.update(str(qid).strip() for qid in answers if str(qid).strip())
+            served = attempt.get("served_questions")
+            if isinstance(served, list):
+                excluded_ids.update(
+                    str(q.get("id")).strip()
+                    for q in served
+                    if isinstance(q, dict) and str(q.get("id") or "").strip()
+                )
+
         if has_previous_state:
-            history = details.get("previous_attempts")
-            if not isinstance(history, list):
-                history = []
             history.append({
                 "archived_at": now_str,
                 "answers": details.get("answers") or {},
                 "proctoring": details.get("proctoring") or {},
                 "proctoring_events": details.get("proctoring_events") or [],
-                "overall_score": details.get("overall_score"),
+                "served_questions": details.get("served_questions") or [],
+                "overall_score": archived_overall_score,
+                "stored_round_score": stored_round_score,
                 "ai_recommendation": details.get("ai_recommendation"),
                 "ai_summary": details.get("ai_summary"),
                 "review_status": details.get("review_status"),
+                "final_decision": details.get("final_decision"),
+                "finalized_by": details.get("finalized_by"),
+                "finalized_at": details.get("finalized_at"),
+                "decision_reason": details.get("decision_reason"),
+                "recruiter_override_reason": details.get("recruiter_override_reason"),
                 "started_at": details.get("started_at"),
-                "completed_at": details.get("completed_at"),
+                "completed_at": details.get("completed_at") or round_row.get("completed_at"),
+                "round_status": details.get("round_status") or round_row.get("round_status"),
             })
-            details["previous_attempts"] = history[-3:]
+        # Keep every prior attempt. Truncating history would silently destroy
+        # the audit trail a reconduct is supposed to preserve.
+        details["previous_attempts"] = history
 
         # Clear every derived Round 3 value, not just the answers. Otherwise the
         # new attempt inherits the old AI recommendation, proctoring events and
@@ -2494,19 +2924,29 @@ def reconduct_application_round(
             "ai_recommendation",
             "ai_summary",
             "review_status",
+            "review_required",
+            "final_decision",
+            "finalized_by",
+            "finalized_at",
+            "decision_reason",
+            "recruiter_override_reason",
             "precheck_data",
             "consent_at",
             "consent_version",
             "started_at",
             "completed_at",
+            "served_questions",
+            "served_questions_saved_at",
         ):
             details.pop(key, None)
 
         details["answers"] = {}
         details["issue_pending"] = False
+        details["reconduct_count"] = reconduct_count + 1
+        details["excluded_question_ids"] = sorted(excluded_ids)
         details["reconducted_at"] = now_str
         details["reconducted_by"] = recruiter.get("email") or "Recruiter"
-        details["reconduct_reason"] = reason or "Recruiter reset interview session."
+        details["reconduct_reason"] = clean_reason
 
         get_supabase().table("application_rounds").update({
             "round_status": "Pending",
@@ -2516,11 +2956,39 @@ def reconduct_application_round(
             "details": details,
         }).eq("application_id", application_id).eq("round_number", 3).execute()
 
-        # Mark existing hr_attempts as abandoned so a fresh attempt starts
+        # Mark existing hr_attempts as abandoned so a fresh attempt starts.
+        # Also drop the trimmed hr_answers rows for those attempts: the full
+        # answers are archived in details["previous_attempts"], and when the
+        # optional hr_attempts table is absent the fallback attempt id is the
+        # application id, so stale rows would otherwise attach to the new
+        # attempt (including the reused practice question).
+        archived_attempt_ids = {application_id}
+        try:
+            old_attempts = (
+                get_supabase()
+                .table("hr_attempts")
+                .select("id")
+                .eq("application_id", application_id)
+                .execute()
+                .data
+                or []
+            )
+            archived_attempt_ids.update(
+                str(att.get("id"))
+                for att in old_attempts
+                if isinstance(att, dict) and att.get("id")
+            )
+        except Exception:
+            pass
         try:
             get_supabase().table("hr_attempts").update({"status": "abandoned"}).eq("application_id", application_id).execute()
         except Exception:
             pass
+        for old_attempt_id in archived_attempt_ids:
+            try:
+                get_supabase().table("hr_answers").delete().eq("attempt_id", old_attempt_id).execute()
+            except Exception:
+                pass
 
         get_supabase().table("applications").update({
             "current_stage": "Interview",

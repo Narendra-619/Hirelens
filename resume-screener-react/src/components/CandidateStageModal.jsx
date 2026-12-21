@@ -22,6 +22,8 @@ export function CandidateStageModal({ application, onClose }) {
         overall_score,
         ats_band,
         composite_score,
+        composite_provisional,
+        composite_missing_rounds,
         round_2,
         round_3,
         proctoring,
@@ -296,16 +298,31 @@ export function CandidateStageModal({ application, onClose }) {
                                 <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">
                                     Overall Composite Score
                                 </span>
-                                <span className="text-xs font-semibold text-indigo-600">
-                                    R1 (20%) + R2 (45%) + R3 (35%)
+                                <span
+                                    className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${
+                                        composite_provisional
+                                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    }`}
+                                >
+                                    {composite_provisional ? 'Provisional' : 'R1 (20%) + R2 (45%) + R3 (35%)'}
                                 </span>
                             </div>
                             <div className="text-2xl font-black text-slate-900">
-                                {formatScore(composite_score || overall_score)}
+                                {composite_score !== null && composite_score !== undefined
+                                    ? formatScore(composite_score)
+                                    : '\u2014'}
                                 <span className="text-xs font-normal text-slate-500"> / 100</span>
                             </div>
                             <p className="text-xs text-slate-500 mt-1 mb-0">
                                 Multi-round weighted hiring score synthesising ATS matching, coding mastery, and spoken communication.
+                                {composite_provisional
+                                    ? ` Computed from completed rounds only${
+                                          Array.isArray(composite_missing_rounds) && composite_missing_rounds.length
+                                              ? `; Round ${composite_missing_rounds.join(', ')} pending`
+                                              : ''
+                                      }.`
+                                    : ''}
                             </p>
                         </div>
 

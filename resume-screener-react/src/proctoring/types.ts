@@ -34,6 +34,10 @@ export interface RuleTrackerState {
   state: RuleStateType;
   firstTriggerTime: number | null;
   activeStartTime: number | null;
+  /** Wall-clock epoch ms captured when the episode became ACTIVE. */
+  activeStartEpoch: number | null;
+  /** Confidence observed when the episode started. */
+  lastConfidence: number | null;
   lastClearTime: number | null;
   lastEmittedTime: number | null;
   conditionHistory: { t: number; match: boolean }[];

@@ -1,12 +1,47 @@
 import React, { useEffect, useState } from 'react';
-import { fetchHRReport } from '../api';
+import { fetchHRReport, rescoreHRAnswer } from '../api';
 import AudioTrackPlayer from './AudioTrackPlayer';
+import { canRescoreAnswer } from '../lib/round3Interview';
 
-export default function Round3HRReportModal({ applicationId, isOpen, onClose, onViewSnapshots }) {
+function isReportEvaluating(report) {
+    if (!report) return false;
+    if (report.evaluating === true) return true;
+    const status = String(report.evaluation_status || '').trim().toLowerCase();
+    return status === 'processing' || status === 'received';
+}
+
+export default function Round3HRReportModal({
+    applicationId,
+    isOpen,
+    onClose,
+    onViewSnapshots,
+    // Re-scoring calls a recruiter-only endpoint, so candidates must never see
+    // the action even though they can open their own report.
+    canRescore = false,
+}) {
     const [report, setReport] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [previewImage, setPreviewImage] = useState(null);
+    const [rescoringId, setRescoringId] = useState(null);
+    const [rescoreError, setRescoreError] = useState('');
+
+    const handleRescore = async (questionId) => {
+        const attemptId = report?.attempt_id;
+        if (!attemptId || rescoringId) return;
+
+        setRescoringId(questionId);
+        setRescoreError('');
+        try {
+            await rescoreHRAnswer(attemptId, questionId);
+            const refreshed = await fetchHRReport(applicationId);
+            setReport(refreshed);
+        } catch (err) {
+            setRescoreError(err.message || 'Could not re-score this answer.');
+        } finally {
+            setRescoringId(null);
+        }
+    };
 
     useEffect(() => {
         if (!isOpen || !applicationId) return;
@@ -34,13 +69,26 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
         };
     }, [isOpen, applicationId]);
 
+    const evaluating = isReportEvaluating(report);
+
+    useEffect(() => {
+        if (!isOpen || !applicationId || !evaluating) return undefined;
+        const pollId = setInterval(() => {
+            fetchHRReport(applicationId)
+                .then((data) => setReport(data))
+                .catch(() => {});
+        }, 5000);
+        return () => clearInterval(pollId);
+    }, [isOpen, applicationId, evaluating]);
+
     if (!isOpen) return null;
 
     const answers = report?.answers || [];
     const proctoring = report?.proctoring || {};
     const overallScore = report?.overall_score ?? 0;
     const passMark = Number(report?.pass_mark ?? 65);
-    const passed = overallScore >= passMark;
+    const finalDecision = report?.final_decision || null;
+    const passed = finalDecision === 'Passed';
     const allSnapshots = Array.isArray(proctoring.snapshots) ? proctoring.snapshots : [];
     const flaggedSnapshots = allSnapshots.filter((snap) => snap.is_violation);
     const routineCount = allSnapshots.length - flaggedSnapshots.length;
@@ -54,6 +102,10 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
     const isCleanSession =
         (proctoring.risk_score || 0) === 0 &&
         String(proctoring.severity || 'SAFE').toUpperCase() === 'SAFE';
+    const evidenceIncomplete = Boolean(
+        proctoring.evidence_incomplete || report?.proctoring_evidence_incomplete
+    );
+    const evidenceGap = proctoring.evidence_gap || report?.proctoring_evidence_gap;
 
     return (
         <div
@@ -101,16 +153,31 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                         </div>
                     )}
 
-                    {!loading && !error && report && (
+                    {!loading && !error && report && (evaluating ? (
+                        <div
+                            role="status"
+                            className="p-6 rounded-xl bg-amber-50 border border-amber-200 text-amber-900"
+                        >
+                            <div className="flex items-center gap-2 text-sm font-semibold text-amber-800 mb-2">
+                                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                                HR interview is still being evaluated
+                            </div>
+                            <p className="m-0 text-xs leading-relaxed text-amber-800">
+                                All answers were received. The AI evaluator is scoring them in the
+                                background and the full report will appear here automatically as soon as
+                                processing completes.
+                            </p>
+                        </div>
+                    ) : (
                         <div>
                             {/* Executive Summary Card */}
                             <div className="bg-slate-50 rounded-xl border border-slate-200/80 p-5 mb-6 grid grid-cols-1 md:grid-cols-3 gap-5">
                                 <div className="md:col-span-2">
                                     <div className="text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
-                                        Candidate &amp; Role Summary
+                                        Round 3 &amp; Role Summary
                                     </div>
                                     <h4 className="text-sm font-bold text-slate-900 mb-2">
-                                        {report.candidate_name} &bull; <span className="text-indigo-600 font-semibold">{report.role_title}</span>
+                                        <span className="text-slate-500">AI HR Interview</span> &bull; <span className="text-indigo-600 font-semibold">{report.role_title}</span>
                                     </h4>
                                     <p className="text-xs text-slate-600 leading-relaxed m-0">
                                         {report.ai_summary}
@@ -132,7 +199,14 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                                     <div className="flex items-center justify-between p-2.5 bg-white border border-indigo-200 rounded-lg">
                                         <span className="text-xs font-semibold text-slate-700">AI Recommendation</span>
                                         <span className="text-xs font-bold text-indigo-700">
-                                            {report.ai_recommendation || 'Advance'}
+                                            {report.ai_recommendation || 'Hold'}
+                                        </span>
+                                    </div>
+
+                                    <div className="flex items-center justify-between p-2.5 bg-white border border-slate-200 rounded-lg">
+                                        <span className="text-xs font-semibold text-slate-700">Recruiter Decision</span>
+                                        <span className={`text-xs font-bold ${passed ? 'text-emerald-700' : finalDecision === 'Failed' ? 'text-rose-700' : 'text-amber-700'}`}>
+                                            {finalDecision || 'Under Review'}
                                         </span>
                                     </div>
 
@@ -151,6 +225,15 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
                                 Question-by-Question Spoken Evaluation ({answers.length})
                             </h4>
+
+                            {rescoreError && (
+                                <div
+                                    role="alert"
+                                    className="mb-3 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs"
+                                >
+                                    {rescoreError}
+                                </div>
+                            )}
 
                             <div className="space-y-4">
                                 {answers.map((ans, idx) => {
@@ -197,6 +280,24 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                                                         expectedDurationSec={ans.audio_duration_sec || metrics.duration_sec || 0}
                                                         title="Candidate Spoken Response"
                                                     />
+                                                </div>
+                                            )}
+
+                                            {canRescore && canRescoreAnswer(ans) && (
+                                                <div className="my-2.5 flex items-center justify-between gap-3 flex-wrap p-2.5 rounded-lg bg-amber-50 border border-amber-200">
+                                                    <span className="text-xs text-amber-800">
+                                                        {ans.evaluation_status === 'manual_review'
+                                                            ? 'This answer is waiting for a recruiter review. Re-score it now if the evaluator is available.'
+                                                            : 'This answer could not be scored. Re-score it from the saved transcript or recording.'}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        disabled={Boolean(rescoringId)}
+                                                        onClick={() => handleRescore(ans.question_id)}
+                                                        className="px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                                    >
+                                                        {rescoringId === ans.question_id ? 'Re-scoring…' : 'Re-score answer'}
+                                                    </button>
                                                 </div>
                                             )}
 
@@ -304,6 +405,20 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                                     </span>
                                 </div>
 
+                                {evidenceIncomplete && (
+                                    <div
+                                        role="status"
+                                        className="mb-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs"
+                                    >
+                                        <div className="font-semibold">Proctoring Telemetry May Be Incomplete</div>
+                                        <p className="m-0 mt-1 leading-relaxed text-amber-800">
+                                            {evidenceGap?.reason
+                                                ? `Some proctoring events or snapshots could not be saved during this session (${evidenceGap.reason}).`
+                                                : 'Some proctoring events or snapshots could not be saved during this session. Review recorded audio and captured frames directly.'}
+                                        </p>
+                                    </div>
+                                )}
+
                                 {displaySnapshots.length === 0 ? (
                                     isCleanSession ? (
                                         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 text-xs">
@@ -393,7 +508,7 @@ export default function Round3HRReportModal({ applicationId, isOpen, onClose, on
                                 )}
                             </div>
                         </div>
-                    )}
+                    ))}
                 </div>
 
                 {/* Footer */}
