@@ -24,6 +24,7 @@ from backend.services.storage import delete_media_file
 DEFAULT_APPLICATION_ID = "89651de1-4d75-4d78-bab5-dc45b97270ba"
 
 ROUND3_RESET_DETAIL_KEYS = (
+    "attempt_id",
     "answers",
     "proctoring",
     "proctoring_events",
@@ -32,10 +33,20 @@ ROUND3_RESET_DETAIL_KEYS = (
     "proctoring_evidence_incomplete",
     "proctoring_evidence_gap",
     "overall_score",
+    "score",
+    "round_status",
+    "evaluation_status",
+    "evaluated_at",
+    "evaluating",
+    "queued_at",
     "ai_recommendation",
     "ai_summary",
     "review_status",
     "review_required",
+    "review_reasons",
+    "needs_human_review",
+    "pending_evaluation_questions",
+    "no_speech_questions",
     "final_decision",
     "finalized_by",
     "finalized_at",
@@ -55,6 +66,7 @@ ROUND3_RESET_DETAIL_KEYS = (
     "reconducted_by",
     "reconduct_reason",
     "issue_pending",
+    "latest_issue_report",
 )
 
 
@@ -268,6 +280,15 @@ def reset_round3_progress(
             .eq("round_number", 3)
             .execute()
         )
+
+    # Clear any downstream Round 4 (Offer) row created after Round 3.
+    (
+        client.table("application_rounds")
+        .delete()
+        .eq("application_id", application_id)
+        .eq("round_number", 4)
+        .execute()
+    )
 
     # 3. Ensure application stage is ready for Round 3.
     now_str = datetime.now(timezone.utc).isoformat()

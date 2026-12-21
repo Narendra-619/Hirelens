@@ -91,6 +91,11 @@ class _FakeSupabase:
                         },
                         "served_questions": [{"id": "q0"}],
                         "proctoring_evidence_incomplete": True,
+                        "round_status": "Passed",
+                        "evaluation_status": "completed",
+                        "evaluated_at": "2026-12-21T18:25:51Z",
+                        "review_reasons": ["low_audio_quality"],
+                        "needs_human_review": True,
                         "custom_unrelated_flag": "keep-me",
                     },
                 }

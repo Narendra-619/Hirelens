@@ -78,6 +78,7 @@ export default function CandidateHRInterview() {
     const [isRecording, setIsRecording] = useState(false);
     const [timerSeconds, setTimerSeconds] = useState(90);
     const [submittingAnswer, setSubmittingAnswer] = useState(false);
+    const [finalSubmitting, setFinalSubmitting] = useState(false);
     const [submitProgress, setSubmitProgress] = useState('');
     // Background uploads for scored questions. A scored answer advances as
     // soon as the clip is captured; these states drive the non-blocking
@@ -745,7 +746,8 @@ export default function CandidateHRInterview() {
     };
 
     // 7. Question timer countdown (starts immediately when step === 'interview')
-    const timerPaused = step !== 'interview' || micWarning || submittingAnswer || timerSeconds <= 0;
+    const timerPaused =
+        step !== 'interview' || micWarning || submittingAnswer || finalSubmitting || timerSeconds <= 0;
     useEffect(() => {
         if (timerSeconds > 0) {
             timerExpiryTriggeredForRef.current = null;
@@ -770,7 +772,7 @@ export default function CandidateHRInterview() {
                 timerSeconds,
                 currentQuestionIndex,
                 lastTriggeredIndex: timerExpiryTriggeredForRef.current,
-                submittingAnswer,
+                submittingAnswer: submittingAnswer || finalSubmitting,
                 isTransitioning: isTransitioningRef.current,
             })
         ) {
@@ -778,7 +780,7 @@ export default function CandidateHRInterview() {
         }
         timerExpiryTriggeredForRef.current = currentQuestionIndex;
         handleNextQuestionRef.current?.({ fromTimer: true });
-    }, [step, timerSeconds, currentQuestionIndex, submittingAnswer]);
+    }, [step, timerSeconds, currentQuestionIndex, submittingAnswer, finalSubmitting]);
 
     // 7b. Dead-microphone detection: if the mic sits at the noise floor for
     // the first few seconds of an answer, warn the candidate and pause the
@@ -1655,6 +1657,12 @@ export default function CandidateHRInterview() {
             const prevQId = prevQuestion?.id || `q${prevIndex}`;
             const returnIndex = reRecordReturnIndexRef.current;
             const nextIndex = returnIndex ?? prevIndex + 1;
+            const isFinalTransition = nextIndex >= questions.length;
+
+            if (isFinalTransition) {
+                setFinalSubmitting(true);
+                setSubmitProgress('Saving your final answer…');
+            }
 
             const capture = await captureAudioAnswer(prevIndex);
             if (!capture) {
@@ -1688,6 +1696,9 @@ export default function CandidateHRInterview() {
                     ) {
                         scheduleStartAudioRecording();
                     }
+                } else if (isFinalTransition) {
+                    setFinalSubmitting(false);
+                    setSubmitProgress('');
                 }
                 return;
             }
@@ -1699,7 +1710,13 @@ export default function CandidateHRInterview() {
                     // candidate continue while the clip is verified/retried in
                     // the background.
                     const practiceOk = await verifyPracticeCapture(capture);
-                    if (!practiceOk) return;
+                    if (!practiceOk) {
+                        if (isFinalTransition) {
+                            setFinalSubmitting(false);
+                            setSubmitProgress('');
+                        }
+                        return;
+                    }
                 } else {
                     // Optimistic advance: the durable capture queue uploads and
                     // the worker evaluates while the candidate answers the next
@@ -1708,11 +1725,10 @@ export default function CandidateHRInterview() {
                 }
             }
 
-            setTimerSeconds(90);
-
             reRecordReturnIndexRef.current = null;
 
             if (nextIndex < questions.length) {
+                setTimerSeconds(90);
                 setCurrentQuestionIndex(nextIndex);
                 // Return detours and resumes can land on an already saved or
                 // locally queued answer; never start a fresh recording over it.
@@ -1741,25 +1757,27 @@ export default function CandidateHRInterview() {
             return;
         }
 
-        if (!audioAlreadySaved) {
-            const capture = await captureAudioAnswer(currentQuestionIndex);
-            if (!capture) return;
-            if (!capture.saved) {
-                if (capture.isPractice) {
-                    const practiceOk = await verifyPracticeCapture(capture);
-                    if (!practiceOk) return;
-                } else {
-                    startUploader();
-                }
-            }
-        }
-
-        const scoredTotal = questions.filter(
-            (q, index) => !isPracticeQuestion(q, index)
-        ).length;
-        let liveStates = { ...uploadStatesRef.current };
+        setFinalSubmitting(true);
         setSubmittingAnswer(true);
         try {
+            if (!audioAlreadySaved) {
+                setSubmitProgress('Saving your final answer…');
+                const capture = await captureAudioAnswer(currentQuestionIndex);
+                if (!capture) return;
+                if (!capture.saved) {
+                    if (capture.isPractice) {
+                        const practiceOk = await verifyPracticeCapture(capture);
+                        if (!practiceOk) return;
+                    } else {
+                        startUploader();
+                    }
+                }
+            }
+
+            const scoredTotal = questions.filter(
+                (q, index) => !isPracticeQuestion(q, index)
+            ).length;
+            let liveStates = { ...uploadStatesRef.current };
             setSubmitProgress(formatFinalSavingProgress(liveStates, scoredTotal));
 
             // Finish gate: wait until every locally queued clip (scored and
@@ -1844,6 +1862,7 @@ export default function CandidateHRInterview() {
             );
             setProctorActive(true);
         } finally {
+            setFinalSubmitting(false);
             setSubmittingAnswer(false);
             setSubmitProgress('');
         }
@@ -2425,7 +2444,29 @@ export default function CandidateHRInterview() {
                     )}
 
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-                        {/* Left: Question Prompt & Controls */}
+                        {/* Left: Question Prompt & Controls (or Final Submission Status) */}
+                        {finalSubmitting ? (
+                            <div
+                                role="status"
+                                aria-live="polite"
+                                className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 flex flex-col items-center justify-center text-center shadow-sm min-h-[340px]"
+                            >
+                                <div className="relative w-14 h-14 mb-5 flex items-center justify-center">
+                                    <span className="absolute inset-0 rounded-full border-4 border-indigo-100" />
+                                    <span className="absolute inset-0 rounded-full border-4 border-transparent border-t-indigo-600 animate-spin" />
+                                    <span className="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-pulse" />
+                                </div>
+                                <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 mb-3">
+                                    Finalizing Round 3
+                                </span>
+                                <h3 className="text-xl font-bold text-slate-900 mb-2">
+                                    Submitting your interview…
+                                </h3>
+                                <p className="text-sm text-slate-600 max-w-md leading-relaxed m-0">
+                                    {submitProgress || 'Uploading your final recording and finalizing your assessment. Please keep this window open.'}
+                                </p>
+                            </div>
+                        ) : (
                         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 flex flex-col justify-between shadow-sm">
                             <div>
                                 <div className="flex justify-between items-center mb-4">
@@ -2530,7 +2571,7 @@ export default function CandidateHRInterview() {
 
                                 <button
                                     onClick={handleNextQuestion}
-                                    disabled={submittingAnswer}
+                                    disabled={submittingAnswer || finalSubmitting}
                                     className="px-5 py-2.5 rounded-lg text-sm font-semibold bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors shadow-sm"
                                 >
                                     {submittingAnswer
@@ -2543,6 +2584,7 @@ export default function CandidateHRInterview() {
                                 </button>
                             </div>
                         </div>
+                        )}
 
                         {/* Right: Clean Camera Feed during Interview */}
                         <div className="lg:col-span-5 bg-slate-950 rounded-2xl border border-slate-800 p-4 flex flex-col justify-center relative shadow-sm">
