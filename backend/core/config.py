@@ -71,6 +71,14 @@ class Settings(BaseSettings):
     round3_eval_max_attempts: int = 3
     round3_practice_check_timeout_seconds: float = 8.0
 
+    # Round 2 Technical Quiz generation deadlines and outage circuit breaker.
+    round2_llm_timeout_seconds: float = 30.0
+    round2_max_retry_passes: int = 2
+    round2_max_mcq_rewrites: int = 4
+    round2_generation_budget_seconds: float = 210.0
+    round2_breaker_failures: int = 3
+    round2_breaker_cooldown_seconds: float = 300.0
+
     app_env: str = "development"
     # Public base URL of the candidate/recruiter web app. Notification emails
     # link here, so a production deployment must set FRONTEND_URL or every

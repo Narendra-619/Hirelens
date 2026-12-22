@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+    canManualScoreAnswer,
+    canRescoreAnswer,
     classifyPracticeEvaluation,
     describeAnswerUploadError,
     findFirstUnansweredIndex,
@@ -8,6 +10,7 @@ import {
     isFinalAnswer,
     isManualReviewAnswer,
     isManualReviewEvaluation,
+    isManualScoredAnswer,
     isPracticeQuestion,
     isRound3Evaluating,
     loadRound3Interview,
@@ -795,6 +798,24 @@ describe('Round 3 practice verification outcomes', () => {
 });
 
 describe('automatic recording guards', () => {
+    it('treats manual_scored answers as final and editable by HR', () => {
+        const manuallyScored = {
+            question_id: 'q2',
+            evaluation_status: 'manual_scored',
+            scores: { overall: 78 },
+            transcript: '',
+            audio_storage_path: 'att-1/q2.webm',
+        };
+        expect(isManualScoredAnswer(manuallyScored)).toBe(true);
+        expect(isFinalAnswer(manuallyScored)).toBe(true);
+        expect(canManualScoreAnswer(manuallyScored)).toBe(true);
+        expect(canRescoreAnswer(manuallyScored)).toBe(false);
+
+        expect(canManualScoreAnswer(finalScored('q1', 84))).toBe(false);
+        expect(canManualScoreAnswer(finalPractice)).toBe(false);
+        expect(canManualScoreAnswer(manualReview)).toBe(true);
+    });
+
     it('records a fresh question but never overwrites an answered one', () => {
         const answered = new Set(['q0', 'q1']);
         expect(shouldAutoRecordQuestion(QUESTIONS[2], 2, answered)).toBe(true);

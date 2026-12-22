@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { myApplications, fetchJobs, submitApplication, withdrawApplication, deleteApplication } from '../api';
+import { myApplications, fetchJobs, fetchRound2QuizStatus, submitApplication, withdrawApplication, deleteApplication } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import Round3HRReportModal from '../components/Round3HRReportModal';
@@ -17,6 +17,7 @@ import {
     formatDate,
 } from '../components/Shared';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { getRound2CardState } from '../lib/round2Status';
 import { isRound3Evaluating } from '../lib/round3Interview';
 
 const RefreshIcon = ({ spinning = false }) => (
@@ -153,9 +154,59 @@ export default function CandidateDashboard() {
         [applications]
     );
 
-    // Poll faster while the background worker is scoring a submitted HR
-    // interview so the score appears automatically. Recruiter status sync
-    // otherwise stays deliberately slow to keep the page responsive.
+    const pendingRound2Ids = useMemo(
+        () =>
+            applications
+                .filter((app) => {
+                    if (app.decision_status !== 'Shortlisted') return false;
+                    const r2 = (app.rounds || []).find((r) => r.round_number === 2);
+                    const r2Details = r2?.details || {};
+                    const r2Status = r2?.round_status || r2Details?.round_status;
+                    const r2Score = r2?.score ?? r2Details?.score ?? null;
+                    const isCompleted = Boolean(
+                        (r2Status && ['Passed', 'Failed', 'Under Review'].includes(r2Status)) ||
+                        r2?.completed_at ||
+                        r2Details?.completed_at ||
+                        (r2Score !== null && r2Score !== undefined) ||
+                        app.current_stage === 'Interview' ||
+                        app.current_stage === 'Offer'
+                    );
+                    const cardState = getRound2CardState(r2, { isCompleted });
+                    return !isCompleted && (cardState.isGenerating || cardState.isGenerationFailed);
+                })
+                .map((app) => ({
+                    id: app.id,
+                    failed:
+                        (app.rounds || []).find((r) => r.round_number === 2)?.details
+                            ?.generation_status === 'generation_failed',
+                })),
+        [applications]
+    );
+    const hasPendingRound2 = pendingRound2Ids.length > 0;
+    const retriedRound2AtRef = useRef({});
+
+    // Re-trigger server background generation after its 60s cooldown when a
+    // previous attempt failed, so the candidate never needs a manual retry.
+    useEffect(() => {
+        const failedApps = pendingRound2Ids.filter((item) => item.failed);
+        if (failedApps.length === 0) return;
+        const now = Date.now();
+        failedApps.forEach(({ id }) => {
+            const lastChecked = retriedRound2AtRef.current[id] || 0;
+            if (now - lastChecked < 65000) return;
+            retriedRound2AtRef.current[id] = now;
+            fetchRound2QuizStatus(id)
+                .then((res) => {
+                    if (res?.is_ready || res?.generation_status === 'queued' || res?.generation_status === 'generating') {
+                        loadRef.current(true);
+                    }
+                })
+                .catch(() => {});
+        });
+    }, [pendingRound2Ids]);
+
+    // Poll faster while Round 2 questions are generating or the background worker
+    // is scoring a submitted HR interview so updates appear automatically.
     useEffect(() => {
         let lastSync = 0;
         const syncNow = () => {
@@ -166,7 +217,7 @@ export default function CandidateDashboard() {
             loadRef.current(true);
         };
 
-        const interval = setInterval(syncNow, hasEvaluatingRound3 ? 5000 : 25000);
+        const interval = setInterval(syncNow, hasEvaluatingRound3 || hasPendingRound2 ? 5000 : 25000);
         window.addEventListener('focus', syncNow);
         document.addEventListener('visibilitychange', syncNow);
 
@@ -175,7 +226,7 @@ export default function CandidateDashboard() {
             window.removeEventListener('focus', syncNow);
             document.removeEventListener('visibilitychange', syncNow);
         };
-    }, [hasEvaluatingRound3]);
+    }, [hasEvaluatingRound3, hasPendingRound2]);
 
     const stats = useMemo(() => {
         if (!applications.length) {
@@ -427,14 +478,13 @@ export default function CandidateDashboard() {
                             );
                             const r4 = (app.rounds || []).find((r) => r.round_number === 4);
                             const r4Details = r4?.details || {};
-                            const isGenerating = !isR2Completed && (r2?.details?.generation_status === 'generating' || r2?.details?.generation_status === 'queued');
-                            const isRunnerUnavailable = !isR2Completed && r2?.details?.generation_status === 'runner_unavailable';
-                            const isGenerationFailed = !isR2Completed && r2?.details?.generation_status === 'generation_failed';
-                            const isExpired = Boolean(
-                                r2?.details?.expires_at &&
-                                !isR2Completed &&
-                                new Date(r2.details.expires_at) < new Date()
-                            );
+                            const {
+                                isExpired,
+                                isRunnerUnavailable,
+                                isGenerationFailed,
+                                isReady: isR2Ready,
+                                isGenerating,
+                            } = getRound2CardState(r2, { isCompleted: isR2Completed });
                             const canWithdraw =
                                 !['Withdrawn', 'Rejected'].includes(status) &&
                                 app.current_stage !== 'Offer';
@@ -562,24 +612,28 @@ export default function CandidateDashboard() {
                                                         <span className="font-medium text-rose-700">
                                                             Invitation expired (24h window closed)
                                                         </span>
-                                                    ) : isGenerating ? (
-                                                        <span className="font-medium text-slate-500">Generating questions...</span>
                                                     ) : isRunnerUnavailable ? (
                                                         <span className="font-medium text-amber-700">
                                                             Assessment temporarily unavailable. The coding runner is offline; please check back shortly.
                                                         </span>
-                                                    ) : isGenerationFailed ? (
-                                                        <span className="font-medium text-amber-700">
-                                                            Assessment generation needs a retry. Open the assessment to try again.
-                                                        </span>
-                                                    ) : (
+                                                    ) : isR2Ready ? (
                                                         <Link
                                                             className="inline-block rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 active:scale-[0.98]"
                                                             to={`/applications/${app.id}/quiz`}
                                                         >
                                                             Start Round 2 assessment (60m) &rarr;
                                                         </Link>
-                                                    )}
+                                                    ) : isGenerationFailed ? (
+                                                        <span className="inline-flex items-center gap-2 font-medium text-amber-700">
+                                                            <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                                                            Preparing your Round 2 questions in the background… The start button will appear once all questions are ready.
+                                                        </span>
+                                                    ) : isGenerating ? (
+                                                        <span className="inline-flex items-center gap-2 font-medium text-slate-600">
+                                                            <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                                                            Generating Round 2 questions… The start button will appear once all questions are ready.
+                                                        </span>
+                                                    ) : null}
                                                 </div>
                                             </div>
                                         ) : isRejected ? (

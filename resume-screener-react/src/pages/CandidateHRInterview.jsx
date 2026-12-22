@@ -5,12 +5,12 @@ import { ProctorDebugOverlay } from '../proctoring/components/ProctorDebugOverla
 import { CandidateProctorIndicator, CANDIDATE_PROCTORING_CONSENT_TEXT } from '../components/CandidateProctorIndicator';
 import { applicationDetail, submitHRAttempt, startHRAttempt, submitHRAnswer, fetchHRQuestions, fetchAttemptAnswers, verifyAudioCalibration } from '../api';
 import AudioTrackPlayer from '../components/AudioTrackPlayer';
+import { ConfirmModal } from '../components/Modal';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import {
     classifyPracticeEvaluation,
     describeAnswerUploadError,
     isAcceptedAnswerResponse,
-    isManualReviewEvaluation,
     isPracticeQuestion,
     loadRound3Interview,
     resolveRecordedDuration,
@@ -51,7 +51,6 @@ export default function CandidateHRInterview() {
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState('');
     const [submitError, setSubmitError] = useState('');
-    const [submitNotice, setSubmitNotice] = useState('');
     const [answerUploadFailed, setAnswerUploadFailed] = useState(false);
     const [application, setApplication] = useState(null);
     const [attemptId, setAttemptId] = useState(null);
@@ -98,6 +97,8 @@ export default function CandidateHRInterview() {
 
     // Fullscreen exit warning & auto-switch modal
     const [showFullscreenWarning, setShowFullscreenWarning] = useState(false);
+    const [showLeaveModal, setShowLeaveModal] = useState(false);
+    const hasLeftRef = useRef(false);
 
     // Audio recording ref
     const mediaRecorderRef = useRef(null);
@@ -1224,14 +1225,11 @@ export default function CandidateHRInterview() {
                     }
                     if (recordingSaved) {
                         // Provider outage/timeout: the clip is durable and the
-                        // background worker will verify it. The candidate can
-                        // continue instead of waiting or re-recording.
+                        // background worker will verify it silently.
                         dropLocalCapture(currentAttemptId, qId, clientAnswerId);
                         uploadedAnswersRef.current.add(qId);
                         setUploadStates((prev) => markUploadSaved(prev, qId));
-                        setSubmitNotice(
-                            'Your practice recording is saved. Speech verification is temporarily unavailable, so it will be checked in the background — you can continue.'
-                        );
+                        setSubmitError('');
                         resolveUploadWaiters(qId, clientAnswerId, {
                             ok: true,
                             outcome: 'processing',
@@ -1292,11 +1290,6 @@ export default function CandidateHRInterview() {
                     uploadedAnswersRef.current.add(qId);
                     setUploadStates((prev) => markUploadSaved(prev, qId));
                     setAnswerUploadFailed(false);
-                    if (isManualReviewEvaluation(evaluation)) {
-                        setSubmitNotice(
-                            'Your answer was saved, but AI scoring was temporarily unavailable. A recruiter will review this recording.'
-                        );
-                    }
                     resolveUploadWaiters(qId, clientAnswerId, {
                         ok: true,
                         outcome: status || 'completed',
@@ -1489,18 +1482,7 @@ export default function CandidateHRInterview() {
             setSubmitProgress('');
         }
 
-        if (outcome?.timedOut) {
-            setSubmitNotice(
-                'Your practice recording is still being verified in the background. You can continue with the interview.'
-            );
-            return true;
-        }
-        if (outcome?.ok) {
-            if (outcome.outcome === 'processing') {
-                setSubmitNotice(
-                    'Your practice recording was saved and will be verified in the background — you can continue.'
-                );
-            }
+        if (outcome?.timedOut || outcome?.ok) {
             return true;
         }
 
@@ -1528,7 +1510,6 @@ export default function CandidateHRInterview() {
         }
         delete uploadRetryCountRef.current[capture.clientAnswerId];
         setSubmitError('');
-        setSubmitNotice('');
         setUploadStates((prev) => markUploadPending(prev, qId));
         wakeUploader(true);
         startUploader();
@@ -1563,7 +1544,6 @@ export default function CandidateHRInterview() {
         setCurrentQuestionIndex(index);
         setTimerSeconds(90);
         setSubmitError('');
-        setSubmitNotice('');
         setAnswerUploadFailed(false);
         setSubmitProgress('');
         audioChunksRef.current = [];
@@ -1602,7 +1582,6 @@ export default function CandidateHRInterview() {
         setIsRecording(false);
         setAnswerUploadFailed(false);
         setSubmitError('');
-        setSubmitNotice('');
         setTimerSeconds(90);
         void startAudioRecording();
     };
@@ -1614,7 +1593,6 @@ export default function CandidateHRInterview() {
             return;
         }
         setSubmitError('');
-        setSubmitNotice('');
         setAnswerUploadFailed(false);
         setStep('interview');
         stepRef.current = 'interview';
@@ -1886,25 +1864,135 @@ export default function CandidateHRInterview() {
         };
     }, []);
 
-    // A pending upload or final submit must survive an accidental tab close.
+    const handleLeaveEarly = async () => {
+        if (!attemptId || finalSubmitting) return;
+        setShowLeaveModal(false);
+        setFinalSubmitting(true);
+        setSubmittingAnswer(true);
+        setSubmitError('');
+        setSubmitProgress('Saving your answered questions and finalizing…');
+
+        // Stop any live recording cleanly without capturing an unsubmitted partial answer.
+        cancelScheduledRecording();
+        recordingSessionRef.current += 1;
+        try {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                mediaRecorderRef.current.onstop = null;
+                mediaRecorderRef.current.stop();
+            }
+        } catch {
+            /* recorder already stopped */
+        }
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+        recordedDurationRef.current = null;
+        setIsRecording(false);
+
+        try {
+            // Drain any previously answered clips already queued for upload (up to 20s).
+            if (Object.keys(pendingUploadsRef.current).length > 0 && !uploaderHaltedRef.current) {
+                startUploader();
+                await Promise.race([
+                    new Promise((resolve) => {
+                        const waitLoop = () => {
+                            if (
+                                Object.keys(pendingUploadsRef.current).length === 0 ||
+                                uploaderHaltedRef.current
+                            ) {
+                                resolve();
+                                return;
+                            }
+                            queueWaitersRef.current.add(waitLoop);
+                        };
+                        waitLoop();
+                    }),
+                    new Promise((resolve) => setTimeout(resolve, 20000)),
+                ]);
+            }
+
+            setProctorActive(false);
+            try {
+                await flushEvents({ timeoutMs: 5000 });
+            } catch {
+                // Best-effort flush must never block finalizing exit.
+            }
+
+            setSubmitProgress('Finalizing attempt (unanswered questions marked 0)…');
+            const result = await submitHRAttempt(attemptId, {
+                precheck_data: {
+                    camera_ok: true,
+                    mic_quality: 'Good',
+                    mic_volume_pct: micVolume,
+                    noise_level: 'Low Ambient',
+                },
+                consent_at: consentTimestamp || new Date().toISOString(),
+                consent_version: '1.0',
+                leave_early: true,
+                exit_reason: 'candidate_left_round',
+            });
+            if (result?.status !== 'completed' && result?.status !== 'processing') {
+                throw new Error('Could not finalize your interview exit. Please try again.');
+            }
+            hasLeftRef.current = true;
+            try {
+                await captureQueue.clearAttempt(attemptId);
+            } catch {
+                /* best effort cleanup */
+            }
+            if (document.fullscreenElement && document.exitFullscreen) {
+                document.exitFullscreen().catch(() => {});
+            }
+            navigate('/dashboard', { replace: true });
+        } catch (leaveErr) {
+            setSubmitError(
+                leaveErr?.message ||
+                    'Could not finalize your interview exit. Please check your connection and try again.'
+            );
+            setProctorActive(true);
+        } finally {
+            setFinalSubmitting(false);
+            setSubmittingAnswer(false);
+            setSubmitProgress('');
+        }
+    };
+
+    // Once inside the live HR interview, warn on tab close/reload and intercept Back button.
     useEffect(() => {
+        const isActiveInterview = step === 'interview' && !hasLeftRef.current;
+
         const handleBeforeUnload = (event) => {
-            if (
-                !shouldWarnBeforeUnload({
+            const shouldWarn =
+                (isActiveInterview && !finalSubmitting) ||
+                shouldWarnBeforeUnload({
                     states: uploadStates,
                     submitting: submittingAnswer,
                     hasQueuedCaptures:
                         Object.keys(pendingUploadsRef.current).length > 0,
-                })
-            ) {
-                return;
-            }
+                });
+            if (!shouldWarn) return;
             event.preventDefault();
             event.returnValue = '';
         };
         window.addEventListener('beforeunload', handleBeforeUnload);
-        return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-    }, [uploadStates, submittingAnswer]);
+
+        let handlePopState = null;
+        if (isActiveInterview) {
+            window.history.pushState({ round3Lock: true }, '', window.location.href);
+            handlePopState = () => {
+                if (hasLeftRef.current || finalSubmitting) return;
+                window.history.pushState({ round3Lock: true }, '', window.location.href);
+                setShowLeaveModal(true);
+            };
+            window.addEventListener('popstate', handlePopState);
+        }
+
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+            if (handlePopState) {
+                window.removeEventListener('popstate', handlePopState);
+            }
+        };
+    }, [step, finalSubmitting, uploadStates, submittingAnswer]);
 
     if (loading) {
         return (
@@ -1955,12 +2043,28 @@ export default function CandidateHRInterview() {
 
     return (
         <div className="max-w-5xl mx-auto px-4 py-8">
-            <Link
-                to="/dashboard"
-                className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-slate-900 mb-6 transition-colors"
-            >
-                &larr; Candidate Dashboard
-            </Link>
+            {step === 'interview' ? (
+                <div className="flex items-center justify-between gap-4 mb-6">
+                    <button
+                        type="button"
+                        onClick={() => setShowLeaveModal(true)}
+                        disabled={finalSubmitting}
+                        className="inline-flex items-center gap-2 text-sm font-medium text-rose-700 hover:text-rose-900 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                        &larr; Leave interview
+                    </button>
+                    <span className="text-xs text-slate-500">
+                        You cannot rejoin once you leave; unanswered questions score 0.
+                    </span>
+                </div>
+            ) : (
+                <Link
+                    to="/dashboard"
+                    className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-slate-900 mb-6 transition-colors"
+                >
+                    &larr; Candidate Dashboard
+                </Link>
+            )}
 
             {/* PRECHECK STEP */}
             {step === 'precheck' && (
@@ -2273,6 +2377,9 @@ export default function CandidateHRInterview() {
 
                     {/* Start Button */}
                     <div className="flex flex-col items-end gap-1.5 border-t border-slate-100 pt-5">
+                        <p className="text-xs text-slate-500 text-right mb-1">
+                            Once you enter the interview, you cannot leave and rejoin. Leaving early submits answered questions and assigns 0 marks to unanswered questions.
+                        </p>
                         <button
                             onClick={handleStartInterview}
                             disabled={!consentGiven || !voiceVerified || !mediaStream || Boolean(permissionError)}
@@ -2292,15 +2399,6 @@ export default function CandidateHRInterview() {
             {/* LIVE INTERVIEW QUESTIONS STEP */}
             {step === 'interview' && (
                 <>
-                    {submitNotice && (
-                        <div
-                            role="status"
-                            className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm mb-4"
-                        >
-                            {submitNotice}
-                        </div>
-                    )}
-
                     {submitError && (
                         <div
                             role="alert"
@@ -2609,6 +2707,31 @@ export default function CandidateHRInterview() {
                     </div>
                 </>
             )}
+
+            {/* Leave & Finalize Confirmation Modal */}
+            <ConfirmModal
+                isOpen={showLeaveModal}
+                onClose={() => setShowLeaveModal(false)}
+                onConfirm={handleLeaveEarly}
+                title="Leave the HR interview?"
+                subtitle="You cannot join again once you leave"
+                confirmText={finalSubmitting ? 'Finalizing...' : 'Leave & finalize attempt'}
+                cancelText="Stay in interview"
+                tone="danger"
+                busy={finalSubmitting}
+            >
+                <div className="flex flex-col gap-3">
+                    <div className="rounded-[10px] border border-rose-200 bg-rose-50 p-3.5 text-xs leading-relaxed text-rose-900">
+                        <strong className="font-semibold">If you leave now, you cannot join this interview again.</strong>{' '}
+                        Your attempt will end immediately — you will be graded only on the questions you have already answered, and all unanswered questions will receive 0 marks.
+                    </div>
+                    {uploadSummary.pending > 0 && (
+                        <p className="text-xs leading-relaxed text-slate-600">
+                            {uploadSummary.pending} recorded answer{uploadSummary.pending === 1 ? '' : 's'} still uploading will finish saving before exit.
+                        </p>
+                    )}
+                </div>
+            </ConfirmModal>
 
         </div>
     );

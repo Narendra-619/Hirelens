@@ -23,6 +23,8 @@ import json
 import logging
 import random
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
@@ -44,7 +46,7 @@ from backend.services.code_runner import (
     execute_code_submission,
     run_reference_solution,
 )
-from backend.utils.llm_client import call_llm
+from backend.utils.llm_client import LLMExecutionError, _is_transient_error, call_llm
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,124 @@ class AssessmentGenerationError(RuntimeError):
 
 # In-memory fallback tracking for audit and measuring fallback rates
 _FALLBACK_RECORDS: List[Dict[str, Any]] = []
+
+# Thread-safe process-wide Round 2 Gemini outage circuit breaker.
+# Opens after consecutive transport/503/429/timeout failures so subsequent
+# candidates fail fast to the pre-audited randomized static bank instead of
+# waiting multiple minutes per attempt.
+_ROUND2_BREAKER_LOCK = threading.Lock()
+_ROUND2_BREAKER_STATE: Dict[str, Any] = {
+    "consecutive_failures": 0,
+    "opened_until": 0.0,
+    "last_reason": "",
+}
+_ROUND2_THREAD_CTX = threading.local()
+
+
+def _is_round2_outage_error(exc: Exception) -> bool:
+    return isinstance(exc, LLMExecutionError) or _is_transient_error(exc)
+
+
+def reset_round2_llm_breaker() -> None:
+    """Resets the Round 2 LLM circuit breaker (primarily for tests)."""
+    with _ROUND2_BREAKER_LOCK:
+        _ROUND2_BREAKER_STATE["consecutive_failures"] = 0
+        _ROUND2_BREAKER_STATE["opened_until"] = 0.0
+        _ROUND2_BREAKER_STATE["last_reason"] = ""
+
+
+def is_round2_llm_breaker_open() -> bool:
+    """True when the Round 2 Gemini breaker is open inside its cooldown window."""
+    now = time.monotonic()
+    with _ROUND2_BREAKER_LOCK:
+        opened_until = float(_ROUND2_BREAKER_STATE.get("opened_until") or 0.0)
+        if opened_until <= 0.0:
+            return False
+        if now < opened_until:
+            return True
+        # Cooldown elapsed cleanly: transition back to closed/half-open probe.
+        _ROUND2_BREAKER_STATE["opened_until"] = 0.0
+        _ROUND2_BREAKER_STATE["consecutive_failures"] = 0
+        return False
+
+
+def get_round2_llm_breaker_status() -> Dict[str, Any]:
+    now = time.monotonic()
+    with _ROUND2_BREAKER_LOCK:
+        opened_until = float(_ROUND2_BREAKER_STATE.get("opened_until") or 0.0)
+        is_open = opened_until > now
+        return {
+            "open": is_open,
+            "consecutive_failures": int(_ROUND2_BREAKER_STATE.get("consecutive_failures") or 0),
+            "remaining_seconds": round(max(0.0, opened_until - now), 1) if is_open else 0.0,
+            "last_reason": str(_ROUND2_BREAKER_STATE.get("last_reason") or ""),
+        }
+
+
+def record_round2_llm_success() -> None:
+    with _ROUND2_BREAKER_LOCK:
+        _ROUND2_BREAKER_STATE["consecutive_failures"] = 0
+        _ROUND2_BREAKER_STATE["opened_until"] = 0.0
+        _ROUND2_BREAKER_STATE["last_reason"] = ""
+
+
+def record_round2_llm_failure(reason: str = "") -> bool:
+    """Records a Round 2 Gemini outage failure and opens the breaker past threshold."""
+    settings = get_settings()
+    threshold = max(1, int(getattr(settings, "round2_breaker_failures", 3) or 3))
+    cooldown = max(5.0, float(getattr(settings, "round2_breaker_cooldown_seconds", 300.0) or 300.0))
+    now = time.monotonic()
+    with _ROUND2_BREAKER_LOCK:
+        failures = int(_ROUND2_BREAKER_STATE.get("consecutive_failures") or 0) + 1
+        _ROUND2_BREAKER_STATE["consecutive_failures"] = failures
+        _ROUND2_BREAKER_STATE["last_reason"] = str(reason or "")[:300]
+        if failures >= threshold:
+            _ROUND2_BREAKER_STATE["opened_until"] = now + cooldown
+            logger.warning(
+                "[ROUND2-BREAKER] Opening Round 2 Gemini circuit breaker for %.0fs after %d consecutive outage failures (%s)",
+                cooldown,
+                failures,
+                _ROUND2_BREAKER_STATE["last_reason"],
+            )
+            return True
+        return False
+
+
+def _set_round2_deadline(deadline: Optional[float]) -> Optional[float]:
+    prev = getattr(_ROUND2_THREAD_CTX, "deadline", None)
+    _ROUND2_THREAD_CTX.deadline = deadline
+    return prev
+
+
+def _get_round2_deadline() -> Optional[float]:
+    return getattr(_ROUND2_THREAD_CTX, "deadline", None)
+
+
+def _round2_call_budget(default_timeout: float = 30.0) -> Tuple[float, int]:
+    """Returns (per_call_timeout_seconds, max_retry_passes) bounded by active budget."""
+    settings = get_settings()
+    configured = float(getattr(settings, "round2_llm_timeout_seconds", default_timeout) or default_timeout)
+    retry_passes = max(1, int(getattr(settings, "round2_max_retry_passes", 2) or 2))
+    deadline = _get_round2_deadline()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 2.0:
+            raise LLMExecutionError("Round 2 generation time budget exhausted")
+        configured = max(5.0, min(configured, remaining))
+    return configured, retry_passes
+
+
+def _submit_with_deadline(executor: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any):
+    deadline = _get_round2_deadline()
+
+    def _runner():
+        prev = _set_round2_deadline(deadline)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _set_round2_deadline(prev)
+
+    return executor.submit(_runner)
 
 
 # --------------------------------------------------------------------------
@@ -2529,6 +2649,9 @@ RULES FOR OPTIONS & PSYCHOMETRIC INTEGRITY:
 Return ONLY valid JSON matching McqBatchGenerationOutput."""
 
     try:
+        if is_round2_llm_breaker_open():
+            raise LLMExecutionError("Round 2 Gemini circuit breaker open")
+        timeout_sec, retry_passes = _round2_call_budget(30.0)
         result = call_llm(
             prompt=prompt,
             response_model=McqBatchGenerationOutput,
@@ -2538,15 +2661,19 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
             temperature=0.7,
             purpose="round2_mcq_generation",
             prompt_version=ROUND2_PROMPT_VERSION,
-            timeout=90.0,
+            timeout=timeout_sec,
             api_key=api_key,
+            max_retry_passes=retry_passes,
         )
+        record_round2_llm_success()
         parsed = result.to_dict()
         if meta_out is not None:
             meta_out["model_used"] = getattr(result, "model_used", "") or ""
             meta_out["latency_ms"] = getattr(result, "latency_ms", 0)
         return parsed.get("mcqs")
     except Exception as exc:
+        if _is_round2_outage_error(exc):
+            record_round2_llm_failure(f"round2_mcq_generation: {exc}")
         record_fallback(application_id, role_title, "mcq", "all_mcqs", f"Call 1 MCQ generation failed: {exc}")
         return None
 
@@ -2575,16 +2702,26 @@ Questions:
 
 Return ONLY valid JSON matching McqValidationOutput."""
 
-    result = call_llm(
-        prompt=prompt,
-        response_model=McqValidationOutput,
-        models=models,
-        temperature=0.0,
-        purpose="round2_mcq_validation",
-        prompt_version=ROUND2_PROMPT_VERSION,
-        timeout=60.0,
-        api_key=api_key,
-    )
+    if is_round2_llm_breaker_open():
+        raise LLMExecutionError("Round 2 Gemini circuit breaker open")
+    timeout_sec, retry_passes = _round2_call_budget(30.0)
+    try:
+        result = call_llm(
+            prompt=prompt,
+            response_model=McqValidationOutput,
+            models=models,
+            temperature=0.0,
+            purpose="round2_mcq_validation",
+            prompt_version=ROUND2_PROMPT_VERSION,
+            timeout=timeout_sec,
+            api_key=api_key,
+            max_retry_passes=retry_passes,
+        )
+        record_round2_llm_success()
+    except Exception as exc:
+        if _is_round2_outage_error(exc):
+            record_round2_llm_failure(f"round2_mcq_validation: {exc}")
+        raise
     parsed = result.to_dict()
     answers = parsed.get("answers") or []
     return {
@@ -2618,7 +2755,9 @@ def _validate_mcqs_call(
     # Retry even when the first call returned nothing at all.  The old
     # ``len(missing) < len(mcqs)`` guard skipped the retry on a total failure,
     # sending every question straight to the bank after one transient error.
-    if missing:
+    deadline = _get_round2_deadline()
+    within_budget = deadline is None or (deadline - time.monotonic()) > 2.0
+    if missing and not is_round2_llm_breaker_open() and within_budget:
         try:
             answers.update(_answer_mcqs_once(missing, models, api_key))
         except Exception as exc:
@@ -2753,16 +2892,26 @@ Questions:
 
 Return ONLY valid JSON matching McqReviewOutput."""
 
-    result = call_llm(
-        prompt=prompt,
-        response_model=McqReviewOutput,
-        models=models,
-        temperature=0.0,
-        purpose="round2_mcq_content_review",
-        prompt_version=ROUND2_PROMPT_VERSION,
-        timeout=90.0,
-        api_key=api_key,
-    )
+    if is_round2_llm_breaker_open():
+        raise LLMExecutionError("Round 2 Gemini circuit breaker open")
+    timeout_sec, retry_passes = _round2_call_budget(30.0)
+    try:
+        result = call_llm(
+            prompt=prompt,
+            response_model=McqReviewOutput,
+            models=models,
+            temperature=0.0,
+            purpose="round2_mcq_content_review",
+            prompt_version=ROUND2_PROMPT_VERSION,
+            timeout=timeout_sec,
+            api_key=api_key,
+            max_retry_passes=retry_passes,
+        )
+        record_round2_llm_success()
+    except Exception as exc:
+        if _is_round2_outage_error(exc):
+            record_round2_llm_failure(f"round2_mcq_content_review: {exc}")
+        raise
     if meta_out is not None:
         meta_out["model_used"] = getattr(result, "model_used", "") or ""
     parsed = result.to_dict()
@@ -2813,7 +2962,9 @@ def _review_mcqs_call(
     missing = [q for q in mcqs if str(q.get("id")) not in reviews]
     # Retry even when the whole call failed, not only a partial response: one
     # transient failure used to send every question straight to the bank.
-    if missing:
+    deadline = _get_round2_deadline()
+    within_budget = deadline is None or (deadline - time.monotonic()) > 2.0
+    if missing and not is_round2_llm_breaker_open() and within_budget:
         try:
             reviews.update(
                 _review_mcqs_once(
@@ -2855,16 +3006,41 @@ def _regenerate_mcq_slots_call(
         return []
 
     specs = []
+    has_hard_slot = False
+    attempt_number = 1
     for spec in rejected_specs:
+        diff = str(spec.get("difficulty") or "").strip().lower()
+        if diff == "hard":
+            has_hard_slot = True
+        try:
+            attempt_number = max(attempt_number, int(spec.get("attempt_number") or 1))
+        except (TypeError, ValueError):
+            pass
+        prev_q = str(spec.get("previous_question") or "").strip()
+        prev_line = (
+            f"Previously rejected question (discard this scenario; do NOT rephrase it):\n  {prev_q[:280]}\n"
+            if prev_q
+            else ""
+        )
         specs.append(
             f"Slot: {spec.get('slot')}\n"
             f"Required difficulty: {spec.get('difficulty')}\n"
             f"Assigned sub-topic: {spec.get('topic')}\n"
+            f"{prev_line}"
             f"Rejection reasons:\n"
             + "\n".join(f"  - {reason}" for reason in (spec.get("issues") or []))
             + "\n"
         )
     skills_str = ", ".join(skills_required) if skills_required else "General engineering"
+    hard_guidance = (
+        "\nHARD SLOT REQUIREMENT:\n"
+        "- A generic 'how/what/why does X work' configuration question will be downgraded to MEDIUM and rejected.\n"
+        "- Every HARD stem MUST present concrete diagnostic evidence (for example: an error/log line, exit code, "
+        "command/`terraform plan`/YAML/SQL snippet, or conflicting metric readout) OR force a multi-constraint "
+        "production failure trade-off where only one option resolves the root cause.\n"
+        if has_hard_slot
+        else ""
+    )
 
     prompt = f"""You are repairing multiple-choice questions that failed an independent quality review for a {role_title} assessment.
 
@@ -2872,14 +3048,14 @@ Rewrite ONLY the rejected slots below. For each slot:
 - Keep the SAME id and the SAME difficulty. The difficulty tag is a contract.
 - Fix every rejection reason listed for that slot. Do not merely reword the old question.
 - EASY = one fact/command/default/definition. MEDIUM = apply one rule to a scenario.
-  HARD = diagnose a cause from evidence or weigh a real trade-off; not single-fact recall.
+  HARD = diagnose a root cause from evidence (log, CLI/plan output, manifest, metric, or code snippet) or weigh a real failure trade-off; not single-rule recall.
 - Use exactly 4 distinct concrete technical options. No "all/none/both of the above".
 - Make sure the stem, every option, the key and the explanation describe the same
   resource, metric, command, version and unit. If the stem names a signal, the query
   must actually measure that signal.
 - Set correct_index to the genuinely correct option.
 - Explain why the key is correct and why the closest distractor is wrong.
-
+{hard_guidance}
 Role description:
 {role_description[:1200]}
 Required skills: {skills_str}
@@ -2889,17 +3065,24 @@ Rejected slots:
 
 Return ONLY valid JSON matching McqBatchGenerationOutput."""
 
+    rewrite_temp = 0.4 if attempt_number <= 1 else 0.6
+
     try:
+        if is_round2_llm_breaker_open():
+            raise LLMExecutionError("Round 2 Gemini circuit breaker open")
+        timeout_sec, retry_passes = _round2_call_budget(30.0)
         result = call_llm(
             prompt=prompt,
             response_model=McqBatchGenerationOutput,
             models=models,
-            temperature=0.4,
+            temperature=rewrite_temp,
             purpose="round2_mcq_rewrite",
             prompt_version=ROUND2_PROMPT_VERSION,
-            timeout=90.0,
+            timeout=timeout_sec,
             api_key=api_key,
+            max_retry_passes=retry_passes,
         )
+        record_round2_llm_success()
         parsed = result.to_dict()
         if meta_out is not None:
             meta_out["model_used"] = getattr(result, "model_used", "") or ""
@@ -2922,6 +3105,8 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
                 )
         return valid_items
     except Exception as exc:
+        if _is_round2_outage_error(exc):
+            record_round2_llm_failure(f"round2_mcq_rewrite: {exc}")
         logger.warning("MCQ rewrite pass failed: %s", exc)
         return None
 
@@ -3122,6 +3307,103 @@ _PATTERN_MARKERS = {
 }
 
 
+def _evaluate_preaudited_bank_candidates(
+    mcqs: List[Dict[str, Any]],
+    requested_tiers: Dict[str, str],
+    evidence_out: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deterministically verifies static-bank MCQs with zero LLM calls.
+
+    Bank questions are curated and audited in code. When Gemini is unavailable
+    or a slot falls back to the bank, running blind/review LLM checks against
+    the bank would defeat outage resilience and prolong candidate stalls. We
+    still fail closed on tier mismatches or any deterministic quality error
+    and never promote a medium item to hard.
+    """
+    accepted: List[Dict[str, Any]] = []
+    rejections: List[Dict[str, Any]] = []
+
+    for mcq in mcqs:
+        q_id = str(mcq.get("id") or "")
+        tier = str(requested_tiers.get(q_id) or "").strip().lower()
+        item_tier = _normalize_difficulty_label(mcq.get("difficulty"))
+        issues: List[str] = []
+
+        if not q_id:
+            issues.append("Bank question has no id (fail-closed)")
+        if tier not in {"easy", "medium", "hard"}:
+            issues.append(f"No requested difficulty tier for slot '{q_id or '?'}'")
+        elif item_tier != tier:
+            issues.append(
+                f"Bank question difficulty '{item_tier}' does not match slot tier '{tier}'"
+            )
+        if q_id and not issues:
+            issues.extend(validate_mcq_quality(mcq, tier))
+
+        author_key = mcq.get("correct_index")
+        review_evidence = {
+            "verdict": "accept" if not issues else "reject",
+            "issue_type": "none" if not issues else "deterministic",
+            "difficulty_vote": item_tier or tier,
+            "minimum_experience_years": 2.0,
+            "confidence": 1.0 if not issues else 0.0,
+            "reason": (
+                "Pre-audited static bank item verified deterministically without Gemini."
+                if not issues
+                else "; ".join(issues[:3])
+            ),
+        }
+        if evidence_out is not None:
+            evidence_out.append(
+                {
+                    "pass": "bank",
+                    "slot": q_id,
+                    "tier": tier,
+                    "stage": "preaudited_bank",
+                    "preaudited_bank": True,
+                    "deterministic_issues": [str(i)[:300] for i in issues[:5]],
+                    "author_key": author_key,
+                    "blind_answer": None,
+                    "blind_match": None,
+                    "review": review_evidence,
+                    "issues": [str(i)[:300] for i in issues[:5]],
+                    "accepted": not issues,
+                }
+            )
+        if issues:
+            rejections.append(
+                {
+                    "slot": q_id,
+                    "stage": "preaudited_bank",
+                    "issues": issues,
+                    "issue_type": "deterministic",
+                    "difficulty_vote": item_tier,
+                    "minimum_experience_years": None,
+                    "confidence": 0.0,
+                    "reason": "; ".join(issues[:3]),
+                }
+            )
+        else:
+            accepted.append(mcq)
+
+    return accepted, rejections
+
+
+def _escalated_rewrite_models(
+    unique_models: List[str],
+    review_models: Optional[List[str]] = None,
+) -> List[str]:
+    """Prioritizes non-lite models first when earlier rewrite attempts stayed rejected."""
+    combined: List[str] = []
+    for name in [*(unique_models or []), *(review_models or [])]:
+        clean = str(name or "").strip()
+        if clean and clean not in combined:
+            combined.append(clean)
+    stronger = [m for m in combined if "lite" not in m.lower()]
+    lighter = [m for m in combined if "lite" in m.lower()]
+    return stronger + lighter or combined
+
+
 def _select_medium_pattern(
     prior_questions: Optional[List[str]],
     variation_seed: str,
@@ -3271,6 +3553,9 @@ For each challenge, provide:
 Return ONLY valid JSON matching CodingBatchGenerationOutput."""
 
     try:
+        if is_round2_llm_breaker_open():
+            raise LLMExecutionError("Round 2 Gemini circuit breaker open")
+        timeout_sec, retry_passes = _round2_call_budget(30.0)
         result = call_llm(
             prompt=prompt,
             response_model=CodingBatchGenerationOutput,
@@ -3278,15 +3563,19 @@ Return ONLY valid JSON matching CodingBatchGenerationOutput."""
             temperature=0.7,
             purpose="round2_coding_generation",
             prompt_version=ROUND2_PROMPT_VERSION,
-            timeout=90.0,
+            timeout=timeout_sec,
             api_key=api_key,
+            max_retry_passes=retry_passes,
         )
+        record_round2_llm_success()
         parsed = result.to_dict()
         if meta_out is not None:
             meta_out["model_used"] = getattr(result, "model_used", "") or ""
             meta_out["latency_ms"] = getattr(result, "latency_ms", 0)
         return parsed.get("problems")
     except Exception as exc:
+        if _is_round2_outage_error(exc):
+            record_round2_llm_failure(f"round2_coding_generation: {exc}")
         record_fallback(application_id, role_title, "coding", "all_coding", f"Call 2 Coding generation failed: {exc}")
         return None
 
@@ -3318,41 +3607,110 @@ def generate_dynamic_assessment_parallel(
     seed_int = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:8], 16)
     rng = random.Random(seed_int)
 
-    # 1. Run Call 1 and Call 2 in parallel
+    budget_seconds = max(
+        15.0,
+        float(getattr(settings, "round2_generation_budget_seconds", 210.0) or 210.0),
+    )
+    budget_deadline = time.monotonic() + budget_seconds
+
+    # 1. Run Call 1 and Call 2 in parallel unless the Gemini circuit breaker
+    # is already open (serve pre-audited static bank immediately with 0 LLM wait).
     raw_mcqs: Optional[List[Dict[str, Any]]] = None
     raw_coding: Optional[List[Dict[str, Any]]] = None
     mcq_meta: Dict[str, Any] = {}
     coding_meta: Dict[str, Any] = {}
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        mcq_future = executor.submit(
-            _generate_mcqs_call,
-            role_title,
-            role_description,
-            skills_required,
-            subtopics,
-            application_id,
-            unique_models,
-            api_key,
-            meta_out=mcq_meta,
-            variation_seed=variation_token,
-            prior_questions=prior_question_stems,
+    prev_deadline = _set_round2_deadline(budget_deadline)
+    try:
+        return _generate_dynamic_assessment_with_budget(
+            role_title=role_title,
+            role_description=role_description,
+            skills_required=skills_required,
+            application_id=application_id,
+            blueprint=blueprint,
+            fallback_mcq_provider=fallback_mcq_provider,
+            fallback_coding_provider=fallback_coding_provider,
+            prior_question_stems=prior_question_stems,
+            settings=settings,
+            api_key=api_key,
+            unique_models=unique_models,
+            seed_str=seed_str,
+            variation_token=variation_token,
+            subtopics=subtopics,
+            rng=rng,
+            budget_deadline=budget_deadline,
+            raw_mcqs=raw_mcqs,
+            raw_coding=raw_coding,
+            mcq_meta=mcq_meta,
+            coding_meta=coding_meta,
         )
-        coding_future = executor.submit(
-            _generate_coding_call,
-            role_title,
-            role_description,
-            skills_required,
-            subtopics,
+    finally:
+        _set_round2_deadline(prev_deadline)
+
+
+def _generate_dynamic_assessment_with_budget(
+    *,
+    role_title: str,
+    role_description: str,
+    skills_required: List[str],
+    application_id: str,
+    blueprint: Dict[str, Any],
+    fallback_mcq_provider: Any,
+    fallback_coding_provider: Any,
+    prior_question_stems: Optional[List[str]],
+    settings: Any,
+    api_key: Optional[str],
+    unique_models: List[str],
+    seed_str: str,
+    variation_token: str,
+    subtopics: Dict[str, Any],
+    rng: random.Random,
+    budget_deadline: float,
+    raw_mcqs: Optional[List[Dict[str, Any]]],
+    raw_coding: Optional[List[Dict[str, Any]]],
+    mcq_meta: Dict[str, Any],
+    coding_meta: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    if is_round2_llm_breaker_open():
+        record_fallback(
             application_id,
-            unique_models,
-            api_key,
-            meta_out=coding_meta,
-            variation_seed=variation_token,
-            prior_questions=prior_question_stems,
+            role_title,
+            "full",
+            "breaker_open",
+            "Round 2 Gemini circuit breaker open; serving pre-audited static bank immediately",
         )
-        raw_mcqs = mcq_future.result()
-        raw_coding = coding_future.result()
+    else:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            mcq_future = _submit_with_deadline(
+                executor,
+                _generate_mcqs_call,
+                role_title,
+                role_description,
+                skills_required,
+                subtopics,
+                application_id,
+                unique_models,
+                api_key,
+                meta_out=mcq_meta,
+                variation_seed=variation_token,
+                prior_questions=prior_question_stems,
+            )
+            coding_future = _submit_with_deadline(
+                executor,
+                _generate_coding_call,
+                role_title,
+                role_description,
+                skills_required,
+                subtopics,
+                application_id,
+                unique_models,
+                api_key,
+                meta_out=coding_meta,
+                variation_seed=variation_token,
+                prior_questions=prior_question_stems,
+            )
+            raw_mcqs = mcq_future.result()
+            raw_coding = coding_future.result()
 
     # Models routinely return "Easy"/"Medium"/"Hard".  Normalize before any
     # tier filtering so a successful call is never silently discarded.
@@ -3434,9 +3792,10 @@ def generate_dynamic_assessment_parallel(
     accepted_by_slot: Dict[int, Dict[str, Any]] = {}
     rejections: List[Dict[str, Any]] = []
 
-    if candidates:
+    if candidates and not is_round2_llm_breaker_open() and time.monotonic() < budget_deadline:
         with ThreadPoolExecutor(max_workers=2) as executor:
-            blind_future = executor.submit(
+            blind_future = _submit_with_deadline(
+                executor,
                 _validate_mcqs_call,
                 candidates,
                 role_title,
@@ -3444,7 +3803,8 @@ def generate_dynamic_assessment_parallel(
                 unique_models,
                 api_key,
             )
-            review_future = executor.submit(
+            review_future = _submit_with_deadline(
+                executor,
                 _review_mcqs_call,
                 candidates,
                 role_title,
@@ -3478,11 +3838,29 @@ def generate_dynamic_assessment_parallel(
             except ValueError:
                 continue
 
-        # Repair rejected slots once with the reviewer's feedback. One bad
-        # question should not force the whole package onto the static bank.
-        if rejections:
+        # Repair rejected slots up to round2_max_mcq_rewrites passes (default 4),
+        # passing the previous rejected stem and concrete evidence guidance for hard slots,
+        # and escalating to non-lite models on pass 2+ while honoring the budget.
+        max_rewrites = max(1, int(getattr(settings, "round2_max_mcq_rewrites", 4) or 4))
+        last_question_by_slot: Dict[str, str] = {
+            str(q.get("id") or ""): str(q.get("question") or "")
+            for q in candidates
+            if str(q.get("id") or "")
+        }
+        escalated_models = _escalated_rewrite_models(unique_models, review_models)
+        for rewrite_attempt in range(1, max_rewrites + 1):
+            remaining_budget = budget_deadline - time.monotonic()
+            min_required = 0.0 if rewrite_attempt == 1 else 20.0
+            if (
+                not rejections
+                or is_round2_llm_breaker_open()
+                or remaining_budget <= min_required
+            ):
+                break
+
+            active_rejections = list(rejections)
             rewrite_specs: List[Dict[str, Any]] = []
-            for rejection in rejections:
+            for rejection in active_rejections:
                 slot_id = str(rejection.get("slot") or "")
                 if not slot_id.startswith("q_"):
                     continue
@@ -3491,28 +3869,37 @@ def generate_dynamic_assessment_parallel(
                 except ValueError:
                     continue
                 issues = rejection.get("issues") or []
-                record_fallback(
-                    application_id,
-                    role_title,
-                    "mcq",
-                    slot_id,
-                    "Content gate rejected: " + "; ".join(str(issue) for issue in issues),
-                )
+                if rewrite_attempt == 1:
+                    record_fallback(
+                        application_id,
+                        role_title,
+                        "mcq",
+                        slot_id,
+                        "Content gate rejected: " + "; ".join(str(issue) for issue in issues),
+                    )
                 rewrite_specs.append(
                     {
                         "slot": slot_id,
                         "difficulty": requested_tiers.get(slot_id, "medium"),
                         "topic": _slot_subtopic(subtopics, slot_index),
+                        "previous_question": last_question_by_slot.get(slot_id, ""),
+                        "attempt_number": rewrite_attempt,
                         "issues": issues,
                     }
                 )
 
+            if not rewrite_specs:
+                break
+
+            rewrite_models_for_attempt = (
+                unique_models if rewrite_attempt == 1 else escalated_models
+            )
             rewritten_raw = _regenerate_mcq_slots_call(
                 rewrite_specs,
                 role_title,
                 role_description,
                 skills_required,
-                unique_models,
+                rewrite_models_for_attempt,
                 api_key,
                 meta_out=review_meta,
             )
@@ -3540,59 +3927,75 @@ def generate_dynamic_assessment_parallel(
                     candidate["difficulty"] = spec["difficulty"]
                     candidate["points"] = 3 if spec["difficulty"] == "easy" else 5
                     rewritten_candidates.append(candidate)
+                    last_question_by_slot[slot_id] = str(candidate.get("question") or "")
 
-            if rewritten_candidates:
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    blind_future = executor.submit(
-                        _validate_mcqs_call,
-                        rewritten_candidates,
-                        role_title,
-                        application_id,
-                        unique_models,
-                        api_key,
-                    )
-                    review_future = executor.submit(
-                        _review_mcqs_call,
-                        rewritten_candidates,
-                        role_title,
-                        role_description,
-                        skills_required,
-                        application_id,
-                        review_models,
-                        api_key,
-                        review_meta,
-                    )
-                    blind_retry = blind_future.result()
-                    review_retry = review_future.result()
-                accepted_retry, retry_rejections = _evaluate_mcq_gate(
+            if (
+                not rewritten_candidates
+                or is_round2_llm_breaker_open()
+                or time.monotonic() >= budget_deadline
+            ):
+                break
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                blind_future = _submit_with_deadline(
+                    executor,
+                    _validate_mcqs_call,
                     rewritten_candidates,
-                    requested_tiers,
-                    blind_retry,
-                    review_retry,
-                    evidence_out=gate_meta["questions"],
-                    evidence_pass="rewrite",
+                    role_title,
+                    application_id,
+                    unique_models,
+                    api_key,
                 )
-                evaluated_slots = {str(q.get("id") or "") for q in rewritten_candidates}
-                rejections = retry_rejections + [
-                    rejection
-                    for rejection in initial_rejections
-                    if str(rejection.get("slot")) not in evaluated_slots
-                ]
-                gate_meta["revised_accepted"] = len(accepted_retry)
-                for q in accepted_retry:
-                    q_id = str(q.get("id") or "")
-                    try:
-                        accepted_by_slot[int(q_id.split("_")[-1]) - 1] = q
-                    except ValueError:
-                        continue
+                review_future = _submit_with_deadline(
+                    executor,
+                    _review_mcqs_call,
+                    rewritten_candidates,
+                    role_title,
+                    role_description,
+                    skills_required,
+                    application_id,
+                    review_models,
+                    api_key,
+                    review_meta,
+                )
+                blind_retry = blind_future.result()
+                review_retry = review_future.result()
+            accepted_retry, retry_rejections = _evaluate_mcq_gate(
+                rewritten_candidates,
+                requested_tiers,
+                blind_retry,
+                review_retry,
+                evidence_out=gate_meta["questions"],
+                evidence_pass="rewrite" if rewrite_attempt == 1 else f"rewrite_{rewrite_attempt}",
+            )
+            evaluated_slots = {str(q.get("id") or "") for q in rewritten_candidates}
+            rejections = retry_rejections + [
+                rejection
+                for rejection in active_rejections
+                if str(rejection.get("slot")) not in evaluated_slots
+            ]
+            gate_meta["revised_accepted"] = int(gate_meta.get("revised_accepted") or 0) + len(accepted_retry)
+            for q in accepted_retry:
+                q_id = str(q.get("id") or "")
+                try:
+                    accepted_by_slot[int(q_id.split("_")[-1]) - 1] = q
+                except ValueError:
+                    continue
 
-    # Fill every still-empty slot from the bank, but only after the same
-    # fail-closed gate approves the item at its authored tier. A medium item is
-    # never relabelled as hard: that is exactly the promotion defect this phase
-    # removes.
+    # Fill every still-empty slot from the pre-audited static bank with ZERO
+    # Gemini validation calls, drawing randomly on every run and avoiding
+    # previously served stems first. A medium item is never relabelled as hard.
     bank_candidates: List[Dict[str, Any]] = []
     bank_requested_tiers: Dict[str, str] = {}
     used_bank: set[str] = set()
+    used_bank_topics_easy: set[str] = set()
+    prior_stems_lower = {
+        str(stem or "").strip().lower()
+        for stem in (prior_question_stems or [])
+        if str(stem or "").strip()
+    }
+    bank_rng = random.SystemRandom()
+
     for slot_index in range(18):
         if slot_index in accepted_by_slot:
             continue
@@ -3603,11 +4006,35 @@ def generate_dynamic_assessment_parallel(
             if isinstance(q, dict)
             and _normalize_difficulty_label(q.get("difficulty")) == tier
             and str(q.get("id") or q.get("question") or "") not in used_bank
+            and str(q.get("question") or "").strip().lower() not in used_bank
         ]
         if not bank_pool:
             continue
+        bank_rng.shuffle(bank_pool)
+        if prior_stems_lower:
+            bank_pool.sort(
+                key=lambda q: (
+                    1
+                    if str(q.get("question") or "").strip().lower() in prior_stems_lower
+                    else 0
+                )
+            )
+        if tier == "easy":
+            distinct_topic_pool = [
+                q
+                for q in bank_pool
+                if str(q.get("topic") or "").strip().lower() not in used_bank_topics_easy
+            ]
+            if distinct_topic_pool:
+                bank_pool = distinct_topic_pool
+
         bank_q = bank_pool[0]
-        used_bank.add(str(bank_q.get("id") or bank_q.get("question") or ""))
+        bank_key = str(bank_q.get("id") or bank_q.get("question") or "")
+        used_bank.add(bank_key)
+        stem_key = str(bank_q.get("question") or "").strip().lower()
+        if stem_key:
+            used_bank_topics_easy.add(str(bank_q.get("topic") or "").strip().lower())
+            used_bank.add(stem_key)
         slot_id = f"q_{slot_index + 1}"
         candidate = dict(bank_q)
         candidate["id"] = slot_id
@@ -3618,35 +4045,10 @@ def generate_dynamic_assessment_parallel(
         bank_requested_tiers[slot_id] = tier
 
     if bank_candidates:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            blind_future = executor.submit(
-                _validate_mcqs_call,
-                bank_candidates,
-                role_title,
-                application_id,
-                unique_models,
-                api_key,
-            )
-            review_future = executor.submit(
-                _review_mcqs_call,
-                bank_candidates,
-                role_title,
-                role_description,
-                skills_required,
-                application_id,
-                review_models,
-                api_key,
-                review_meta,
-            )
-            blind_bank = blind_future.result()
-            review_bank = review_future.result()
-        accepted_bank, bank_rejections = _evaluate_mcq_gate(
+        accepted_bank, bank_rejections = _evaluate_preaudited_bank_candidates(
             bank_candidates,
             bank_requested_tiers,
-            blind_bank,
-            review_bank,
             evidence_out=gate_meta["questions"],
-            evidence_pass="bank",
         )
         for q in accepted_bank:
             q_id = str(q.get("id") or "")
@@ -3768,9 +4170,14 @@ def generate_dynamic_assessment_parallel(
                 failures.append((idx, reason))
 
     # A rejected problem is retried once with the validator's reason before the
-    # static bank is used. The bank is a fixed pair per domain, so falling back
-    # immediately is what made every candidate see the same coding questions.
-    if failures or len(raw_candidates) < 2:
+    # static bank is used — unless Gemini itself failed to return problems (None)
+    # or the circuit breaker / budget already closed the LLM path.
+    if (
+        raw_coding is not None
+        and (failures or len(raw_candidates) < 2)
+        and not is_round2_llm_breaker_open()
+        and time.monotonic() < budget_deadline
+    ):
         feedback_parts = [
             f"Slot code_{idx}: {reason}" for idx, reason in failures
         ]
@@ -3887,19 +4294,24 @@ def generate_dynamic_assessment_parallel(
     for c in final_coding:
         c.pop("_origin", None)
 
+    preaudited_bank_fallback = llm_mcq_count == 0 and bank_mcq_count == len(ordered_mcqs)
+    model_used = (
+        mcq_meta.get("model_used")
+        or coding_meta.get("model_used")
+        or ("preaudited_static_bank" if preaudited_bank_fallback else (unique_models[0] if unique_models else "gemini-flash-lite-latest"))
+    )
+
     audit_meta = {
         "seed": seed_str,
         "prompt_version": ROUND2_PROMPT_VERSION,
-        "model_used": (
-            mcq_meta.get("model_used")
-            or coding_meta.get("model_used")
-            or (unique_models[0] if unique_models else "gemini-flash-lite-latest")
-        ),
+        "model_used": model_used,
         "llm_mcq_count": llm_mcq_count,
         "bank_mcq_count": bank_mcq_count,
         "llm_coding_count": llm_coding_count,
         "bank_coding_count": bank_coding_count,
         "source": generation_source,
+        "preaudited_bank_fallback": preaudited_bank_fallback,
+        "breaker_open": is_round2_llm_breaker_open(),
         "fallback_records": get_fallback_records(application_id),
         "prior_question_count": len(prior_question_stems or []),
         "mcq_quality_gate": gate_meta,

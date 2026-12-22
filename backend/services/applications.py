@@ -801,8 +801,16 @@ def _sanitize_round_for_candidate(round_row: dict) -> dict:
     """
     cleaned = _normalize_round3_row(round_row)
     details = dict(cleaned.get("details") or {})
+    has_round2_package = bool(details.get("questions") and details.get("solutions"))
     details.pop("solutions", None)
     details.pop("questions", None)
+
+    if cleaned.get("round_number") == 2:
+        if has_round2_package and not details.get("generation_status"):
+            details["generation_status"] = "ready"
+        details["is_ready"] = bool(
+            has_round2_package and details.get("generation_status") == "ready"
+        )
 
     # Normalize display status if DB column stored 'In Progress' for completed review band
     r_status = details.get("round_status") or cleaned.get("round_status")

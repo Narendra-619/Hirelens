@@ -14,6 +14,7 @@ import hashlib
 import logging
 import re
 import secrets
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.core.logging import get_logger
@@ -597,11 +598,12 @@ Return ONLY valid JSON adhering to the specified schema."""
             logger.info("Round 1 cache hit for %s (key=%s)", filename, cache_key[:12])
             return copy.deepcopy(cached)
 
-        # 3. Delimiters
+        # 3. Delimiters & Round 1 AI latency budget
         wrapped_resume, token = wrap_resume_with_token(redacted_text)
         models = self._get_models()
+        deadline = time.monotonic() + 45.0
 
-        # 4. Call A: Extract Evidence Only
+        # 4. Call A: Extract Evidence Only (bounded so transient spikes fail fast)
         call_a_prompt = self._build_call_a_prompt(
             wrapped_resume=wrapped_resume,
             token=token,
@@ -612,11 +614,14 @@ Return ONLY valid JSON adhering to the specified schema."""
         )
 
         try:
+            call_a_timeout = min(25.0, max(10.0, deadline - time.monotonic()))
             result_a = call_llm(
                 prompt=call_a_prompt,
                 response_model=ResumeEvidenceOnlyOutput,
                 models=models,
                 temperature=0.0,
+                timeout=call_a_timeout,
+                max_retry_passes=2,
                 purpose="round1_resume_evidence_call_a",
                 prompt_version=ROUND1_PROMPT_VERSION,
                 api_key=self.api_key,
@@ -681,11 +686,18 @@ Return ONLY valid JSON adhering to the specified schema."""
         narrative_data: Dict[str, Any] = {}
         model_used_b = model_used_a
         try:
+            remaining_for_b = deadline - time.monotonic()
+            if remaining_for_b < 6.0:
+                raise TimeoutError(
+                    f"Only {remaining_for_b:.1f}s remaining in Round 1 AI budget; keeping Call A evidence with baseline narrative"
+                )
             result_b = call_llm(
                 prompt=call_b_prompt,
                 response_model=ResumeNarrativeReportOutput,
                 models=models,
                 temperature=0.0,
+                timeout=min(18.0, remaining_for_b),
+                max_retry_passes=1,
                 purpose="round1_narrative_call_b",
                 prompt_version=ROUND1_PROMPT_VERSION,
                 api_key=self.api_key,

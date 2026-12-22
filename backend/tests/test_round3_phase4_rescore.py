@@ -17,8 +17,10 @@ from fastapi import HTTPException
 
 from backend.routers import round3
 from backend.routers.round3 import (
+    ManualAnswerScorePayload,
     _evaluate_answer_with_ai,
     _reset_evaluator_breaker,
+    manual_score_hr_answer,
     rescore_hr_answer,
 )
 
@@ -522,3 +524,150 @@ def test_rescore_requires_a_transcript_or_a_stored_recording(monkeypatch):
         )
 
     assert excinfo.value.status_code == 400
+
+
+def test_manual_score_updates_average_recommendation_and_audit_history(monkeypatch):
+    answers = {
+        "q0": {"question_id": "q0", "is_practice": True, "evaluation_status": "practice"},
+        "q1_4": {"question_id": "q1_4", "evaluation_status": "completed", "transcript": "a", "scores": {"overall": 80.0}},
+        "q2_5": _manual_review_answer(
+            question_id="q2_5",
+            transcript="",
+            evaluation_status="manual_review",
+            reason_code="stt_unavailable",
+            review_reasons=["stt_unavailable"],
+            scores={},
+        ),
+        "q3_3": {"question_id": "q3_3", "evaluation_status": "completed", "transcript": "b", "scores": {"overall": 83.5}},
+        "q4_3": {"question_id": "q4_3", "evaluation_status": "completed", "transcript": "c", "scores": {"overall": 80.5}},
+        "q5_4": {"question_id": "q5_4", "evaluation_status": "completed", "transcript": "d", "scores": {"overall": 82.6}},
+    }
+    client = FakeSupabase()
+    calls = {"merge": [], "hr": [], "invalidated": 0}
+    state = {"answers": dict(answers)}
+
+    monkeypatch.setattr(
+        round3,
+        "_require_attempt_access",
+        lambda *a, **k: {
+            "id": ATTEMPT_ID,
+            "application_id": APPLICATION_ID,
+            "status": "completed",
+        },
+    )
+    monkeypatch.setattr(round3, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        round3,
+        "_load_attempt_answers",
+        lambda *a, **k: ({"answers": state["answers"]}, dict(state["answers"])),
+    )
+
+    def fake_merge(_supabase, _app_id, qid, record):
+        calls["merge"].append(record)
+        state["answers"][qid] = record
+        return {
+            "answers": dict(state["answers"]),
+            "review_reasons": ["stt_unavailable"],
+        }
+
+    monkeypatch.setattr(round3, "_merge_answer_into_details", fake_merge)
+    monkeypatch.setattr(
+        round3,
+        "_write_hr_answer_row",
+        lambda _supabase, row: calls["hr"].append(row),
+    )
+    monkeypatch.setattr(
+        round3,
+        "invalidate_application_list_cache",
+        lambda: calls.__setitem__("invalidated", calls["invalidated"] + 1),
+    )
+
+    result = manual_score_hr_answer(
+        ATTEMPT_ID,
+        "q2_5",
+        ManualAnswerScorePayload(score=70, reason="Reviewed recording directly."),
+        user={"id": "rec-1", "email": "rec@example.com", "role": "recruiter"},
+    )
+
+    assert result["status"] == "manual_scored"
+    assert result["score"] == 70.0
+    assert result["overall_score"] == 79.3
+    assert result["ai_recommendation"] == "Advance"
+    assert result["review_required"] is False
+    assert calls["invalidated"] == 1
+
+    saved = calls["merge"][0]
+    assert saved["evaluation_status"] == "manual_scored"
+    assert saved["scores"]["overall"] == 70.0
+    assert saved["needs_human_review"] is False
+    assert saved["review_reasons"] == []
+    assert saved["manual_scored_by"] == "rec@example.com"
+    assert saved["manual_score_reason"] == "Reviewed recording directly."
+    assert saved["rescore_history"][-1]["action"] == "manual_score"
+    assert saved["rescore_history"][-1]["manual_score"] == 70.0
+
+    assert calls["hr"][0]["scores"]["overall"] == 70.0
+    round_updates = [
+        payload
+        for table, operation, payload in client.ops
+        if table == "application_rounds" and operation == "update"
+    ]
+    assert round_updates[-1]["score"] == 79.3
+    assert round_updates[-1]["details"]["review_required"] is False
+    assert round_updates[-1]["details"]["review_reasons"] == []
+
+    # An existing manual score can also be adjusted without overwriting history.
+    updated_res = manual_score_hr_answer(
+        ATTEMPT_ID,
+        "q2_5",
+        ManualAnswerScorePayload(score=85, reason="Rechecked clarity"),
+        user={"id": "rec-1", "email": "rec@example.com", "role": "recruiter"},
+    )
+    assert updated_res["score"] == 85.0
+    assert updated_res["overall_score"] == 82.3
+    assert len(calls["merge"][-1]["rescore_history"]) == 2
+
+
+def test_manual_score_validates_bounds_role_and_ai_completed_guard(monkeypatch):
+    completed_answer = _manual_review_answer(
+        evaluation_status="completed",
+        transcript="Detailed answer",
+        scores={"overall": 81.0},
+    )
+    _rescore_env(monkeypatch, completed_answer)
+
+    with pytest.raises(HTTPException) as out_of_range:
+        manual_score_hr_answer(
+            ATTEMPT_ID,
+            QUESTION_ID,
+            ManualAnswerScorePayload(score=105),
+            user={"id": "rec-1", "role": "recruiter"},
+        )
+    assert out_of_range.value.status_code == 422
+
+    with pytest.raises(HTTPException) as negative:
+        manual_score_hr_answer(
+            ATTEMPT_ID,
+            QUESTION_ID,
+            ManualAnswerScorePayload(score=-1),
+            user={"id": "rec-1", "role": "recruiter"},
+        )
+    assert negative.value.status_code == 422
+
+    with pytest.raises(HTTPException) as already_ai:
+        manual_score_hr_answer(
+            ATTEMPT_ID,
+            QUESTION_ID,
+            ManualAnswerScorePayload(score=75),
+            user={"id": "rec-1", "role": "recruiter"},
+        )
+    assert already_ai.value.status_code == 400
+
+    with pytest.raises(HTTPException) as candidate_forbidden:
+        manual_score_hr_answer(
+            ATTEMPT_ID,
+            QUESTION_ID,
+            ManualAnswerScorePayload(score=75),
+            user={"id": "cand-1", "role": "candidate"},
+        )
+    assert candidate_forbidden.value.status_code == 403

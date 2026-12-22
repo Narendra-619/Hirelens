@@ -216,7 +216,7 @@ class ScoringService:
                         college_name=college_name,
                         today=today,
                     ),
-                    timeout=30.0,
+                    timeout=50.0,
                 )
             except asyncio.TimeoutError:
                 logger.warning("Gemini timed out for %s", filename)
@@ -250,7 +250,8 @@ class ScoringService:
 
         ai_report = ai_result.get("final_report") if ai_result else None
         if isinstance(ai_report, dict) and ai_report:
-            final_report = {**fallback_report, **ai_report}
+            non_empty_ai_report = {k: v for k, v in ai_report.items() if v}
+            final_report = {**fallback_report, **non_empty_ai_report}
             final_report["executive_summary"] = fallback_report.get(
                 "executive_summary", ai_report.get("executive_summary", "")
             )

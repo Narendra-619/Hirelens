@@ -29,16 +29,21 @@ import { ConfirmModal } from '../components/Modal';
 import Round2QuizModal from '../components/Round2QuizModal';
 import { useToast } from '../context/ToastContext';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
+import { getRound2CardState } from '../lib/round2Status';
 
 const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQuiz, onQuizReady }) => {
-    const genStatus = round2?.details?.generation_status;
-    const isGenerating = genStatus === 'generating' || genStatus === 'queued';
-    const isRunnerUnavailable = genStatus === 'runner_unavailable';
-    const isGenerationFailed = genStatus === 'generation_failed';
+    const {
+        isExpired: isRound2Expired,
+        isRunnerUnavailable,
+        isGenerationFailed,
+        isReady: isRound2Ready,
+        isGenerating,
+    } = getRound2CardState(round2);
     const runnerError = round2?.details?.generation_error;
 
     useEffect(() => {
-        if (!isGenerating || !application?.id) return;
+        if ((!isGenerating && !isGenerationFailed) || !application?.id) return;
+        const intervalMs = isGenerating ? 2500 : 15000;
         const interval = setInterval(async () => {
             try {
                 const res = await fetchRound2QuizStatus(application.id);
@@ -47,7 +52,9 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                     if (onQuizReady) onQuizReady();
                 } else if (
                     res?.generation_status === 'runner_unavailable' ||
-                    res?.generation_status === 'generation_failed'
+                    (isGenerating && res?.generation_status === 'generation_failed') ||
+                    (isGenerationFailed &&
+                        (res?.generation_status === 'queued' || res?.generation_status === 'generating'))
                 ) {
                     clearInterval(interval);
                     if (onQuizReady) onQuizReady();
@@ -55,9 +62,9 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
             } catch {
                 // ignore transient poll error
             }
-        }, 2500);
+        }, intervalMs);
         return () => clearInterval(interval);
-    }, [isGenerating, application?.id, onQuizReady]);
+    }, [isGenerating, isGenerationFailed, application?.id, onQuizReady]);
 
     if (!application) return null;
 
@@ -170,8 +177,6 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                                     Review Assessment Answers &rarr;
                                 </Link>
                             </>
-                        ) : isGenerating ? (
-                            <span className="text-xs text-slate-500 font-medium">Generating assessment questions...</span>
                         ) : isRunnerUnavailable ? (
                             <div className="flex flex-col gap-1 items-start">
                                 <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
@@ -181,20 +186,11 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                                     {runnerError || 'The coding runner is offline. Your application is safe; please check back shortly.'}
                                 </span>
                             </div>
-                        ) : isGenerationFailed ? (
-                            <div className="flex flex-col gap-1 items-start">
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                                    Assessment generation needs a retry
-                                </span>
-                                <span className="text-xs text-slate-500 max-w-md">
-                                    {runnerError || 'The question set could not be fully verified. Your application is safe; open the assessment to retry generation.'}
-                                </span>
-                            </div>
-                        ) : round2?.is_expired ? (
+                        ) : isRound2Expired ? (
                             <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200">
                                 Assessment Window Expired (24h exceeded)
                             </span>
-                        ) : (
+                        ) : isRound2Ready ? (
                             <div className="flex flex-col gap-1 items-start">
                                 <Link className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition shadow-2xs" to={`/applications/${application.id}/quiz`}>
                                     Start Round 2 Assessment (20 Questions &bull; 60m) &rarr;
@@ -204,6 +200,18 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                                         Must be attempted within 24 hours (Deadline: {formatDate(round2.details.expires_at)})
                                     </small>
                                 )}
+                            </div>
+                        ) : (
+                            <div className="flex flex-col gap-1 items-start">
+                                <span className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                                    {isGenerationFailed
+                                        ? 'Preparing assessment questions (retrying in the background)…'
+                                        : 'Generating assessment questions…'}
+                                </span>
+                                <span className="text-xs text-slate-500 max-w-md">
+                                    The Start Round 2 button will appear automatically once all questions are generated and verified.
+                                </span>
                             </div>
                         )}
                     </div>

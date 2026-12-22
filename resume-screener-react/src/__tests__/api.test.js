@@ -12,7 +12,13 @@ vi.mock('../lib/supabase', () => ({
     },
 }));
 
-import { ApiError, audioFileExtension, fetchAttemptAnswers, submitHRAnswer } from '../api';
+import {
+    ApiError,
+    audioFileExtension,
+    fetchAttemptAnswers,
+    manualScoreHRAnswer,
+    submitHRAnswer,
+} from '../api';
 
 describe('submitHRAnswer timeout', () => {
     beforeEach(() => {
@@ -207,5 +213,36 @@ describe('submitHRAnswer timeout', () => {
                 30
             )
         ).rejects.toThrow(/offline/i);
+    });
+
+    it('posts manual recruiter score payloads cleanly to manual-score endpoint', async () => {
+        vi.useRealTimers();
+        let capturedUrl = '';
+        let capturedOptions = null;
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (url, options) => {
+                capturedUrl = url;
+                capturedOptions = options;
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () =>
+                        JSON.stringify({ status: 'manual_scored', overall_score: 79.3 }),
+                };
+            })
+        );
+
+        const res = await manualScoreHRAnswer('att-1', 'q2_5', {
+            score: 70,
+            reason: 'Reviewed audio directly',
+        });
+        expect(res.overall_score).toBe(79.3);
+        expect(capturedUrl).toMatch(/\/round3\/attempts\/att-1\/answers\/q2_5\/manual-score$/);
+        expect(capturedOptions.method).toBe('POST');
+        expect(JSON.parse(capturedOptions.body)).toEqual({
+            score: 70,
+            reason: 'Reviewed audio directly',
+        });
     });
 });

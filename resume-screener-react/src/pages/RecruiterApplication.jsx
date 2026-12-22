@@ -1523,6 +1523,7 @@ export default function RecruiterApplication() {
                     isOpen={showHRReportModal}
                     onClose={() => setShowHRReportModal(false)}
                     canRescore
+                    onScoreUpdated={() => load(true)}
                     onViewSnapshots={() => {
                         setShowHRReportModal(false);
                         setProctoringRound('round3');

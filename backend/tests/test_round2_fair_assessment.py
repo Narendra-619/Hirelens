@@ -158,14 +158,26 @@ def _coding() -> list[dict]:
     ],
 )
 def test_bank_never_promotes_medium_to_hard(role_title):
+    """Static bank provides genuine Hard items and never promotes Medium items."""
     mcqs, _coding_problems = quiz_service._get_fallback_questions(
         None, role_title, candidate_seed="app-r1"
     )
 
     assert len(mcqs) == 18
     assert sum(1 for q in mcqs if q["difficulty"] == "easy") == 10
-    assert sum(1 for q in mcqs if q["difficulty"] == "medium") == 8
-    assert [q for q in mcqs if q["difficulty"] == "hard"] == []
+    assert sum(1 for q in mcqs if q["difficulty"] == "medium") == 5
+    hard_items = [q for q in mcqs if q["difficulty"] == "hard"]
+    assert len(hard_items) == 3
+    for q in mcqs:
+        assert quiz_generator.validate_mcq_quality(q, q["difficulty"]) == []
+
+    # Attempting to place a medium bank item into a hard slot must still reject.
+    accepted, rejections = quiz_generator._evaluate_preaudited_bank_candidates(
+        [{"id": "q_16", "difficulty": "medium", "question": "A synthetic sample medium item.", "options": ["A", "B", "C", "D"], "correct_index": 0, "explanation": "Option A explains why this rule applies clearly."}],
+        {"q_16": "hard"},
+    )
+    assert accepted == []
+    assert rejections and "does not match slot tier 'hard'" in rejections[0]["issues"][0]
 
 
 class _RoundClient:
@@ -359,7 +371,7 @@ def _run_generation(rewrite_return, *, bank=None):
 
 
 def test_every_final_mcq_has_gate_evidence():
-    mcqs, _, audit, _ = _run_generation(None)
+    mcqs, _, audit, calls = _run_generation(None)
 
     evidence = audit["mcq_quality_gate"]["questions"]
     accepted_slots = {
@@ -380,7 +392,11 @@ def test_every_final_mcq_has_gate_evidence():
     )
     assert bank_record["accepted"] is True
     assert bank_record["tier"] == "hard"
-    assert bank_record["blind_match"] is True
+    assert bank_record["stage"] == "preaudited_bank"
+    assert bank_record["preaudited_bank"] is True
+    assert bank_record["blind_match"] is None
+    # Bank fallback must never make an extra Gemini review pass.
+    assert calls["review"] == 1
 
 
 def test_full_bank_failure_returns_a_clear_retry_error():
@@ -453,6 +469,53 @@ def test_generation_failure_is_stored_as_a_retryable_status(monkeypatch):
     assert "retry" in details["generation_error"].lower()
     assert "questions" not in details
     assert all(table != "applications" for table, _action, _payload in client.writes)
+
+
+def test_pregeneration_recovers_automatically_on_second_background_try(monkeypatch):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(quiz_service, "PREGENERATION_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Engineer"}
+    )
+    attempts = {"count": 0}
+
+    def flaky_build(*_args, **_kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise AssessmentGenerationError(
+                "16/18 MCQ slots passed the quality gate; retrying."
+            )
+        return {"generation_status": "ready", "questions": [{"id": "q_1"}]}
+
+    monkeypatch.setattr(
+        quiz_service, "_build_or_load_assessment_package", flaky_build
+    )
+
+    quiz_service._process_pregeneration("app-recover", {"title": "Engineer"})
+
+    assert attempts["count"] == 2
+    assert all(
+        (payload.get("details") or {}).get("generation_status") != "generation_failed"
+        for table, action, payload in client.writes
+        if table == "application_rounds" and action == "upsert"
+    )
+    app_updates = [
+        payload
+        for table, action, payload in client.writes
+        if table == "applications" and action == "update"
+    ]
+    assert app_updates and app_updates[-1]["current_stage"] == "Technical Quiz"
 
 
 def test_generation_failure_is_retried_only_after_the_cooldown(monkeypatch):
@@ -1035,3 +1098,486 @@ def test_submit_after_the_server_deadline_still_rejected(monkeypatch):
     assert excinfo.value.status_code == 403
     assert "expired" in str(excinfo.value.detail).lower()
     assert client.writes == []
+
+
+# ---------------------------------------------------------------------------
+# Option A: Expanded pre-audited bank, randomized draws, zero-Gemini fallback & circuit breaker
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "role_title",
+    [
+        "Cloud DevOps Engineer",
+        "Data Scientist",
+        "AI / ML Engineer",
+        "Cybersecurity Engineer",
+        "Full Stack Developer",
+    ],
+)
+def test_static_bank_pool_passes_deterministic_quality_checks_across_all_roles(role_title):
+    pool, coding = quiz_service._get_fallback_question_pool(None, role_title)
+
+    easy = [q for q in pool if q["difficulty"] == "easy"]
+    medium = [q for q in pool if q["difficulty"] == "medium"]
+    hard = [q for q in pool if q["difficulty"] == "hard"]
+
+    assert len(easy) >= 14
+    assert len(medium) >= 8
+    assert len(hard) >= 5
+    assert len(coding) == 2
+
+    for q in pool:
+        assert quiz_generator.validate_mcq_quality(q, q["difficulty"]) == [], (
+            f"{role_title} bank item {q.get('id')} failed deterministic validation"
+        )
+
+
+def test_static_bank_draws_randomized_questions_across_runs():
+    seen_sets = []
+    for _ in range(8):
+        mcqs, _ = quiz_service._get_fallback_questions(None, "Cloud DevOps Engineer")
+        seen_sets.append(tuple(sorted(str(q["question"]) for q in mcqs)))
+
+    # Multiple randomized runs must not freeze onto a single routine 18-question list.
+    assert len(set(seen_sets)) >= 2
+
+    # Unseen questions must be chosen before prior_stems when building a fresh bank draw.
+    pool, _ = quiz_service._get_fallback_question_pool(None, "Cloud DevOps Engineer")
+    prior_hard = [q["question"] for q in pool if q["difficulty"] == "hard"][:2]
+    drawn, _ = quiz_service._get_fallback_questions(
+        None,
+        "Cloud DevOps Engineer",
+        prior_stems=prior_hard,
+    )
+    drawn_hard = {q["question"] for q in drawn if q["difficulty"] == "hard"}
+    # Because there are 5 hard items and only 2 were in prior_hard, all 3 drawn hard
+    # items must come from the 3 unseen items!
+    assert drawn_hard.isdisjoint(set(prior_hard))
+
+
+def test_bank_fallback_never_invokes_gemini_validation_or_review():
+    quiz_generator.reset_round2_llm_breaker()
+    coding_calls = 0
+
+    def fail_coding(*_args, **_kwargs):
+        nonlocal coding_calls
+        coding_calls += 1
+        return None
+
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=_settings()),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=None),
+        patch.object(quiz_generator, "_generate_coding_call", side_effect=fail_coding),
+        patch.object(
+            quiz_generator,
+            "_validate_mcqs_call",
+            side_effect=AssertionError("_validate_mcqs_call must not run on static bank"),
+        ),
+        patch.object(
+            quiz_generator,
+            "_review_mcqs_call",
+            side_effect=AssertionError("_review_mcqs_call must not run on static bank"),
+        ),
+        patch.object(
+            quiz_generator,
+            "_regenerate_mcq_slots_call",
+            side_effect=AssertionError("_regenerate_mcq_slots_call must not run on static bank"),
+        ),
+    ):
+        mcqs, coding, audit = generate_dynamic_assessment_parallel(
+            role_title="Cloud DevOps Engineer",
+            role_description="Runs cloud infrastructure.",
+            skills_required=["AWS", "Kubernetes"],
+            application_id="app-bank-zero-gemini",
+            blueprint={
+                "domain_counts": {"cloud": 15},
+                "core_cs": ["os", "net", "dsa"],
+            },
+            fallback_mcq_provider=quiz_service._get_fallback_question_pool,
+            fallback_coding_provider=quiz_service._build_role_coding_problems,
+        )
+
+    assert len(mcqs) == 18
+    assert len(coding) == 2
+    assert sum(1 for q in mcqs if q["difficulty"] == "easy") == 10
+    assert sum(1 for q in mcqs if q["difficulty"] == "medium") == 5
+    assert sum(1 for q in mcqs if q["difficulty"] == "hard") == 3
+    assert coding_calls == 1  # No redundant coding retry when Call 2 returned None
+    assert audit["preaudited_bank_fallback"] is True
+    assert audit["llm_mcq_count"] == 0
+    assert audit["bank_mcq_count"] == 18
+    assert audit["source"] == "fallback_pool"
+    assert all(
+        r["stage"] == "preaudited_bank" and r["accepted"] is True
+        for r in audit["mcq_quality_gate"]["questions"]
+    )
+
+
+def test_round2_circuit_breaker_skips_gemini_until_cooldown_expires(monkeypatch):
+    quiz_generator.reset_round2_llm_breaker()
+    breaker_settings = SimpleNamespace(
+        gemini_api_key="test-key",
+        gemini_model_list=["test-model"],
+        gemini_review_model_list=["test-model"],
+        round2_llm_timeout_seconds=10.0,
+        round2_max_retry_passes=1,
+        round2_generation_budget_seconds=60.0,
+        round2_breaker_failures=2,
+        round2_breaker_cooldown_seconds=300.0,
+    )
+    monkeypatch.setattr(quiz_generator, "get_settings", lambda: breaker_settings)
+
+    assert quiz_generator.is_round2_llm_breaker_open() is False
+    quiz_generator.record_round2_llm_failure("503 UNAVAILABLE #1")
+    assert quiz_generator.is_round2_llm_breaker_open() is False
+    opened = quiz_generator.record_round2_llm_failure("503 UNAVAILABLE #2")
+    assert opened is True
+    assert quiz_generator.is_round2_llm_breaker_open() is True
+
+    with (
+        patch.object(
+            quiz_generator,
+            "_generate_mcqs_call",
+            side_effect=AssertionError("LLM must be skipped while breaker is open"),
+        ),
+        patch.object(
+            quiz_generator,
+            "_generate_coding_call",
+            side_effect=AssertionError("LLM coding must be skipped while breaker is open"),
+        ),
+        patch.object(
+            quiz_generator,
+            "_validate_mcqs_call",
+            side_effect=AssertionError("LLM blind validation must be skipped"),
+        ),
+        patch.object(
+            quiz_generator,
+            "_review_mcqs_call",
+            side_effect=AssertionError("LLM review must be skipped"),
+        ),
+    ):
+        mcqs, coding, audit = generate_dynamic_assessment_parallel(
+            role_title="Data Scientist",
+            role_description="Builds analytical pipelines.",
+            skills_required=["SQL", "Python"],
+            application_id="app-breaker-open",
+            blueprint={"domain_counts": {"sql": 15}, "core_cs": ["os", "dsa", "db"]},
+            fallback_mcq_provider=quiz_service._get_fallback_question_pool,
+            fallback_coding_provider=quiz_service._build_role_coding_problems,
+        )
+
+    assert len(mcqs) == 18
+    assert len(coding) == 2
+    assert audit["preaudited_bank_fallback"] is True
+    assert audit["breaker_open"] is True
+    quiz_generator.reset_round2_llm_breaker()
+
+
+def test_preaudited_bank_fallback_package_is_served_ready_and_reused(monkeypatch):
+    bank_mcqs, bank_coding = quiz_service._get_fallback_questions(
+        None, "Cloud DevOps Engineer"
+    )
+    audit = {
+        "source": "fallback_pool",
+        "preaudited_bank_fallback": True,
+        "llm_mcq_count": 0,
+        "bank_mcq_count": 18,
+        "llm_coding_count": 0,
+        "bank_coding_count": 2,
+        "model_used": "preaudited_static_bank",
+        "fallback_records": [],
+        "mcq_quality_gate": {
+            "questions": [
+                {
+                    "pass": "bank",
+                    "slot": f"q_{i}",
+                    "tier": q["difficulty"],
+                    "stage": "preaudited_bank",
+                    "preaudited_bank": True,
+                    "accepted": True,
+                }
+                for i, q in enumerate(bank_mcqs, start=1)
+            ]
+        },
+    }
+    # Assign q_1..q_18 ids so evidence aligns with the built package.
+    for i, q in enumerate(bank_mcqs, start=1):
+        q["id"] = f"q_{i}"
+
+    client = _RoundClient()
+    _patch_cached_quiz(monkeypatch, client)
+    call_count = 0
+
+    def fake_dynamic(**_kwargs):
+        nonlocal call_count
+        call_count += 1
+        return bank_mcqs, bank_coding, audit
+
+    monkeypatch.setattr(quiz_service, "_generate_dynamic_questions_via_gemini", fake_dynamic)
+
+    pkg = quiz_service._build_or_load_assessment_package(
+        {"id": "app-bank-ready", "candidate_name": "Saroj"},
+        {"title": "Cloud DevOps Engineer"},
+    )
+    assert len(pkg["questions"]) == 20
+    assert client.row["details"]["preaudited_bank_fallback"] is True
+    assert client.row["details"]["generation_status"] == "ready"
+
+    status = quiz_service.get_quiz_status_for_application("app-bank-ready", {"user_id": "cand-1"})
+    assert status["is_ready"] is True
+
+    fetched = quiz_service.get_quiz_for_application("app-bank-ready", {"user_id": "cand-1"})
+    assert fetched["is_ready"] is True
+    assert len(fetched["questions"]) == 20
+    # Reused ready pre-audited bank package without re-invoking generation.
+    assert call_count == 1
+
+
+def test_second_mcq_rewrite_pass_recovers_hard_slot_with_context():
+    quiz_generator.reset_round2_llm_breaker()
+    initial = [_mcq(index) for index in range(1, 19)]
+    initial[16] = _mcq(
+        17,
+        difficulty="hard",
+        question="Why is Terraform remote state locking useful for teams?",
+    )
+    rewrite_calls = []
+
+    def fake_rewrite(specs, *_args, **_kwargs):
+        rewrite_calls.append(specs)
+        if len(rewrite_calls) == 1:
+            return [
+                _mcq(
+                    17,
+                    difficulty="hard",
+                    question="Why does AWS VPC peering require route table updates?",
+                )
+            ]
+        return [
+            _mcq(
+                17,
+                difficulty="hard",
+                question=(
+                    "A terraform apply fails with Error acquiring the state lock "
+                    "showing LockID from an aborted runner 4 hours ago. What is "
+                    "the safest recovery step after confirming no pipeline runs?"
+                ),
+                explanation="Verify no active apply is running, then release with terraform force-unlock.",
+            )
+        ]
+
+    def fake_review(mcqs, *_args, **_kwargs):
+        reviews = _review_accepts(mcqs)
+        for q in mcqs:
+            if q["id"] == "q_17" and "LockID" not in q["question"]:
+                reviews["q_17"] = {
+                    "verdict": "accept",
+                    "issue_type": "none",
+                    "difficulty_vote": "medium",
+                    "minimum_experience_years": 1.0,
+                    "confidence": 0.95,
+                    "reason": "Too generic for a hard slot.",
+                }
+        return reviews
+
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=_settings()),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=initial),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_blind_answers),
+        patch.object(quiz_generator, "_review_mcqs_call", side_effect=fake_review),
+        patch.object(quiz_generator, "_regenerate_mcq_slots_call", side_effect=fake_rewrite),
+        patch.object(quiz_generator, "_generate_coding_call", return_value=_coding()),
+        patch.object(quiz_generator, "validate_coding_problem", side_effect=_valid_coding),
+    ):
+        mcqs, _, audit = generate_dynamic_assessment_parallel(
+            role_title="Cloud DevOps Engineer",
+            role_description="Runs cloud infrastructure.",
+            skills_required=["AWS", "Terraform"],
+            application_id="app-rewrite-2",
+            blueprint={"domain_counts": {"cloud": 15}, "core_cs": ["os", "net", "dsa"]},
+            fallback_mcq_provider=quiz_service._get_fallback_question_pool,
+            fallback_coding_provider=quiz_service._build_role_coding_problems,
+        )
+
+    assert len(rewrite_calls) == 2
+    assert rewrite_calls[0][0]["attempt_number"] == 1
+    assert "Terraform remote state" in rewrite_calls[0][0]["previous_question"]
+    assert rewrite_calls[1][0]["attempt_number"] == 2
+    assert "VPC peering" in rewrite_calls[1][0]["previous_question"]
+    assert audit["llm_mcq_count"] == 18
+    assert audit["bank_mcq_count"] == 0
+    assert audit["mcq_quality_gate"]["revised_accepted"] == 1
+    assert any(
+        r.get("pass") == "rewrite_2" and r.get("accepted") is True and r.get("slot") == "q_17"
+        for r in audit["mcq_quality_gate"]["questions"]
+    )
+    assert len(mcqs) == 18
+
+
+def test_regenerate_mcq_prompt_and_temp_for_second_hard_attempt(monkeypatch):
+    captured = {}
+
+    def fake_call_llm(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            to_dict=lambda: {"mcqs": []},
+            model_used="test-model",
+        )
+
+    monkeypatch.setattr(quiz_generator, "call_llm", fake_call_llm)
+
+    quiz_generator._regenerate_mcq_slots_call(
+        [
+            {
+                "slot": "q_17",
+                "difficulty": "hard",
+                "topic": "Terraform",
+                "previous_question": "Why does DynamoDB lock state?",
+                "attempt_number": 2,
+                "issues": ["Reviewer voted 'medium' for a hard slot"],
+            }
+        ],
+        "Cloud DevOps Engineer",
+        "Runs cloud infrastructure.",
+        ["Terraform"],
+        ["test-model"],
+        "test-key",
+    )
+
+    assert captured["temperature"] == 0.6
+    assert "HARD SLOT REQUIREMENT" in captured["prompt"]
+    assert "Why does DynamoDB lock state?" in captured["prompt"]
+
+
+def test_submit_leave_early_scores_answered_and_zeros_unanswered_round2(monkeypatch):
+    details = _started_details(started_minutes_ago=5)
+    mcqs = [_mcq(index) for index in range(1, 19)]
+    details["questions"] = [
+        {
+            "id": q["id"],
+            "type": "mcq",
+            "difficulty": q["difficulty"],
+            "points": q["points"],
+            "options": q["options"],
+            "index": index,
+        }
+        for index, q in enumerate(mcqs, start=1)
+    ]
+    details["solutions"] = {
+        q["id"]: {"correct_index": q["correct_index"], "explanation": q["explanation"]}
+        for q in mcqs
+    }
+    client = _patch_submit(
+        monkeypatch,
+        {
+            "application_id": "app-leave-r2",
+            "round_number": 2,
+            "round_status": "In Progress",
+            "started_at": details["assessment_started_at"],
+            "details": details,
+        },
+    )
+    # Candidate answered only 5 easy MCQs cleanly before leaving.
+    partial_mcq = {f"q_{i}": 0 for i in range(1, 6)}
+    result = quiz_service.submit_quiz_for_application(
+        "app-leave-r2",
+        {"user_id": "cand-1"},
+        {"mcq": partial_mcq, "coding": {}},
+        proctoring_log={"auto_submitted_reason": "candidate_left_round"},
+    )
+
+    # 5/10 easy (weight 20% -> 10.0), all 13 unanswered MCQs get 0.
+    assert result["score"] == 10.0
+    assert result["passed"] is False
+    assert result["round_status"] == "Failed"
+    breakdown_by_id = {item["id"]: item for item in result["details"]["breakdown"]}
+    for qid in (f"q_{i}" for i in range(6, 19)):
+        assert breakdown_by_id[qid]["points_earned"] == 0.0
+    saved = [p for _t, action, p in client.writes if action == "upsert"][-1]
+    assert saved["score"] == result["score"]
+    assert saved["round_status"] == "Failed"
+    assert saved["details"]["proctoring"]["auto_submitted_reason"] == "candidate_left_round"
+
+
+def test_mcq_rewrite_escalates_to_non_lite_model_on_later_passes():
+    assert quiz_generator._escalated_rewrite_models(
+        ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    ) == ["gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+
+    quiz_generator.reset_round2_llm_breaker()
+    initial = [_mcq(index) for index in range(1, 19)]
+    initial[17] = _mcq(18, difficulty="hard", question="What does VPC peering do?")
+    model_chains_used = []
+
+    def fake_rewrite(specs, _role, _desc, _skills, models, *_args, **_kwargs):
+        model_chains_used.append(list(models))
+        attempt = specs[0]["attempt_number"]
+        if attempt < 3:
+            return [_mcq(18, difficulty="hard", question=f"Generic AWS rule {attempt}?")]
+        return [
+            _mcq(
+                18,
+                difficulty="hard",
+                question=(
+                    "VPC-A (10.1.0.0/16) and VPC-B (10.2.0.0/16) show Active peering "
+                    "status, yet ping between EC2-A and EC2-B times out while "
+                    "Security Groups allow ICMP. Inspection of tcpdump on EC2-A shows "
+                    "zero return packets. Which route table entry is missing?"
+                ),
+                explanation="Peered VPC subnets require symmetric routes via pcx-id in both route tables.",
+            )
+        ]
+
+    def fake_review(mcqs, *_args, **_kwargs):
+        reviews = _review_accepts(mcqs)
+        for q in mcqs:
+            if q["id"] == "q_18" and "pcx" not in q.get("explanation", ""):
+                reviews["q_18"] = {
+                    "verdict": "accept",
+                    "issue_type": "none",
+                    "difficulty_vote": "medium",
+                    "minimum_experience_years": 1.0,
+                    "confidence": 0.95,
+                    "reason": "Too generic for hard.",
+                }
+        return reviews
+
+    escalated_settings = SimpleNamespace(
+        gemini_api_key="test-key",
+        gemini_model_list=[
+            "gemini-flash-lite-latest",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+        ],
+        gemini_review_model_list=["gemini-3.5-flash"],
+        round2_max_mcq_rewrites=4,
+        round2_generation_budget_seconds=210.0,
+    )
+    with (
+        patch.object(quiz_generator, "get_settings", return_value=escalated_settings),
+        patch.object(quiz_generator, "_generate_mcqs_call", return_value=initial),
+        patch.object(quiz_generator, "_validate_mcqs_call", side_effect=_blind_answers),
+        patch.object(quiz_generator, "_review_mcqs_call", side_effect=fake_review),
+        patch.object(quiz_generator, "_regenerate_mcq_slots_call", side_effect=fake_rewrite),
+        patch.object(quiz_generator, "_generate_coding_call", return_value=_coding()),
+        patch.object(quiz_generator, "validate_coding_problem", side_effect=_valid_coding),
+    ):
+        mcqs, _, audit = generate_dynamic_assessment_parallel(
+            role_title="Cloud DevOps Engineer",
+            role_description="Runs cloud infrastructure.",
+            skills_required=["AWS"],
+            application_id="app-escalate-3",
+            blueprint={"domain_counts": {"cloud": 15}, "core_cs": ["os", "net", "dsa"]},
+            fallback_mcq_provider=quiz_service._get_fallback_question_pool,
+            fallback_coding_provider=quiz_service._build_role_coding_problems,
+        )
+
+    assert len(model_chains_used) == 3
+    assert model_chains_used[0][0] == "gemini-flash-lite-latest"
+    assert model_chains_used[1][0] == "gemini-3.5-flash"
+    assert model_chains_used[2][0] == "gemini-3.5-flash"
+    assert audit["llm_mcq_count"] == 18
+    assert audit["bank_mcq_count"] == 0
+    assert audit["source"] == "gemini_dynamic"
+    assert len(mcqs) == 18

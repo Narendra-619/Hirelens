@@ -63,7 +63,7 @@ export function isFinalAnswer(answer) {
 
     const hasOverall = hasOverallScore(answer);
     if (status) {
-        return status === 'completed' && hasOverall;
+        return (status === 'completed' || status === 'manual_scored') && hasOverall;
     }
     return hasOverall && Boolean(String(answer.transcript || '').trim());
 }
@@ -193,6 +193,22 @@ export function isAcceptedAnswerResponse(evaluation) {
         return evaluation.is_practice !== true;
     }
     return status === 'completed' && hasOverallScore(evaluation);
+}
+
+export function isManualScoredAnswer(answer) {
+    if (!answer || typeof answer !== 'object') return false;
+    const status = String(answer.evaluation_status || '').trim().toLowerCase();
+    return status === 'manual_scored' && hasOverallScore(answer);
+}
+
+export function canManualScoreAnswer(answer) {
+    if (!answer || typeof answer !== 'object') return false;
+    if (answer.is_practice === true) return false;
+    if (String(answer.question_category || '').toLowerCase() === 'practice') {
+        return false;
+    }
+    if (isManualScoredAnswer(answer)) return true;
+    return !isFinalAnswer(answer);
 }
 
 export function canRescoreAnswer(answer) {

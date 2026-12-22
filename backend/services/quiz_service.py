@@ -77,6 +77,8 @@ RUNNER_UNAVAILABLE_MESSAGE = (
 # A retryable generation failure is retried by status/quiz polling, but not on
 # every poll: repeated LLM calls within seconds would hammer the provider.
 GENERATION_RETRY_COOLDOWN_SECONDS = 60
+PREGENERATION_MAX_ATTEMPTS = 2
+PREGENERATION_RETRY_DELAY_SECONDS = 0.5
 
 
 def _generation_failure_details(
@@ -1190,458 +1192,706 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
         ]
 
 
-def _get_fallback_questions(role_slug: str | None, role_title: str | None, candidate_seed: str = "") -> tuple[list[dict], list[dict]]:
-    """Returns 18 calibrated MCQs (15 Domain + 3 Core CS) and 2 Applied Domain DSA coding problems.
-
-    The bank is honestly labelled: 10 Easy @ 3 pts and 8 Medium @ 5 pts, with
-    no Hard items. Medium questions are never relabelled as Hard; a package
-    that needs the three hard slots must obtain them from the gated LLM path.
-    """
+def _resolve_bank_domain(role_slug: str | None, role_title: str | None) -> str:
     title = str(role_title or role_slug or "").lower()
-
     if "cyber" in title or "security" in title:
-        domain = "Cybersecurity"
-    elif "data" in title or "analytics" in title:
-        domain = "Data Science"
-    elif "ai" in title or "ml" in title or "machine learning" in title:
-        domain = "AI / ML"
-    elif "cloud" in title or "devops" in title or "infra" in title:
-        domain = "Cloud & DevOps"
-    else:
-        domain = "Full Stack Development"
+        return "Cybersecurity"
+    if "data" in title or "analytics" in title:
+        return "Data Science"
+    if "ai" in title or "ml" in title or "machine learning" in title:
+        return "AI / ML"
+    if "cloud" in title or "devops" in title or "infra" in title or "sre" in title:
+        return "Cloud & DevOps"
+    return "Full Stack Development"
 
+
+def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Returns calibrated, pre-audited Easy, Medium, and Hard MCQ pools for a domain.
+
+    Every item is self-contained, unambiguous, and tagged with its true
+    cognitive tier (easy = single fact/flag/definition; medium = rule applied
+    to a short scenario; hard = root-cause diagnosis from log/metric/config
+    evidence or architectural failure trade-off within the 0-3 year band).
+    """
     if domain == "Cloud & DevOps":
         easy_mcqs = [
-            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Git & Version Control",
+            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Git Branching",
              "question": "Which Git command creates and immediately switches to a new local branch named 'feature-deploy'?",
              "options": ["git checkout -b feature-deploy", "git branch -m feature-deploy", "git switch --delete feature-deploy", "git merge feature-deploy"],
-             "correct_index": 0, "explanation": "'git checkout -b <branch>' or 'git switch -c <branch>' creates and switches to a new branch."},
-            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Linux OS & Processes",
+             "correct_index": 0, "explanation": "'git checkout -b <branch>' or 'git switch -c <branch>' creates and switches to a new local branch."},
+            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Linux Processes",
              "question": "In a Linux server terminal, which command displays all actively running processes along with PID and memory consumption?",
              "options": ["ps aux", "cat /etc/hosts", "chmod +x", "ping localhost"],
-             "correct_index": 0, "explanation": "'ps aux' or 'top' lists all system processes, resource utilization, and process IDs."},
-            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Docker Containers",
+             "correct_index": 0, "explanation": "'ps aux' lists all active system processes alongside PIDs, CPU, and memory usage."},
+            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Docker CLI",
              "question": "Which Docker CLI command displays only currently running containers on the host?",
              "options": ["docker ps", "docker images", "docker volume ls", "docker build ."],
-             "correct_index": 0, "explanation": "'docker ps' lists running containers; 'docker ps -a' includes stopped containers."},
-            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP Status & Networking",
+             "correct_index": 0, "explanation": "'docker ps' lists only running containers, whereas 'docker ps -a' includes stopped containers."},
+            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP Gateway Errors",
              "question": "What does an HTTP 504 Gateway Timeout error typically indicate to a site reliability engineer?",
              "options": ["The client sent invalid authentication headers", "The requested page was deleted from disk", "An upstream backend server did not respond to the gateway/proxy within the configured timeout window", "The client browser ran out of local memory"],
-             "correct_index": 2, "explanation": "HTTP 504 signifies that an edge gateway/reverse proxy did not receive a timely response from an upstream server."},
-            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Kubernetes Architecture",
+             "correct_index": 2, "explanation": "HTTP 504 signifies that a gateway or reverse proxy timed out waiting for a response from an upstream service."},
+            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Kubernetes Pods",
              "question": "What is the smallest deployable computing unit that can be created and managed in Kubernetes?",
-             "options": ["Pod", "Container", "Deployment", "Service"],
-             "correct_index": 0, "explanation": "In Kubernetes, a Pod is the smallest execution unit, encapsulating one or more tightly coupled containers sharing network and storage."},
-            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Docker Optimization",
+             "options": ["Pod", "NodePool", "Deployment", "Service"],
+             "correct_index": 0, "explanation": "In Kubernetes, a Pod is the smallest deployable execution unit wrapping one or more tightly coupled containers."},
+            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Dockerfile Caching",
              "question": "Why is 'COPY package.json .' placed before 'COPY . .' in efficient Dockerfiles?",
              "options": ["To prevent JavaScript from compiling", "To leverage Docker layer caching and avoid re-installing dependencies when only application source code changes", "To delete the node_modules folder", "To encrypt package dependencies"],
-             "correct_index": 1, "explanation": "Docker caches unchanged layers; copying dependency manifests first avoids running costly package installs on code-only edits."},
-            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Terraform Infrastructure as Code",
+             "correct_index": 1, "explanation": "Docker reuses cached layers until a modified instruction; copying dependency manifests first skips reinstall on code-only edits."},
+            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Terraform Init",
              "question": "Which command must be executed first in a new directory to download required provider plugins before running any Terraform workflow?",
              "options": ["terraform init", "terraform plan", "terraform apply", "terraform refresh"],
-             "correct_index": 0, "explanation": "'terraform init' initializes the working directory, downloads provider plugins, and sets up backend state storage."},
-            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "CI/CD Automation",
-             "question": "In CI/CD automation pipelines (like GitHub Actions), what is the function of an 'on: push' workflow trigger?",
-             "options": ["It deletes the repository on every push", "It executes automated pipeline jobs whenever new commits are pushed to specified repository branches", "It converts code into HTML", "It pauses all cloud instances"],
-             "correct_index": 1, "explanation": "'on: push' triggers workflow execution upon git commit pushes."},
-            # 2 Core CS Easy
-            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: OS Architecture",
+             "correct_index": 0, "explanation": "'terraform init' downloads configured providers, initializes modules, and prepares backend state storage."},
+            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "CI/CD Triggers",
+             "question": "In GitHub Actions workflows, what is the function of an 'on: push' trigger?",
+             "options": ["It deletes the repository on every push", "It executes automated pipeline jobs whenever new commits are pushed to matching repository branches", "It converts YAML into HTML", "It stops all cloud instances"],
+             "correct_index": 1, "explanation": "'on: push' triggers workflow runs automatically whenever commits are pushed to matching branches or tags."},
+            {"id": "e_9", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Kubernetes Configuration",
+             "question": "Which Kubernetes object stores non-confidential key-value configuration separately from container images?",
+             "options": ["ConfigMap", "Ingress", "HorizontalPodAutoscaler", "DaemonSet"],
+             "correct_index": 0, "explanation": "ConfigMaps store non-sensitive key-value configuration injected as env vars or mounted files, while Secrets store sensitive credentials."},
+            {"id": "e_10", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Linux File Permissions",
+             "question": "Which numeric Linux permission mode grants read, write, and execute to the owner and read-execute only to group and others (rwxr-xr-x)?",
+             "options": ["chmod 755", "chmod 644", "chmod 777", "chmod 600"],
+             "correct_index": 0, "explanation": "7 (4+2+1=rwx) for owner and 5 (4+0+1=r-x) for group and others maps to permission mode 755."},
+            {"id": "e_11", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Systemd Service Logs",
+             "question": "Which command inspects logs recorded by systemd's journal for the 'nginx.service' unit on Linux?",
+             "options": ["journalctl -u nginx.service", "systemctl mask nginx.service", "iptables -L nginx", "df -h /var/log"],
+             "correct_index": 0, "explanation": "'journalctl -u <unit>' queries systemd's binary journal specifically for logs produced by that service unit."},
+            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Process vs Thread",
              "question": "In operating system theory, what is a fundamental difference between a Process and a Thread?",
              "options": ["Processes have independent virtual address spaces, while threads within a process share the same memory space", "Threads run in user space while processes run only in firmware", "Processes cannot execute code", "Threads cannot access CPU registers"],
-             "correct_index": 0, "explanation": "Processes are isolated with private memory pages; threads share memory and file descriptors within the parent process."},
-            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Computer Networks",
-             "question": "Why is TCP preferred over UDP for configuration management and HTTP web traffic?",
-             "options": ["TCP guarantees reliable, ordered packet delivery with error detection and retransmission", "TCP operates without network packets", "UDP is proprietary to single vendors", "TCP packets travel faster than light"],
-             "correct_index": 0, "explanation": "TCP provides reliable, sequenced byte-stream delivery via handshakes and acknowledgments, critical for configuration and web traffic."}
+             "correct_index": 0, "explanation": "Processes are isolated with private memory address spaces; threads share heap and file descriptors within their parent process."},
+            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: TCP Reliability",
+             "question": "Why is TCP preferred over UDP for configuration transfers and standard HTTP/1.1 web traffic?",
+             "options": ["TCP guarantees reliable, ordered packet delivery with error detection and retransmission", "TCP operates without network packets", "UDP cannot use port numbers", "TCP packets never experience network latency"],
+             "correct_index": 0, "explanation": "TCP provides sequenced, acknowledged delivery and retransmission, ensuring intact configuration and HTTP payloads."},
+            {"id": "cs_3_e", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Virtual Memory",
+             "question": "What triggers a Linux kernel Out-Of-Memory (OOM) killer invocation inside a cgroup-limited container?",
+             "options": ["Container memory usage reaches its configured hard cgroup limit and cannot reclaim enough pages", "CPU utilization exceeds 50% for two seconds", "The container writes a large file to /tmp on overlayfs", "An external client closes a TCP socket cleanly"],
+             "correct_index": 0, "explanation": "When container anonymous memory hits its cgroup limit with no swap/reclaim headroom, the OOM killer terminates processes inside that cgroup."},
         ]
         medium_mcqs = [
-            {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Kubernetes Troubleshooting",
-             "question": "When a Kubernetes Pod enters a 'CrashLoopBackOff' state, which diagnostic step is most effective first?",
-             "options": ["Restart the entire physical datacenter", "Run 'kubectl logs <pod-name>' and 'kubectl describe pod <pod-name>' to inspect termination exit codes and events", "Delete the Kubernetes cluster", "Increase network MTU size"],
-             "correct_index": 1, "explanation": "'kubectl logs' inspects application crashes and 'kubectl describe' surfaces OOMKilled or configuration failure events."},
-            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Container Networking",
-             "question": "In Docker container networking, how does 'bridge' mode differ from 'host' mode?",
-             "options": ["Bridge mode assigns an isolated private IP address to the container behind NAT, whereas host mode binds directly to the host machine's network stack", "Bridge mode only works on macOS", "Host mode disables all container ports", "Bridge mode prevents internet access permanently"],
-             "correct_index": 0, "explanation": "Bridge network provides internal namespace isolation with port mapping; host mode shares the host's network namespace directly."},
-            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Reverse Proxies",
-             "question": "In Nginx reverse proxy configuration, what is the role of the 'proxy_pass' directive?",
-             "options": ["To compile static C++ files", "To forward incoming client HTTP requests to a designated upstream backend service", "To generate SSL certificates dynamically", "To terminate network sockets abruptly"],
-             "correct_index": 1, "explanation": "'proxy_pass' proxies client traffic to upstream backend applications or servers."},
-            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Kubernetes Scaling",
-             "question": "What metric source does the Kubernetes Horizontal Pod Autoscaler (HPA) primarily monitor to scale deployment replicas?",
-             "options": ["Observed CPU/memory metrics or custom metrics from the Metrics Server", "The size of source code repositories", "The number of lines of YAML", "Database disk sector counts"],
-             "correct_index": 0, "explanation": "HPA queries metrics APIs to scale pod replica counts based on observed resource utilization thresholds."},
-            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Infrastructure as Code",
-             "question": "Why is remote state locking (e.g. AWS DynamoDB with S3) recommended for team Terraform workflows?",
-             "options": ["It compresses Terraform files into ZIP archives", "It prevents concurrent execution of 'terraform apply', preventing state corruption and race conditions", "It automatically writes Terraform code", "It removes the need for cloud credentials"],
-             "correct_index": 1, "explanation": "State locking ensures only one engineer or pipeline can mutate infrastructure state at a time, avoiding corruption."},
-            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Cloud Security & Secrets",
-             "question": "Why is injecting API keys via environment variables or secret managers preferred over hardcoding them into Docker images?",
-             "options": ["Hardcoded image secrets are baked into image layers and visible to anyone with read access to the image registry", "Docker cannot run images with secrets", "Environment variables increase CPU clock speed", "Secret managers double network speed"],
-             "correct_index": 0, "explanation": "Image layers are inspectable; external secret injection keeps credentials out of version control and image registries."},
-            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Monitoring & Metrics",
-             "question": "How does Prometheus collect application operational metrics from microservices?",
-             "options": ["By polling and scraping HTTP metrics endpoints (e.g. '/metrics') exposed by monitored targets", "By reading candidate hard drives directly", "By intercepting all physical Ethernet packets", "By emailing developers daily logs"],
-             "correct_index": 0, "explanation": "Prometheus uses a pull model, periodically scraping metrics formatted endpoints exposed by monitored instances."},
-            # 1 Core CS Medium
-            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Networking & DNS",
-             "question": "In DNS architecture, what is the key difference between an A Record and a CNAME Record?",
-             "options": ["An A Record maps a hostname directly to an IPv4 address; a CNAME maps an alias hostname to another canonical domain name", "A Records are for email only; CNAME is for databases", "CNAME cannot resolve internet traffic", "A Records only support IPv6"],
-             "correct_index": 0, "explanation": "A Records map hostname -> IP; CNAME records create an alias hostname -> canonical hostname."}
+            {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Kubernetes CrashLoopBackOff",
+             "question": "When a Kubernetes Pod enters a 'CrashLoopBackOff' state right after deployment, which diagnostic sequence surfaces the root failure fastest?",
+             "options": ["Restart every worker node in the cluster", "Run 'kubectl logs <pod-name> --previous' and 'kubectl describe pod <pod-name>' to inspect container exit codes and events", "Delete the Deployment and switch to NodePort", "Increase Ingress proxy buffer size"],
+             "correct_index": 1, "explanation": "'--previous' captures stdout/stderr from the terminated container instance and 'describe' shows OOMKilled or probe failure events."},
+            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Docker Networking Modes",
+             "question": "How does Docker 'bridge' networking differ from 'host' networking for a container listening on port 8080?",
+             "options": ["Bridge mode isolates the container behind NAT requiring explicit port publishing (-p), whereas host mode shares the host network namespace directly", "Bridge mode disables loopback interfaces", "Host mode allocates a separate private subnet per container", "Bridge mode blocks outbound DNS queries"],
+             "correct_index": 0, "explanation": "Bridge creates an isolated network namespace with NAT and '-p' port mappings; host mode binds ports straight onto the host interface."},
+            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Nginx Reverse Proxy",
+             "question": "In an Nginx virtual host behind TLS termination, why is 'proxy_set_header X-Forwarded-Proto $scheme;' configured alongside 'proxy_pass'?",
+             "options": ["So the upstream HTTP backend knows whether the original client request arrived over HTTPS or HTTP", "To compile C++ upstream modules at reload time", "To cache static assets in browser localStorage", "To disable TCP keepalive toward upstreams"],
+             "correct_index": 0, "explanation": "TLS is often terminated at Nginx; forwarding X-Forwarded-Proto lets backend apps generate correct HTTPS redirects and cookie flags."},
+            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Kubernetes Autoscaling",
+             "question": "A HorizontalPodAutoscaler (HPA) targets 70% CPU utilization, yet replica count never scales and shows '<unknown>/70%'. Which missing dependency causes this?",
+             "options": ["The cluster lacks a healthy Metrics Server providing pod CPU measurements to metrics.k8s.io, or pods lack CPU requests", "The Service uses ClusterIP instead of LoadBalancer", "The container image uses Alpine Linux", "Terraform remote state locking is disabled"],
+             "correct_index": 0, "explanation": "HPA computes percentage utilization from pods' resource requests divided into Metrics Server readings; without either, target utilization stays <unknown>."},
+            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Terraform State Locking",
+             "question": "Why is remote state locking (for example S3 state with native lockfile or DynamoDB lock) essential for CI/CD Terraform pipelines?",
+             "options": ["It prevents two concurrent 'terraform apply' runs from mutating cloud resources simultaneously and corrupting state", "It encrypts container images in ECR", "It skips provider authentication checks", "It eliminates the need for 'terraform plan'"],
+             "correct_index": 0, "explanation": "Remote locking serializes state mutations so parallel applies cannot overwrite or drift remote infrastructure state."},
+            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Container Secrets Handling",
+             "question": "Why does mounting Kubernetes Secrets at runtime beat baking API keys via ENV directives in a Dockerfile?",
+             "options": ["Dockerfile ENV layers stay embedded in image history readable by anyone who pulls the image from the registry", "Docker fails to parse environment variables longer than 16 bytes", "Kubernetes Secrets speed up container CPU scheduling", "Runtime mounts automatically rotate keys every minute"],
+             "correct_index": 0, "explanation": "Image layers and 'docker inspect' expose build-time ENV secrets to any registry consumer, unlike runtime secret mounts."},
+            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Prometheus Monitoring",
+             "question": "Why does a PromQL alert comparing 'rate(http_requests_total[5m])' handle counter resets cleanly when a pod restarts?",
+             "options": ["rate() automatically detects monotonic drops when a process restarts and adjusts the per-second increase across the window", "http_requests_total writes directly to PostgreSQL", "Prometheus caches old pod memory snapshots on disk", "rate() converts HTTP 500 errors into histograms"],
+             "correct_index": 0, "explanation": "Prometheus counters reset to zero on pod restart; rate() accounts for counter resets while computing average per-second growth."},
+            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: DNS Records",
+             "question": "A CDN exposes rotating edge IPs under 'cdn.example.net'. Why should 'static.company.com' point there with a CNAME (or ALIAS) instead of a fixed A record?",
+             "options": ["A CNAME aliases to the canonical CDN hostname so DNS resolution follows CDN IP updates, whereas an A record hardcodes an IPv4 address that breaks on rotation", "CNAME records encrypt HTTP payloads in DNS", "A records cannot resolve subdomains", "CNAME disables DNS TTL caching"],
+             "correct_index": 0, "explanation": "An A record binds to one IPv4 address; a CNAME delegates resolution to the provider's dynamic canonical record."},
+        ]
+        hard_mcqs = [
+            {"id": "h_1", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Kubernetes OOM & Probes",
+             "question": "A Java 17 microservice pod has limits.memory=512Mi, -Xmx450m, and readinessProbe periodSeconds=5. Under load spikes it exits with Reason=OOMKilled (Exit Code 137) even though heap usage logged at 410Mi. What is the most likely root cause?",
+             "options": ["Off-heap JVM overhead (Metaspace, thread stacks, direct buffers, native code cache) plus heap pushed container RSS past the 512Mi cgroup limit", "The readinessProbe deleted the pod after returning HTTP 503", "Kubernetes killed the pod because requests.cpu was lower than limits.cpu", "The container image used a non-root UID in the Dockerfile"],
+             "correct_index": 0, "explanation": "Container memory limits enforce total cgroup RSS, not just JVM heap (-Xmx). With -Xmx450m out of 512Mi, Metaspace and thread stacks exceed 512Mi and trigger OOMKilled (137)."},
+            {"id": "h_2", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Terraform State & Replacement",
+             "question": "Reviewing 'terraform plan' after renaming a stateful AWS RDS instance resource block from 'aws_db_instance.main' to 'aws_db_instance.primary', the plan reports '-/+ destroy and then create replacement' with '# aws_db_instance.main will be destroyed'. Which action renames the resource cleanly without downtime?",
+             "options": ["Add a 'moved { from = aws_db_instance.main to = aws_db_instance.primary }' block (or run 'terraform state mv') before applying", "Run 'terraform apply -replace=aws_db_instance.primary'", "Delete terraform.tfstate and re-run 'terraform apply'", "Run 'terraform taint aws_db_instance.main' before apply"],
+             "correct_index": 0, "explanation": "Renaming an HCL address without state mapping makes Terraform plan destroy + recreate. A 'moved' block or 'terraform state mv' updates the state address safely with zero recreation."},
+            {"id": "h_3", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Kubernetes Service Routing",
+             "question": "A newly deployed ClusterIP Service routes zero traffic: 'curl http://billing-svc:8080' hangs/refuses connections, and 'kubectl get endpoints billing-svc' shows '<none>', although 3 billing Pods are Running and Ready. What check pinpoints the mismatch?",
+             "options": ["Compare Service.spec.selector labels against the Pods' metadata.labels (and check targetPort matches containerPort)", "Increase Pod replicas from 3 to 6 in the Deployment", "Switch the Deployment's imagePullPolicy to Always", "Add a livenessProbe with initialDelaySeconds=60 to the Pods"],
+             "correct_index": 0, "explanation": "Empty Endpoints ('<none>') on Ready pods means no pod labels match the Service's selector; endpoints are populated strictly by selector matching plus readiness."},
+            {"id": "h_4", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "GitHub Actions CI/CD",
+             "question": "A CI pipeline deploys two services to staging on every commit using concurrency-disabled workflow runs. Developer A pushes commit C1 (takes 6 min), and 30s later Developer B pushes C2 (takes 2 min), leaving staging running older C1 code after both jobs finish green. Which workflow change fixes this race safely?",
+             "options": ["Set workflow 'concurrency: { group: deploy-staging, cancel-in-progress: false }' (or serialize deploy jobs) so C2 waits behind C1 instead of finishing earlier", "Run both jobs with 'strategy.max-parallel: 2' inside one matrix", "Increase runner timeout-minutes from 15 to 60", "Replace 'on: push' with 'schedule: cron' every 15 minutes"],
+             "correct_index": 0, "explanation": "Unordered parallel deploy jobs allow faster C2 to finish first and later C1 to overwrite staging. A concurrency group queues deploys FIFO while preserving cancellation safety."},
+            {"id": "h_5", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Linux Disk & File Descriptors",
+             "question": "An Nginx server logs 'No space left on device (28)' when writing access logs, yet 'df -h /var/log' shows only 42% disk block usage. Meanwhile 'df -i /var/log' shows IUse% = 100%, or 'lsof +L1' lists a 30GB deleted log file still open. Why wasn't deleting the old file enough if 'lsof +L1' shows it '(deleted)'?",
+             "options": ["An active process still holds an open file descriptor to the unlinked file, preventing the kernel from freeing its disk blocks or inodes until reload/reopen", "ext4 reserves 60% of disk blocks exclusively for root systemd journals", "df -h only reports RAM usage inside /tmp", "Rotating logs requires rebooting the kernel to update the partition table"],
+             "correct_index": 0, "explanation": "Unlinking a filename removes only the directory entry; filesystem blocks remain allocated until every open file descriptor is closed via process reload/logrotate copytruncate/USR1."},
         ]
 
     elif domain == "Data Science":
         easy_mcqs = [
             {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "SQL Aggregations",
-             "question": "In SQL, which clause is used to group table rows sharing the same column values for aggregate calculations?",
+             "question": "In SQL, which clause groups table rows sharing the same column values for aggregate calculations like COUNT or SUM?",
              "options": ["GROUP BY", "ORDER BY", "JOIN ON", "LIMIT"],
-             "correct_index": 0, "explanation": "GROUP BY partitions rows into summary groups for aggregates like COUNT, SUM, and AVG."},
-            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Pandas Data Cleaning",
-             "question": "In Pandas, which method is used to replace NaN / missing values with a designated constant or column mean?",
+             "correct_index": 0, "explanation": "GROUP BY partitions rows into summary groups for aggregate functions such as COUNT, SUM, and AVG."},
+            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Pandas Missing Values",
+             "question": "In Pandas, which method replaces NaN / missing values with a designated constant or column mean?",
              "options": ["df.fillna()", "df.dropna()", "df.pop()", "df.groupby()"],
-             "correct_index": 0, "explanation": "fillna() imputes missing values; dropna() deletes rows/columns containing missing values."},
+             "correct_index": 0, "explanation": "fillna() imputes missing values, whereas dropna() removes rows or columns containing NaNs."},
             {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Descriptive Statistics",
-             "question": "Why is the Median often preferred over the Mean when analyzing skewed salary or income data?",
-             "options": ["The Median is robust and not skewed by extreme outliers", "The Mean cannot be calculated for numbers", "The Median requires less disk space", "The Mean is always equal to zero"],
-             "correct_index": 0, "explanation": "Median represents the 50th percentile and remains stable in the presence of extreme outliers."},
-            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Database Relationships",
+             "question": "Why is the Median often preferred over the Mean when summarizing right-skewed income or latency data?",
+             "options": ["The Median is robust to extreme high outliers", "The Mean cannot be calculated for positive numbers", "The Median uses integer division only", "The Mean is always equal to the mode"],
+             "correct_index": 0, "explanation": "The median (50th percentile) resists extreme tail outliers, whereas the arithmetic mean shifts strongly toward outliers."},
+            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Relational Keys",
              "question": "What is the primary role of a Foreign Key in relational database modeling?",
-             "options": ["To enforce referential integrity between records in two related tables", "To encrypt user passwords", "To sort query outputs automatically", "To compress tabular files"],
-             "correct_index": 0, "explanation": "Foreign keys ensure values in child tables correspond to valid primary keys in parent tables."},
-            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "SQL Filtering",
-             "question": "What is the critical distinction between WHERE and HAVING in SQL queries?",
-             "options": ["WHERE filters individual rows before aggregation; HAVING filters aggregated groups after GROUP BY", "WHERE only works on strings; HAVING works on integers", "HAVING is for joins only", "WHERE cannot be used in SELECT queries"],
-             "correct_index": 0, "explanation": "WHERE filters raw rows prior to aggregation; HAVING filters the post-aggregation groups."},
-            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Pandas Indexing",
+             "options": ["To enforce referential integrity between child rows and referenced parent primary keys", "To encrypt user passwords", "To sort SELECT query outputs automatically", "To compress numeric columns on disk"],
+             "correct_index": 0, "explanation": "Foreign keys enforce valid parent-child links across tables so orphan references cannot be inserted."},
+            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "SQL WHERE vs HAVING",
+             "question": "What is the key execution distinction between WHERE and HAVING in SQL queries?",
+             "options": ["WHERE filters individual rows before aggregation; HAVING filters aggregated groups after GROUP BY", "WHERE only compares strings; HAVING compares integers", "HAVING is used exclusively inside JOIN clauses", "WHERE cannot filter indexed columns"],
+             "correct_index": 0, "explanation": "WHERE removes raw rows prior to grouping, whereas HAVING evaluates conditions on post-GROUP BY aggregates."},
+            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Pandas Selection",
              "question": "In Pandas, how does 'df.iloc' differ fundamentally from 'df.loc'?",
-             "options": ["'df.iloc' accesses data strictly by integer index positions, whereas 'df.loc' accesses data by labels/names", "'df.iloc' only reads strings", "'df.loc' deletes selected rows", "'df.iloc' modifies data permanently on disk"],
-             "correct_index": 0, "explanation": "iloc is integer-location based (0 to length-1); loc is label/name based."},
-            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Data Visualization",
-             "question": "Which chart type is most appropriate for visualizing the frequency distribution of a continuous numerical variable?",
-             "options": ["Histogram", "Pie Chart", "Treemap", "Radar Chart"],
-             "correct_index": 0, "explanation": "Histograms bin continuous values into intervals to display empirical probability distributions."},
-            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Feature Engineering",
-             "question": "What is the primary objective of Min-Max feature normalization?",
-             "options": ["To scale numerical features into a standard bounded range (typically 0 to 1)", "To convert numbers into categorical strings", "To delete rows with missing data", "To double the variance of the dataset"],
-             "correct_index": 0, "explanation": "Min-Max normalization rescales features to [0, 1], preventing large-magnitude features from dominating distance metrics."},
-            # 2 Core CS Easy
-            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Algorithmic Complexity",
+             "options": ["'df.iloc' indexes strictly by integer positions, whereas 'df.loc' indexes by row/column labels or boolean masks", "'df.iloc' only reads string columns", "'df.loc' deletes selected rows permanently", "'df.iloc' mutates CSV files on disk"],
+             "correct_index": 0, "explanation": "iloc performs 0-based positional indexing; loc looks up explicit index/column labels."},
+            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Data Distributions",
+             "question": "Which chart type is most appropriate for visualizing the empirical frequency distribution of a continuous numerical variable?",
+             "options": ["Histogram", "Pie Chart", "Stacked Bar Chart of Categories", "Sankey Diagram"],
+             "correct_index": 0, "explanation": "Histograms partition continuous numerical ranges into bins and show observation counts or density per bin."},
+            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Feature Scaling",
+             "question": "What is the primary objective of Min-Max feature scaling?",
+             "options": ["To linearly rescale numerical features into a bounded range, typically [0, 1]", "To convert numeric columns into one-hot strings", "To drop rows containing outliers", "To make variance equal to zero"],
+             "correct_index": 0, "explanation": "Min-Max scaling normalizes each feature into [0, 1] so large-scale attributes do not dominate distance calculations."},
+            {"id": "e_9", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "SQL Deduplication",
+             "question": "Which SQL clause ensures duplicate rows are eliminated from the final result set of a SELECT query?",
+             "options": ["SELECT DISTINCT", "SELECT UNIQUE_KEY", "ORDER BY UNIQUE", "GROUP OFFSET"],
+             "correct_index": 0, "explanation": "SELECT DISTINCT deduplicates identical projected output rows before returning results."},
+            {"id": "e_10", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Statistical Hypothesis Testing",
+             "question": "In frequentist A/B testing with significance level alpha = 0.05, what does a p-value of 0.01 justify?",
+             "options": ["Rejecting the null hypothesis because observing a result this extreme by chance is below the 5% threshold", "Confirming the alternative hypothesis has a 99% revenue lift", "Increasing sample size until p reaches 0.50", "Discarding all control-group observations"],
+             "correct_index": 0, "explanation": "A p-value below alpha (0.01 < 0.05) rejects the null hypothesis under the configured Type I error threshold."},
+            {"id": "e_11", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Pandas Aggregations",
+             "question": "Which Pandas method computes summary statistics (count, mean, std, quartiles) across numeric DataFrame columns in one call?",
+             "options": ["df.describe()", "df.pivot()", "df.melt()", "df.astype()"],
+             "correct_index": 0, "explanation": "df.describe() returns count, mean, standard deviation, min, quartiles, and max for numerical columns."},
+            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Binary Search",
              "question": "What is the worst-case time complexity of binary search on a sorted array of N elements?",
              "options": ["O(log N)", "O(1)", "O(N)", "O(N^2)"],
-             "correct_index": 0, "explanation": "Binary search halves the search space with each comparison, running in O(log N) time."},
-            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Memory Locality",
-             "question": "Why do contiguous array data structures generally offer faster sequential scanning than linked pointer nodes?",
-             "options": ["Because contiguous memory addresses exploit CPU hardware cache line prefetching (spatial locality)", "Because linked lists cannot store numbers", "Because arrays do not require RAM", "Because pointer dereferencing uses zero CPU cycles"],
-             "correct_index": 0, "explanation": "Spatial locality allows CPU caches to load whole memory blocks, accelerating contiguous array traversals."}
+             "correct_index": 0, "explanation": "Binary search halves the remaining search interval on every comparison, yielding O(log N) worst-case time."},
+            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Cache Locality",
+             "question": "Why do contiguous numerical arrays generally scan faster than pointer-linked lists during vectorized analytics?",
+             "options": ["Contiguous memory exploits CPU hardware cache-line prefetching (spatial locality) and SIMD instructions", "Linked lists cannot store IEEE floats", "Arrays bypass system RAM entirely", "Pointer dereferencing runs on a separate network card"],
+             "correct_index": 0, "explanation": "Contiguous storage packs elements into sequential cache lines, minimizing cache misses and enabling SIMD loops."},
+            {"id": "cs_3_e", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Database Indexes",
+             "question": "What trade-off does adding a B-Tree index to a frequently updated transactional table introduce?",
+             "options": ["Faster indexed reads/lookups at the cost of extra disk storage and slower INSERT/UPDATE/DELETE maintenance", "Faster INSERTs but slower point-lookup SELECTs", "Automatic deduplication of all non-key columns", "Zero disk usage for table rows"],
+             "correct_index": 0, "explanation": "B-Tree indexes accelerate lookups and range scans, while writes must maintain both table heap and index pages."},
         ]
         medium_mcqs = [
             {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "SQL Window Functions",
-             "question": "In SQL analytical window queries, what is the difference between RANK() and DENSE_RANK() when ties occur?",
-             "options": ["RANK() skips subsequent rank numbers after ties (e.g. 1, 2, 2, 4); DENSE_RANK() assigns consecutive rank numbers (e.g. 1, 2, 2, 3)", "RANK() only works with dates", "DENSE_RANK() deletes tie rows", "RANK() assigns negative integers to ties"],
-             "correct_index": 0, "explanation": "RANK produces rank gaps after duplicate ties; DENSE_RANK maintains dense consecutive ordering."},
-            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Data Preprocessing",
-             "question": "When training predictive models on severely imbalanced fraud data (99% non-fraud, 1% fraud), why is Accuracy misleading?",
-             "options": ["Because a trivial model that always predicts 'non-fraud' achieves 99% accuracy while detecting zero actual fraud cases", "Because accuracy cannot be represented as a percentage", "Because accuracy is only for regression models", "Because imbalanced datasets cause math division errors"],
-             "correct_index": 0, "explanation": "High baseline class prevalence creates deceptive accuracy figures; Precision, Recall, and PR-AUC are required."},
-            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Evaluation & Validation",
-             "question": "How does data leakage occur during feature scaling or imputation?",
-             "options": ["Fitting an imputer or scaler on the entire dataset (including test set) before performing the train/test split", "Writing code in Python instead of SQL", "Saving files as CSV instead of JSON", "Splitting data 80/20 randomly"],
-             "correct_index": 0, "explanation": "Fitting scalers on test data leaks test distribution statistics into model training, leading to over-optimistic performance."},
-            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Model Generalization",
-             "question": "What is the primary advantage of K-Fold Cross-Validation over a single static train/test split?",
-             "options": ["It evaluates model performance across multiple distinct validation folds, reducing variance in performance estimates", "It guarantees 100% training accuracy", "It reduces dataset size by K times", "It eliminates the need for test data completely"],
-             "correct_index": 0, "explanation": "K-fold cross-validation averages validation metrics across K iterations, yielding robust generalization estimates."},
-            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Pandas Relational Operations",
-             "question": "In Pandas, what does 'df1.merge(df2, on=\"id\", how=\"inner\")' produce?",
-             "options": ["A DataFrame containing only rows whose 'id' key exists in BOTH df1 and df2", "A DataFrame containing all rows from df1 and none from df2", "A vertical concatenation of both tables", "A summary statistics table"],
-             "correct_index": 0, "explanation": "Inner merge retains only records with matching join keys across both DataFrames."},
-            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Overfitting Diagnosis",
-             "question": "During model iteration, if training error continues decreasing while validation error begins steadily climbing, what is happening?",
-             "options": ["The model is overfitting to training noise and losing generalization ability", "The model is underfitting", "The training dataset is too large", "The learning rate is zero"],
-             "correct_index": 0, "explanation": "Diverging training and validation loss curves are the classic signature of model overfitting."},
-            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Classification Metrics",
-             "question": "In medical disease detection where missing a positive patient has grave consequences, which metric should be prioritized?",
-             "options": ["Recall (Sensitivity) to minimize False Negatives", "Precision to maximize False Negatives", "Specificity to ignore positive cases", "Accuracy alone"],
-             "correct_index": 0, "explanation": "High recall minimizes false negatives, ensuring individuals with the condition are identified."},
-            # 1 Core CS Medium
-            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Columnar Storage",
-             "question": "Why is columnar storage (e.g. Apache Parquet) vastly faster than row storage (e.g. CSV) for analytical aggregate queries?",
-             "options": ["Analytical queries typically project only a few columns; columnar formats only read the required column blocks from disk, minimizing I/O", "Columnar formats delete unused data permanently", "CSV files cannot be compressed", "Parquet files run on GPUs only"],
-             "correct_index": 0, "explanation": "Columnar formats enable column pruning and vector compression, drastically reducing disk read bandwidth for analytics."}
+             "question": "In SQL window queries, what output do RANK() and DENSE_RANK() produce on values [100, 90, 90, 80] sorted descending?",
+             "options": ["RANK() produces 1, 2, 2, 4; DENSE_RANK() produces 1, 2, 2, 3", "RANK() produces 1, 2, 3, 4; DENSE_RANK() produces 1, 2, 2, 4", "Both functions omit the second 90 row", "DENSE_RANK() assigns ties to rank 0"],
+             "correct_index": 0, "explanation": "RANK() leaves a gap equal to tie count (skipping 3), while DENSE_RANK() assigns consecutive integers without gaps."},
+            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Class Imbalance",
+             "question": "When evaluating a fraud classifier on transactions with 99.5% non-fraud and 0.5% fraud, why is Accuracy alone misleading?",
+             "options": ["A dummy model predicting 'non-fraud' for every row gets 99.5% accuracy while achieving 0% fraud recall", "Accuracy cannot be computed for binary targets", "False positives are ignored in precision calculations", "Imbalanced targets cause floating-point underflow"],
+             "correct_index": 0, "explanation": "Accuracy reflects majority class dominance; Precision-Recall AUC, F1, and Recall expose zero detection on rare positives."},
+            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Data Leakage",
+             "question": "How does preprocessing cause data leakage in a tabular cross-validation pipeline?",
+             "options": ["Fitting a StandardScaler or SimpleImputer on the combined dataset before splitting into train and validation folds", "Using sklearn Pipeline inside GridSearchCV", "Dropping an ID column prior to modeling", "Evaluating RMSE on the holdout test split"],
+             "correct_index": 0, "explanation": "Computing global means/variances before splitting leaks validation distribution parameters into training transforms."},
+            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Cross-Validation",
+             "question": "Why is Stratified K-Fold preferred over standard K-Fold when validating a rare-event binary classifier?",
+             "options": ["Stratified K-Fold preserves the minority class proportion inside every fold, stabilizing fold validation metrics", "Stratified K-Fold oversamples minority rows in test sets", "Standard K-Fold trains only on one fold", "Stratified K-Fold doubles feature dimensionality"],
+             "correct_index": 0, "explanation": "Stratification prevents an unlucky random split from yielding a fold with nearly zero positive labels."},
+            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Pandas Joins",
+             "question": "When merging orders (10k rows) with customers (2k rows) via 'orders.merge(customers, on=\"customer_id\", how=\"left\")', the result grows unexpectedly to 14k rows. What happened?",
+             "options": ["'customers' contains duplicate 'customer_id' values causing one-to-many row multiplication during the merge", "left merge automatically inserts empty summary rows", "orders with NULL customer_id were duplicated 5 times", "merge() appended customers columns vertically"],
+             "correct_index": 0, "explanation": "Duplicate keys in the right DataFrame match multiple times per left row, multiplying output row count; validate='many_to_one' catches this."},
+            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Bias-Variance Tradeoff",
+             "question": "A gradient-boosted tree shows 0.02 log-loss on training folds and 0.68 log-loss on validation folds after increasing max_depth to 15. Which diagnosis fits?",
+             "options": ["High variance / overfitting: the deep trees are memorizing training noise instead of general patterns", "High bias / underfitting due to too few features", "Perfect calibration across all cohorts", "Test-set features were scaled with log1p"],
+             "correct_index": 0, "explanation": "A wide train-vs-validation performance gap combined with high model depth points directly to overfitting."},
+            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Precision vs Recall",
+             "question": "In high-risk medical screening where missed diagnoses carry severe clinical harm, which threshold trade-off is usually prioritized?",
+             "options": ["Higher Recall (Sensitivity) to minimize False Negatives, accepting more confirmatory follow-ups", "Higher Precision by raising threshold to 0.99", "Maximizing raw Accuracy regardless of class balance", "Minimizing True Positives"],
+             "correct_index": 0, "explanation": "Raising Recall minimizes False Negatives (missed patients) when missing a true positive is far costlier than a false alarm."},
+            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Columnar Formats",
+             "question": "Why does an analytical warehouse query ('SELECT SUM(revenue) FROM events WHERE year=2025') run vastly faster over Apache Parquet than CSV?",
+             "options": ["Parquet stores values by column and keeps min/max row-group stats, reading only the 'revenue' and 'year' column blocks instead of parsing full rows", "Parquet stores precomputed SUMs for every possible WHERE clause", "CSV files cannot be read sequentially in Python", "Parquet strips all decimal digits to shorten reads"],
+             "correct_index": 0, "explanation": "Column pruning and row-group metadata skip irrelevant columns and blocks, dramatically cutting I/O bandwidth."},
+        ]
+        hard_mcqs = [
+            {"id": "h_1", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "SQL JOIN & Filter Trap",
+             "question": "An analyst runs:\n`SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE o.status = 'paid' GROUP BY u.id;`\nWhy are users with zero paid orders silently missing from the result?",
+             "options": ["The WHERE clause checks 'o.status = paid' after the LEFT JOIN, discarding unmatched rows where o.status is NULL; moving the filter into the ON clause preserves zero-order users", "LEFT JOIN discards any user with zero matching orders before WHERE executes", "COUNT(o.id) raises an error on NULLs and drops the group", "GROUP BY u.id filters out rows where COUNT equals zero"],
+             "correct_index": 0, "explanation": "Filtering the nullable right table in WHERE turns a LEFT JOIN into an effective INNER JOIN; placing `o.status = 'paid'` in the JOIN ON predicate keeps unmatched left rows."},
+            {"id": "h_2", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Temporal Data Leakage",
+             "question": "A customer churn model trained with random 5-fold CV reaches 0.94 ROC-AUC offline, yet scores 0.58 ROC-AUC when scored daily in production. Inspection reveals 'days_since_last_support_ticket' was computed from full event history before splitting rows across months. What caused the drop?",
+             "options": ["Random CV mixed future customer behavior from later months into training folds (temporal leakage), whereas time-ordered validation blocks future-to-past leakage", "StandardScaler was omitted on categorical ZIP codes", "Production inference ran on 64-bit floats instead of 32-bit floats", "ROC-AUC decreases linearly whenever dataset size exceeds 100k rows"],
+             "correct_index": 0, "explanation": "Time-series/panel entities need time-based split boundaries and point-in-time feature cutoffs; random k-fold leaks future events into past predictions."},
+            {"id": "h_3", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "A/B Experiment Novelty & Peeking",
+             "question": "An A/B test configured for a fixed 2-week horizon (N=20,000 per arm) is checked every hour; on Day 2 p=0.03 and a teammate wants to stop early and ship Variant B. Why is stopping immediately statistically invalid without a sequential testing correction?",
+             "options": ["Repeated peeking inflates the cumulative false-positive rate well above alpha=0.05 (optional stopping bias) and exaggerates early novelty effects", "Chi-square tests require sample sizes divisible by 14", "Stopping early lowers statistical power below zero", "Standard error increases linearly with additional samples"],
+             "correct_index": 0, "explanation": "Unadjusted repeated significance testing turns multiple looks into family-wise Type I error inflation; sequential alpha spending or fixed horizons are required."},
+            {"id": "h_4", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "SQL Count Distinct Fan-Out",
+             "question": "Joining `orders (1 row/order)` with both `order_items (avg 3 rows/order)` and `order_payments (avg 2 rows/order)` on `order_id`, an analyst computes `SUM(o.total_amount)` and gets 6x the real revenue. Which SQL rewrite fixes this fan-out cleanly?",
+             "options": ["Pre-aggregate `order_items` and `order_payments` to 1 row per `order_id` in CTEs before joining `orders`", "Replace INNER JOIN with CROSS JOIN to deduplicate totals", "Use `SUM(DISTINCT o.total_amount)` across the entire dataset", "Move `SUM(o.total_amount)` into a HAVING clause"],
+             "correct_index": 0, "explanation": "Joining two 1-to-many child tables multiplies rows (3x2=6); DISTINCT fails whenever two different orders share the same dollar total. Pre-aggregating CTEs preserves exact grain."},
+            {"id": "h_5", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Regression Multicollinearity",
+             "question": "After adding `income_usd` and `income_eur` (almost exact linear multiples, VIF > 100) into an unregularized OLS linear regression predicting loan default, overall R^2 barely changes while the two income coefficients flip to large opposite signs (+4.2 and -4.1) with high p-values. What does this indicate?",
+             "options": ["Severe multicollinearity inflates coefficient variance and makes individual weights unstable without necessarily hurting in-sample R^2", "Target leakage from the holdout set reversed the sign of both features", "Gradient descent diverged because the learning rate was 0.001", "The target column must be binary-encoded before computing VIF"],
+             "correct_index": 0, "explanation": "Collinear predictors make X^T X nearly singular, causing huge offsetting weights and inflated standard errors; dropping one redundant feature or applying Ridge stabilizes estimates."},
         ]
 
     elif domain == "AI / ML":
         easy_mcqs = [
-            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "ML Fundamentals",
-             "question": "What is the core difference between Supervised Learning and Unsupervised Learning?",
-             "options": ["Supervised learning trains on labeled input-output pairs; Unsupervised learning discovers hidden patterns in unlabeled data", "Supervised learning runs without algorithms", "Unsupervised learning requires humans to label every data point", "Supervised learning cannot predict numbers"],
-             "correct_index": 0, "explanation": "Supervised learning uses ground-truth labels; unsupervised learning clusters or reduces dimensionality without labels."},
-            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Overfitting Concepts",
-             "question": "Which empirical symptom most clearly indicates an overfitted Machine Learning model?",
-             "options": ["Very low training error combined with significantly higher validation error", "High error on both training and validation sets", "Zero parameters in the neural network", "Model predictions that never change"],
-             "correct_index": 0, "explanation": "Overfitting occurs when a model memorizes training noise, degrading validation performance."},
-            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Neural Network Activations",
-             "question": "What is the mathematical definition of the standard ReLU (Rectified Linear Unit) activation function?",
+            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Learning Paradigms",
+             "question": "What distinguishes Supervised Learning from Unsupervised Learning?",
+             "options": ["Supervised learning trains on labeled input-target pairs; unsupervised learning finds structure in unlabeled inputs", "Supervised learning runs without loss functions", "Unsupervised learning requires human labels on every batch", "Supervised learning applies only to image data"],
+             "correct_index": 0, "explanation": "Supervised models learn input-to-label mappings from ground truth; unsupervised methods cluster or embed unlabeled data."},
+            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Overfitting Symptoms",
+             "question": "Which empirical loss curve pattern clearly signals an overfitted neural network?",
+             "options": ["Near-zero training loss paired with significantly rising validation loss", "High loss on both training and validation splits", "Constant zero gradients on every epoch", "Identical predictions for all samples"],
+             "correct_index": 0, "explanation": "Overfitting occurs when capacity memorizes training samples instead of generalizing to unseen validation data."},
+            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Activation Functions",
+             "question": "What is the mathematical definition of the standard ReLU activation function?",
              "options": ["f(x) = max(0, x)", "f(x) = 1 / (1 + e^-x)", "f(x) = x^2", "f(x) = tanh(x)"],
-             "correct_index": 0, "explanation": "ReLU returns x for positive inputs and 0 for negative inputs, offering fast computation and mitigating vanishing gradients."},
-            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Embeddings & Representations",
-             "question": "In modern Natural Language Processing, what is an Embedding?",
-             "options": ["A dense numerical vector that maps words or tokens into a continuous semantic coordinate space", "A dictionary of spelling corrections", "An encrypted database password", "A physical microchip"],
-             "correct_index": 0, "explanation": "Embeddings represent tokens or entities as dense continuous vectors where geometric proximity reflects semantic similarity."},
-            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Training Terminology",
-             "question": "In deep learning model training, what is the definition of one 'Epoch'?",
-             "options": ["One complete forward and backward pass of the entire training dataset through the model", "The time it takes to save a file", "Processing a single training sample", "A single GPU clock cycle"],
-             "correct_index": 0, "explanation": "An epoch represents one full iteration through all training samples in the dataset."},
-            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Optimization Basics",
-             "question": "What is the function of the 'Learning Rate' hyperparameter in Gradient Descent?",
-             "options": ["It scales the step size taken in the direction of the negative gradient during parameter updates", "It determines the number of layers in a neural network", "It controls internet download speed", "It sets the dataset train/test ratio"],
-             "correct_index": 0, "explanation": "The learning rate scales parameter gradient updates; too large causes divergence, too small causes slow convergence."},
-            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Classification Outputs",
-             "question": "Which activation function is standard in the output layer of a binary classification neural network?",
-             "options": ["Sigmoid", "Softmax with 10 classes", "Linear Identity", "Step function"],
-             "correct_index": 0, "explanation": "Sigmoid squashes real-valued outputs into a [0, 1] probability range for binary decisions."},
-            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Data Encoding",
-             "question": "What does One-Hot Encoding do to a categorical feature with N distinct classes?",
-             "options": ["Creates N binary indicator columns where exactly one column is 1 and the rest are 0", "Replaces categories with random floats", "Deletes categories with few occurrences", "Converts all categories into a single integer"],
-             "correct_index": 0, "explanation": "One-hot encoding represents discrete categories as orthogonal binary vectors."},
-            # 2 Core CS Easy
-            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Matrix Algebra",
-             "question": "If matrix A has dimensions (M x K) and matrix B has dimensions (K x N), what are the dimensions of matrix product C = A * B?",
+             "correct_index": 0, "explanation": "ReLU passes positive values linearly and zeros out negative pre-activations: max(0, x)."},
+            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Vector Embeddings",
+             "question": "In modern NLP and retrieval systems, what is an Embedding?",
+             "options": ["A dense continuous numerical vector encoding semantic meaning so related concepts sit closer in vector space", "A regex lookup dictionary of misspellings", "An asymmetric encryption hash", "A GPU hardware driver"],
+             "correct_index": 0, "explanation": "Embeddings project discrete text/items into dense continuous geometry where cosine/dot proximity reflects meaning."},
+            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Training Epochs",
+             "question": "In gradient-based training, what does one 'Epoch' represent?",
+             "options": ["One full pass over the entire training dataset", "One gradient step on a single sample", "Saving one checkpoint file to disk", "Evaluating one token during inference"],
+             "correct_index": 0, "explanation": "An epoch equals traversing all batches of the training set once; multiple gradient steps happen within an epoch."},
+            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Learning Rate",
+             "question": "What role does the 'Learning Rate' hyperparameter play in Gradient Descent?",
+             "options": ["It scales the parameter update step size opposite to the loss gradient", "It fixes the vocabulary size of the tokenizer", "It defines the validation split percentage", "It sets batch GPU memory allocation"],
+             "correct_index": 0, "explanation": "Learning rate controls step magnitude along the negative gradient; too high diverges, too low stalls."},
+            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Binary Output Activation",
+             "question": "Which output activation function produces a calibrated [0, 1] class probability for single-label binary classification?",
+             "options": ["Sigmoid", "Softmax over 10 outputs", "Unbounded ReLU", "Argmax"],
+             "correct_index": 0, "explanation": "Sigmoid maps real logits to probabilities in (0, 1) suited for binary cross-entropy loss."},
+            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Categorical Encoding",
+             "question": "How does One-Hot Encoding transform a nominal feature having N distinct categories?",
+             "options": ["Creates N binary indicator features where one index equals 1 and the other N-1 equal 0", "Maps each category string to sequential integers 1..N assuming ordinal order", "Hashes categories into floating weights", "Deletes infrequent categories automatically"],
+             "correct_index": 0, "explanation": "One-hot encoding creates orthogonal binary indicators without implying artificial numerical ordering."},
+            {"id": "e_9", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "RAG Chunking",
+             "question": "Why are long documents split into overlapping text chunks before indexing into a Retrieval-Augmented Generation (RAG) vector store?",
+             "options": ["So dense retrieval stays within embedding/LLM context limits without cutting facts in half at hard boundaries", "Because cosine similarity only accepts strings under 20 bytes", "To prevent PostgreSQL tables from supporting SQL", "Because GPUs cannot batch strings longer than one sentence"],
+             "correct_index": 0, "explanation": "Overlap preserves sentence continuity across boundaries while keeping chunk length tightly focused for precise semantic retrieval."},
+            {"id": "e_10", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "PyTorch Evaluation Mode",
+             "question": "In PyTorch, what happens if you forget to call 'model.eval()' before running validation or test inference?",
+             "options": ["Layers like Dropout remain active and BatchNorm uses mini-batch stats instead of running averages, distorting outputs", "PyTorch automatically raises a RuntimeError on forward()", "Model weights are deleted from GPU VRAM", "All tensors convert from float32 to int8"],
+             "correct_index": 0, "explanation": "model.eval() disables Dropout randomness and switches BatchNorm to frozen population running statistics."},
+            {"id": "e_11", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Cosine Similarity",
+             "question": "What does Cosine Similarity measure between two non-zero embedding vectors A and B?",
+             "options": ["The cosine of the angle between them, independent of vector Euclidean magnitude", "The sum of elementwise absolute differences", "The exact product of their string lengths", "The L2 squared Euclidean norm alone"],
+             "correct_index": 0, "explanation": "Cosine similarity normalizes dot product by vector norms, measuring directional alignment from -1 to +1."},
+            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Matrix Dimensions",
+             "question": "If matrix A has shape (M x K) and matrix B has shape (K x N), what is the shape of matrix product C = A * B?",
              "options": ["(M x N)", "(K x K)", "(M x M)", "(N x M)"],
-             "correct_index": 0, "explanation": "Matrix multiplication contracts the inner dimension K, yielding an (M x N) result matrix."},
-            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Hardware Architecture",
-             "question": "Why are GPUs fundamentally faster than CPUs for training deep neural networks?",
-             "options": ["GPUs have thousands of parallel SIMD arithmetic cores tailored for high-throughput matrix multiplications", "GPUs have faster clock speeds than any CPU", "GPUs do not require electrical power", "CPUs cannot perform floating point math"],
-             "correct_index": 0, "explanation": "GPUs feature massive parallel core concurrency optimized for SIMD tensor and matrix arithmetic."}
+             "correct_index": 0, "explanation": "Matrix multiplication contracts inner dimension K, producing shape (M x N)."},
+            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: GPU Parallelism",
+             "question": "Why do GPUs dramatically outperform CPUs on large dense neural network matrix multiplications?",
+             "options": ["GPUs schedule thousands of concurrent SIMT/SIMD arithmetic cores and high-bandwidth VRAM tailored for tensor ops", "GPUs have higher single-thread clock speeds than any CPU", "GPUs never transfer tensors over PCIe", "CPUs cannot execute IEEE floating-point arithmetic"],
+             "correct_index": 0, "explanation": "GPUs trade large per-core control logic for massive parallel ALU arrays and memory bandwidth suited to GEMM."},
+            {"id": "cs_3_e", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Floating Point Precision",
+             "question": "Why is mixed precision (FP16 / BF16) widely used when training large transformers on modern accelerators?",
+             "options": ["Half-precision halves activation/weight memory footprint and exploits faster Tensor Core matrix throughput", "FP16 guarantees higher numerical accuracy than FP64", "BF16 eliminates the need for backpropagation", "FP16 stores two characters per byte"],
+             "correct_index": 0, "explanation": "BF16/FP16 halves memory bandwidth and VRAM usage while unlocking high-throughput Tensor Core instructions."},
         ]
         medium_mcqs = [
             {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Loss Functions",
-             "question": "Why is Binary Cross-Entropy loss preferred over Mean Squared Error (MSE) for binary classification?",
-             "options": ["Cross-Entropy penalizes confident incorrect probability predictions much more severely and avoids gradient saturation", "MSE cannot be calculated for fractions", "Cross-Entropy is only for text data", "MSE requires matrix inversion"],
-             "correct_index": 0, "explanation": "Cross-entropy loss steepens gradients when probabilities are wrong, speeding up gradient descent compared to MSE."},
-            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Regularization Techniques",
-             "question": "How does Dropout regularization reduce overfitting during neural network training?",
-             "options": ["It randomly deactivates a fraction of neurons on each training step, preventing co-adaptation of features", "It permanently deletes network weights", "It stops training after 10 epochs", "It rounds all weights to zero"],
-             "correct_index": 0, "explanation": "Dropout prevents units from co-adapting by randomly zeroing activations during forward passes."},
-            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Evaluation Metrics",
-             "question": "What is the harmonic mean of Precision and Recall known as in classification benchmarks?",
-             "options": ["F1-Score", "ROC-AUC", "Mean Average Precision (mAP)", "Cohen's Kappa"],
-             "correct_index": 0, "explanation": "F1-Score is 2 * (Precision * Recall) / (Precision + Recall), balancing precision and recall."},
-            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Training Dynamics",
-             "question": "What is the primary benefit of a 'Learning Rate Warmup' schedule in transformer training?",
-             "options": ["It prevents unstable gradient updates during early iterations when model weights are random", "It speeds up file saving", "It eliminates the need for backpropagation", "It guarantees zero training loss"],
-             "correct_index": 0, "explanation": "Warmup gradually ramps up learning rate from 0, preventing divergence when initial parameters and momentum are uncalibrated."},
-            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Confusion Matrix Analysis",
-             "question": "In a spam classifier, what does a False Positive represent?",
-             "options": ["An important legitimate email was incorrectly classified as spam", "A spam email was classified as spam", "A spam email slipped into the primary inbox", "An email failed to send"],
-             "correct_index": 0, "explanation": "False positive: Ground truth negative (legitimate) is erroneously predicted as positive (spam)."},
-            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Tokenization Mechanics",
-             "question": "Why do modern LLMs use subword tokenization (like BPE) rather than whole-word tokenization?",
-             "options": ["Subword tokenization handles rare and unseen compound words by decomposing them, keeping vocabulary size bounded", "Whole-word tokenization runs faster on GPUs", "Subwords eliminate punctuation marks", "BPE encrypts text before training"],
-             "correct_index": 0, "explanation": "Subword tokenizers split rare words into known subword pieces, eliminating out-of-vocabulary (OOV) tokens."},
-            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "LLM Sampling",
-             "question": "During LLM text generation, how does increasing the 'Temperature' hyperparameter affect token generation?",
-             "options": ["It flattens the softmax probability distribution, increasing token variety and randomness", "It increases model GPU temperature physically", "It forces the model to pick only the single top token", "It stops generation immediately"],
-             "correct_index": 0, "explanation": "Dividing logits by a higher temperature flattens output probabilities, allowing less probable tokens to be sampled."},
-            # 1 Core CS Medium
-            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Sparse Data Structures",
-             "question": "In large-scale graph neural networks and bag-of-words pipelines, why is Compressed Sparse Row (CSR) format used?",
-             "options": ["It stores only non-zero values and their index pointers, reducing memory from O(N^2) to O(non-zeros)", "It converts floats to strings", "It compresses files into GZIP archives", "It only supports binary values"],
-             "correct_index": 0, "explanation": "CSR stores indices and non-zero entries, preventing massive memory allocation for sparse matrices."}
+             "question": "Why is Binary Cross-Entropy preferred over Mean Squared Error (MSE) when training logistic/sigmoid classifiers?",
+             "options": ["Cross-entropy cancels sigmoid saturation gradients and penalizes confident wrong predictions strongly", "MSE cannot differentiate positive targets", "Cross-entropy removes all local minima", "MSE requires matrix inversion on every step"],
+             "correct_index": 0, "explanation": "MSE multiplied by tiny sigmoid derivative stalls updates near 0 or 1; cross-entropy keeps gradients proportional to error."},
+            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Dropout Mechanics",
+             "question": "During inference after training with Dropout(p=0.5), why are activations scaled (inverted dropout during training) rather than zeroed?",
+             "options": ["To keep the expected activation magnitude consistent between stochastic training and deterministic inference", "Because PyTorch loses random number generators in eval mode", "Scaling increases test-time batch latency cleanly", "To zero out negative ReLU neurons during testing"],
+             "correct_index": 0, "explanation": "Training drops p fraction of units and scales survivors by 1/(1-p), so inference runs full deterministic networks without expectation shift."},
+            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Classification Tradeoffs",
+             "question": "What does the F1-Score compute, and when is it more informative than ROC-AUC?",
+             "options": ["The harmonic mean of Precision and Recall at a specific threshold, useful under severe positive class imbalance", "The geometric mean of Accuracy and Specificity", "The integral of true-positive vs false-negative rates", "The linear difference between Recall and Precision"],
+             "correct_index": 0, "explanation": "F1 penalizes extreme imbalance between precision and recall at the operating threshold without being inflated by abundant true negatives."},
+            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "AdamW Warmup",
+             "question": "Why do transformer training recipes combine AdamW with a linear Learning Rate Warmup over early steps?",
+             "options": ["Early adaptive variance estimates are noisy when weights are random; warmup avoids large destabilizing early steps", "Warmup skips computing gradients for the first 10 epochs", "Warmup permanently freezes LayerNorm parameters", "AdamW rejects non-zero learning rates at step 0"],
+             "correct_index": 0, "explanation": "Warmup lets Adam's second-moment statistics stabilize before taking full learning-rate steps on deep attention layers."},
+            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Gradient Clipping",
+             "question": "When training a deep sequence model, you see loss spike abruptly to NaN on one noisy batch. Which optimizer safeguard directly bounds this failure?",
+             "options": ["Global gradient norm clipping (e.g. clip_grad_norm_ at 1.0)", "Increasing weight decay to 10.0", "Replacing Softmax with Identity", "Removing validation eval loops"],
+             "correct_index": 0, "explanation": "Norm clipping rescales the entire gradient vector when its L2 norm exceeds a threshold, halting exploding gradient steps."},
+            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Subword Tokenization",
+             "question": "Why do modern LLMs adopt subword tokenization (BPE / WordPiece) instead of pure word-level or byte-level vocabularies?",
+             "options": ["Subwords avoid out-of-vocabulary failures on rare words while keeping sequence lengths much shorter than raw bytes", "Word-level tokenizers cannot handle English spaces", "Subwords eliminate attention memory complexity", "Byte-level tokenizers cannot encode UTF-8"],
+             "correct_index": 0, "explanation": "Subword units balance compact vocabulary size against sequence length while decomposing unseen compound words gracefully."},
+            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "LLM Decoding Controls",
+             "question": "How does setting 'top_p = 0.9' (nucleus sampling) differ from fixed 'top_k = 50' during LLM decoding?",
+             "options": ["top_p dynamically selects the smallest set of top tokens whose cumulative probability reaches 0.9, shrinking choices when distribution is confident", "top_p forces deterministic greedy decoding at all steps", "top_k adjusts token logits by temperature=0", "top_p truncates total generated tokens to 90 words"],
+             "correct_index": 0, "explanation": "Nucleus sampling adapts candidate pool size dynamically to probability concentration rather than keeping a fixed k tail."},
+            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Attention Complexity",
+             "question": "Why does standard full self-attention over sequence length L scale as O(L^2) in memory and compute?",
+             "options": ["Each of the L query tokens computes attention scores against all L key tokens in an L x L matrix", "Token embeddings double in dimension every layer", "Feed-forward layers require sorting tokens alphabetically", "Tokenizer vocabularies grow quadratically with context"],
+             "correct_index": 0, "explanation": "Computing QK^T produces an L x L attention score matrix per head, driving quadratic cost with context length."},
+        ]
+        hard_mcqs = [
+            {"id": "h_1", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "PyTorch Memory & Grad Graph",
+             "question": "During a PyTorch training loop, GPU memory climbs monotonically every step until CUDA Out-Of-Memory occurs after epoch 1, even though batch size is constant. Inspecting the loop shows `losses.append(loss)` inside the batch loop without `.item()` or `.detach()`. Why does memory leak?",
+             "options": ["`loss` holds a reference to the entire backward computation graph of each batch; keeping `loss` tensors in a list prevents PyTorch from freeing intermediate activations", "Python lists copy GPU tensors onto host swap memory", "Optimizer.zero_grad() deletes model weights unless loss is detached", "CUDA caches every gradient tensor across epochs unless gc.collect() runs per batch"],
+             "correct_index": 0, "explanation": "Appending the graph-attached `loss` tensor retains references to intermediate forward activations. Logging `loss.item()` or `loss.detach()` releases the graph after `.backward()`."},
+            {"id": "h_2", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "LoRA & Catastrophic Forgetting",
+             "question": "Fine-tuning an 8B instruction model on 3,000 JSON extraction pairs causes strong extraction accuracy but breaks general coding and reasoning performance. Switching to LoRA (rank=16) plus mixing 15% replay examples from general tasks recovers both. Why?",
+             "options": ["Low-rank parameter updates restrict weight drift to a small subspace while general replay anchors earlier capabilities against catastrophic forgetting", "LoRA automatically increases model depth from 32 to 64 layers", "Replay examples zero out all attention weights during forward passes", "LoRA disables backpropagation through input embeddings cleanly"],
+             "correct_index": 0, "explanation": "Updating only small low-rank adapter matrices preserves base pre-trained representations, and replay data prevents distribution collapse."},
+            {"id": "h_3", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "RAG Retrieval Failure Modes",
+             "question": "A RAG assistant fails on exact SKU lookups like 'Compare return policy for XR-904-B vs XR-904-A'—semantic cosine search retrieves general shipping docs instead of exact product rows. Which architectural fix addresses this directly?",
+             "options": ["Combine dense vector search with lexical/BM25 keyword retrieval (hybrid search) and cross-encoder reranking", "Increase vector embedding temperature from 0.2 to 0.9", "Lower chunk overlap from 100 tokens to 0 tokens", "Switch output decoding from JSON to Markdown"],
+             "correct_index": 0, "explanation": "Dense embeddings blur alphanumeric SKU codes; hybrid BM25 + dense retrieval with reciprocal rank fusion/reranking captures exact token matches alongside semantics."},
+            {"id": "h_4", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Distributed Training Deadlock",
+             "question": "Training with PyTorch DistributedDataParallel (DDP) across 4 GPUs stalls forever after 200 steps on GPU 0 while GPUs 1-3 wait inside `allreduce`, triggered by an input-dependent `if` branch that skips calling part of the model on one GPU. Why does DDP hang?",
+             "options": ["DDP's bucket AllReduce expects identical collective communication calls across all ranks; unused parameters without `find_unused_parameters=True` stall synchronization", "NCCL rejects batches where rank 0 has fewer than 64 samples", "PyTorch DataLoader locks CUDA streams across PCIe", "Gradient accumulation forces DDP to skip allreduce on odd epochs"],
+             "correct_index": 0, "explanation": "Collective AllReduce requires all ranks to participate in matching parameter buckets; conditional control flow leaving parameters unused on some ranks deadlocks unless flagged or avoided."},
+            {"id": "h_5", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "KV Cache Inference Bottleneck",
+             "question": "Serving a 70B LLM at concurrency 32 with 16k-token prompts hits VRAM OOM during autoregressive decoding, even though model weights fit cleanly in half precision. Telemetry points to Key-Value cache growth. Which pair of optimizations directly cuts KV cache memory without shrinking context?",
+             "options": ["PagedAttention (eliminating contiguous KV fragmentation) and Grouped-Query Attention (GQA) or FP8 KV quantization", "Raising decoding temperature above 1.2 and removing stop sequences", "Disabling KV caching completely while keeping full attention", "Doubling micro-batch gradient accumulation steps during inference"],
+             "correct_index": 0, "explanation": "Long multi-tenant generation is memory-bound by per-request KV tensors; PagedAttention avoids over-allocation waste while GQA shares KV heads across query groups."},
         ]
 
     elif domain == "Cybersecurity":
         easy_mcqs = [
-            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Authentication Security",
+            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Authentication Factors",
              "question": "What defines Multi-Factor Authentication (MFA)?",
-             "options": ["Requiring two or more distinct authentication factors (something you know, have, or are)", "Entering the same password twice", "Using passwords longer than 8 characters", "Logging in from two different browsers"],
-             "correct_index": 0, "explanation": "MFA combines distinct categories: knowledge (password), possession (phone/token), or inherence (biometrics)."},
-            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Social Engineering",
-             "question": "What is the primary characteristic of a Phishing attack?",
-             "options": ["Deceptive communications designed to trick users into divulging credentials or sensitive information", "Overheating a server processor", "Physical theft of office laptops", "Injecting raw SQL into database drivers"],
-             "correct_index": 0, "explanation": "Phishing impersonates legitimate entities to manipulate victims into revealing confidential data."},
-            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Transport Encryption",
-             "question": "What primary security protection does HTTPS / TLS provide over plain HTTP?",
-             "options": ["Cryptographic encryption, data integrity, and server authenticity in transit", "Guaranteed immunity to SQL injection", "Automatic antivirus scanning", "Free server hosting"],
-             "correct_index": 0, "explanation": "TLS encrypts communications, preventing man-in-the-middle eavesdropping and tampering."},
-            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Access Control Principles",
-             "question": "What does the Principle of Least Privilege mandate in access control?",
-             "options": ["Users and service accounts are granted only the minimum permissions necessary to perform their roles", "Every employee receives Administrator access", "Passwords must expire daily", "All web pages must be public"],
-             "correct_index": 0, "explanation": "Least privilege limits potential attack vectors by strictly bounding permission scopes."},
-            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Input Security",
-             "question": "Why is validating and sanitizing user inputs essential in web application security?",
-             "options": ["To prevent attackers from injecting malicious scripts or SQL statements into interpreters", "To speed up website animation rendering", "To reduce HTML file size", "To format phone numbers"],
-             "correct_index": 0, "explanation": "Unsanitized user inputs allow injection attacks (XSS, SQLi, command injection) when passed to execution environments."},
-            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Standard Ports",
-             "question": "Which standard network port is designated for encrypted HTTPS web communications?",
+             "options": ["Requiring two or more distinct factor categories (something you know, have, or are)", "Typing the same password twice", "Requiring uppercase letters in a password", "Logging in from two browser tabs"],
+             "correct_index": 0, "explanation": "True MFA combines independent categories: knowledge (password), possession (hardware key/TOTP), or inherence (biometrics)."},
+            {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Phishing Mechanics",
+             "question": "What characterizes a spear-phishing attack compared to generic spam?",
+             "options": ["Targeted deceptive messages tailored to specific individuals or organizations to steal credentials or trigger malware", "Volumetric UDP SYN flooding from botnets", "Physical theft of unencrypted hard drives", "Automated SQL syntax fuzzing"],
+             "correct_index": 0, "explanation": "Spear-phishing crafts plausible, targeted pretexts using victim context to harvest credentials or execute payloads."},
+            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "TLS Guarantees",
+             "question": "What core security guarantees does HTTPS / TLS provide over plaintext HTTP?",
+             "options": ["Confidentiality via encryption, tamper detection via integrity checks, and server identity verification", "Immunity to application SQL injection bugs", "Built-in malware removal on client OS", "Zero server CPU overhead"],
+             "correct_index": 0, "explanation": "TLS secures transport against passive eavesdropping and active MITM tampering while authenticating server certificates."},
+            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Least Privilege",
+             "question": "What does the Principle of Least Privilege mandate in IAM design?",
+             "options": ["Granting users and service accounts only the minimum permissions required for their exact task", "Giving all engineers admin roles in staging and production", "Sharing a single root SSH key across the team", "Rotating user usernames daily"],
+             "correct_index": 0, "explanation": "Least privilege shrinks blast radius if an identity or token is compromised."},
+            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Input Validation",
+             "question": "Why must untrusted client input be contextually encoded or parameterized before reaching HTML DOM or SQL parsers?",
+             "options": ["To prevent user data from being interpreted as executable script or SQL control syntax (XSS/SQLi)", "To reduce JSON response latency", "To normalize Unicode uppercase letters", "To bypass browser CORS checks"],
+             "correct_index": 0, "explanation": "Separating data from code prevents injection attacks across SQL, OS commands, and HTML contexts."},
+            {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Well-Known Ports",
+             "question": "Which standard TCP port is registered by IANA for encrypted HTTPS web traffic?",
              "options": ["443", "80", "22", "21"],
-             "correct_index": 0, "explanation": "Port 443 is standard for HTTPS; Port 80 for HTTP; Port 22 for SSH."},
-            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Network Defenses",
-             "question": "What is the core operational role of a Network Firewall?",
-             "options": ["Filtering incoming and outgoing network traffic based on predefined security rules and IP/port policies", "Encrypting database tables on disk", "Generating user passwords", "Speeding up CPU clocks"],
-             "correct_index": 0, "explanation": "Firewalls inspect packet headers and filter traffic matching authorized network security policies."},
-            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Cryptography Basics",
-             "question": "How does Symmetric encryption differ fundamentally from Asymmetric encryption?",
-             "options": ["Symmetric encryption uses a single shared secret key for encryption and decryption; Asymmetric uses public/private key pairs", "Symmetric encryption has no keys", "Asymmetric encryption only works on files under 1KB", "Symmetric encryption cannot be decrypted"],
-             "correct_index": 0, "explanation": "Symmetric (e.g. AES) uses one shared key; Asymmetric (e.g. RSA) uses a public key to encrypt and a private key to decrypt."},
-            # 2 Core CS Easy
-            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Cryptographic Hashes",
-             "question": "Why is a cryptographic hash function (e.g. SHA-256) termed a 'one-way' function?",
-             "options": ["It is computationally infeasible to invert or reconstruct the original plaintext input from the hash digest", "It only accepts text moving in one direction", "It can only be executed once per computer reboot", "It produces random output lengths"],
-             "correct_index": 0, "explanation": "One-way hash functions are designed for pre-image resistance; recovering input from digest is computationally impossible."},
-            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Well-Known Ports",
-             "question": "Which standard network transport port is assigned to SSH (Secure Shell) remote terminal sessions?",
+             "correct_index": 0, "explanation": "Port 443 is standard for HTTPS, whereas 80 is plaintext HTTP and 22 is SSH."},
+            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Firewall Filtering",
+             "question": "What is the core function of a stateful network firewall?",
+             "options": ["Permitting or dropping packets based on tracked connection state plus IP/port/protocol rules", "Hashing user passwords with bcrypt", "Replacing vulnerable C libraries at runtime", "Compressing HTTP JSON responses"],
+             "correct_index": 0, "explanation": "Stateful firewalls track active flows (SYN/ESTABLISHED) alongside security policies to filter traffic."},
+            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Symmetric vs Asymmetric",
+             "question": "How does Symmetric encryption (e.g. AES-GCM) differ from Asymmetric cryptography (e.g. RSA/ECDH)?",
+             "options": ["Symmetric uses one shared secret key for both encryption and decryption; asymmetric uses mathematically linked public/private key pairs", "Symmetric requires no secret keys", "Asymmetric encrypts 100GB video streams faster than AES-NI", "Symmetric cannot authenticate integrity"],
+             "correct_index": 0, "explanation": "Symmetric crypto shares one secret for fast bulk encryption; asymmetric pairs facilitate key exchange and signatures."},
+            {"id": "e_9", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Password Hashing",
+             "question": "Why must user passwords be hashed with salted slow KDFs like Argon2id or bcrypt instead of plain SHA-256?",
+             "options": ["Salts defeat precomputed rainbow tables and slow KDFs resist high-speed GPU brute-force cracking", "SHA-256 is reversible via Base64 decoding", "bcrypt outputs constant 8-byte hashes", "Argon2id encrypts passwords so admins can email them back"],
+             "correct_index": 0, "explanation": "Fast hashes like SHA-256 allow billions of guesses/sec on GPUs; per-user salts plus memory-hard KDFs slow attackers drastically."},
+            {"id": "e_10", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Security Headers",
+             "question": "What does enabling HTTP Strict-Transport-Security (HSTS) instruct compliant browsers to do?",
+             "options": ["Refuse insecure HTTP connections and automatically upgrade requests for the domain to HTTPS", "Store JWT secrets in localStorage safely", "Block all JavaScript from external CDNs", "Cache private API responses in shared proxies"],
+             "correct_index": 0, "explanation": "HSTS prevents SSL-stripping downgrade attacks by enforcing HTTPS-only transport directly inside the browser."},
+            {"id": "e_11", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "SSRF Awareness",
+             "question": "What does a Server-Side Request Forgery (SSRF) vulnerability enable an attacker to do?",
+             "options": ["Coerce the backend server into issuing network requests toward internal metadata services or private LAN endpoints", "Read another user's browser cookies via document.cookie", "Crack TLS private keys using timing differences", "Modify static CSS assets on a CDN"],
+             "correct_index": 0, "explanation": "SSRF tricks a server into fetching attacker-controlled URLs, exposing internal IPs like 169.254.169.254."},
+            {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: One-Way Hashes",
+             "question": "Why is SHA-256 termed a pre-image resistant ('one-way') hash function?",
+             "options": ["It is computationally infeasible to reconstruct the original input solely from its 256-bit digest", "It runs only on read-only hardware registers", "It produces outputs of variable length proportional to input", "It cannot accept binary bytes"],
+             "correct_index": 0, "explanation": "Cryptographic hashes map arbitrary inputs to fixed digests without an algebraic inverse."},
+            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: SSH Port",
+             "question": "Which standard TCP port is assigned to SSH remote shell sessions?",
              "options": ["22", "80", "443", "3306"],
-             "correct_index": 0, "explanation": "Port 22 is reserved by IANA for Secure Shell (SSH) remote administrative access."}
+             "correct_index": 0, "explanation": "IANA assigns TCP port 22 to Secure Shell (SSH)."},
+            {"id": "cs_3_e", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Memory Safety",
+             "question": "What runtime risk occurs when a C program writes past the allocated size of a stack buffer without bounds checks?",
+             "options": ["Adjacent stack variables or the saved return address can be overwritten, enabling control-flow hijacking", "The C compiler automatically resizes the array onto the heap", "Only heap garbage collection slows down", "TCP sockets switch from port 443 to port 80"],
+             "correct_index": 0, "explanation": "Stack buffer overflows corrupt neighboring stack frames and return pointers unless mitigated by bounds checks and stack canaries."},
         ]
         medium_mcqs = [
             {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "SQL Injection Defense",
-             "question": "What is the industry-standard primary defense against SQL Injection vulnerabilities?",
-             "options": ["Using Parameterized Queries (Prepared Statements) with bound variables", "Filtering out single quotes with regex replace", "Running database servers on non-standard ports", "Hashing database table names"],
-             "correct_index": 0, "explanation": "Prepared statements send query structure and parameters separately, preventing input strings from altering SQL syntax."},
-            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Cross-Site Scripting (XSS)",
-             "question": "What is the key difference between Stored XSS and Reflected XSS?",
-             "options": ["Stored XSS persists the malicious script in a database or server storage; Reflected XSS reflects the payload immediately off the current HTTP request", "Stored XSS only works on mobile phones", "Reflected XSS cannot execute JavaScript", "Stored XSS does not affect web browsers"],
-             "correct_index": 0, "explanation": "Stored XSS permanently stores payloads that execute when any victim views the page; Reflected XSS requires a victim to click a specially crafted link."},
-            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Web Security Codes",
-             "question": "In web API security, what is the conceptual difference between HTTP 401 and HTTP 403 status responses?",
-             "options": ["HTTP 401 indicates missing or invalid authentication credentials; HTTP 403 indicates authentication succeeded but authorization permissions are denied", "401 is server error; 403 is browser crash", "401 is for GET only; 403 is for POST only", "401 deletes cookies; 403 sets cookies"],
-             "correct_index": 0, "explanation": "401 Unauthorized = unauthenticated (who are you?); 403 Forbidden = authenticated but unauthorized (you lack permission)."},
-            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Token Integrity",
-             "question": "Why does a JSON Web Token (JWT) cryptographic signature prevent client-side privilege escalation (e.g. changing 'role: user' to 'role: admin')?",
-             "options": ["The server verifies the signature using a secret key; altering any payload payload bytes invalidates the signature and rejects the request", "JWTs encrypt the payload so it cannot be read", "Browsers automatically delete modified tokens", "JWT signatures can only be generated by client browsers"],
-             "correct_index": 0, "explanation": "Signatures are computed over header and payload with a secret; modifying claims invalidates the signature check."},
-            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "CSRF Mitigation",
-             "question": "How does the 'SameSite=Strict' cookie attribute protect against Cross-Site Request Forgery (CSRF)?",
-             "options": ["It prevents the browser from sending the cookie on any cross-site request initiated by third-party origins", "It deletes all session cookies every hour", "It encrypts the website URL", "It forces users to solve CAPTCHAs on every click"],
-             "correct_index": 0, "explanation": "SameSite=Strict stops session cookies from attaching to cross-site requests, immunizing endpoints against CSRF."},
-            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Security Architecture",
-             "question": "What is the core philosophy of a 'Zero Trust' network architecture?",
-             "options": ["Never trust, always verify: every request, user, and device must be continuously authenticated and authorized regardless of location", "Trust all connections inside the corporate office firewall", "Block all outbound internet access permanently", "Disable multi-factor authentication"],
-             "correct_index": 0, "explanation": "Zero Trust assumes hostile network conditions everywhere and verifies every interaction continuously."},
-            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Vulnerability Management",
-             "question": "What does a Common Vulnerabilities and Exposures (CVE) identifier signify in security operations?",
-             "options": ["A standardized public dictionary identifier for a specific publicly disclosed cybersecurity vulnerability", "A commercial software license key", "A password strength score", "A hardware manufacturer serial number"],
-             "correct_index": 0, "explanation": "CVE identifiers (e.g. CVE-2024-1234) provide uniform nomenclature for tracking and patching vulnerabilities."},
-            # 1 Core CS Medium
+             "question": "Why do Parameterized Queries (Prepared Statements) prevent SQL Injection while string-sanitizing single quotes often fails?",
+             "options": ["Prepared statements bind parameters outside SQL parsing so values can never alter the compiled query AST, unlike brittle quote stripping", "Prepared statements encrypt database backups automatically", "String stripping converts integers into UUIDs", "Prepared statements run queries purely in browser JavaScript"],
+             "correct_index": 0, "explanation": "Parameterized drivers send SQL structure and parameter literals separately, neutralizing SQL syntax injection across encodings."},
+            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "XSS Variants",
+             "question": "How does Stored XSS create a wider blast radius than Reflected XSS?",
+             "options": ["Stored XSS persists in the backend database and triggers for every user who loads the page without needing a crafted phishing link", "Reflected XSS executes in backend Python workers rather than browsers", "Stored XSS bypasses OS kernel firewalls", "Reflected XSS steals only CSS files"],
+             "correct_index": 0, "explanation": "Stored payloads infect persistent pages viewed by normal users (including admins), whereas reflected XSS needs victim click-through."},
+            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "HTTP AuthN vs AuthZ",
+             "question": "A logged-in candidate attempts to call 'GET /api/recruiter/export-all' with a valid Bearer JWT and receives HTTP 403. Why 403 rather than 401?",
+             "options": ["401 means missing or invalid authentication identity; 403 means identity was verified but lacks permission for the resource", "403 triggers automatic JWT token refresh in browsers", "401 is reserved strictly for CORS preflight requests", "403 indicates database maintenance mode"],
+             "correct_index": 0, "explanation": "401 Unauthorized = unauthenticated; 403 Forbidden = authenticated identity is unauthorized for that action."},
+            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "JWT Verification",
+             "question": "What happens if a candidate decodes a Base64-encoded HS256 JWT, modifies 'role: candidate' to 'role: admin', re-encodes it, and sends it to a properly configured API?",
+             "options": ["HMAC signature verification over header.payload fails against the server secret key, so the server rejects the token with 401", "The server reads the Base64 payload first and grants admin access", "Browsers block modifying JSON in JavaScript", "HS256 encrypts the payload with the user's password"],
+             "correct_index": 0, "explanation": "JWT payloads are Base64URL-encoded (readable) but integrity-protected; tampering invalidates the cryptographic signature."},
+            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "CSRF Protections",
+             "question": "How does setting 'SameSite=Lax' or 'SameSite=Strict' on session cookies mitigate Cross-Site Request Forgery (CSRF)?",
+             "options": ["It withholds session cookies from cross-origin background/form state-changing POST requests initiated by malicious sites", "It hashes cookies with SHA-256 on every request", "It prevents same-origin XSS scripts from reading DOM nodes", "It enforces HTTP Basic Auth dialogs"],
+             "correct_index": 0, "explanation": "Withholding cookies on cross-site unsafe requests breaks third-party forged POST submissions."},
+            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Zero Trust Model",
+             "question": "In a Zero Trust internal microservices architecture, why is mutual TLS (mTLS) enforced between internal pods on a private VPC?",
+             "options": ["Network location inside the VPC is not trusted; every east-west service call is mutually authenticated and encrypted", "Private VPCs cannot route unencrypted TCP traffic", "mTLS eliminates the need for application authorization checks", "mTLS doubles PostgreSQL query caching"],
+             "correct_index": 0, "explanation": "Zero Trust eliminates implicit perimeter trust by verifying identity and encrypting every east-west hop."},
+            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "CVSS & Triage",
+             "question": "Two libraries carry CVE alerts rated CVSS 9.8 and 7.5. Under limited patching capacity, why should reachability / exposure determine urgency alongside CVSS?",
+             "options": ["An unauthenticated internet-facing 7.5 flaw in an active code path poses higher immediate exploit risk than a 9.8 flaw inside unreachable dev-only code", "CVSS 9.8 only scores denial-of-service on mobile browsers", "Unreachable CVEs automatically patch themselves at runtime", "Low-severity CVEs always become RCEs within 24 hours"],
+             "correct_index": 0, "explanation": "Risk combines severity with exposure and exploitability; reachable external attack surfaces take priority over unexposed dead code."},
             {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: TCP Handshake",
-             "question": "What is the precise 3-step packet sequence used by TCP to establish a connection between client and server?",
-             "options": ["SYN -> SYN-ACK -> ACK", "ACK -> SYN -> PING", "CONNECT -> OK -> ACCEPT", "HELLO -> VERIFY -> START"],
-             "correct_index": 0, "explanation": "TCP 3-way handshake: Client sends SYN, server responds with SYN-ACK, client acknowledges with ACK."}
+             "question": "Why does a SYN flood attack exhaust server resources during the TCP 3-way handshake (SYN -> SYN-ACK -> ACK)?",
+             "options": ["Sending spoofed SYN packets without completing ACK leaves thousands of half-open connections in the server's SYN backlog", "SYN packets execute remote shell scripts before TLS completes", "Servers broadcast SYN-ACK packets to every subnet host", "Clients close sockets before receiving FIN packets"],
+             "correct_index": 0, "explanation": "Uncompleted half-open handshakes fill the bounded SYN queue unless mitigated via SYN cookies or edge rate limiting."},
+        ]
+        hard_mcqs = [
+            {"id": "h_1", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "JWT Algorithm Confusion",
+             "question": "An audit finds an auth helper calling `jwt.decode(token, verify_key)` where `verify_key` is a public RSA PEM string and `algorithms` is omitted or accepts both `RS256` and `HS256`. How can an attacker forge an admin token?",
+             "options": ["Sign a forged `{\"role\":\"admin\"}` payload using HS256 with the publicly known RSA public key bytes as the symmetric HMAC secret", "Replace the token signature with an empty string while keeping RS256", "Flip the `exp` claim bits without re-signing", "Send the token over HTTP instead of HTTPS"],
+             "correct_index": 0, "explanation": "When a verifier lets the unverified token header pick HS256 while passing the public RSA key as verification material, an attacker signs HMAC using that public key."},
+            {"id": "h_2", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "SSRF Cloud Metadata Defense",
+             "question": "A webhook feature validates that user URLs don't contain '169.254.169.254' or 'localhost' by string check before fetching via `requests.get(url)`. How can an attacker still reach AWS IMDSv1, and what defense blocks it?",
+             "options": ["Attacker uses DNS rebinding, hex/octal IP encoding, or HTTP 302 redirects to 169.254.169.254; enforce IMDSv2 (session token PUT) plus egress IP checks after DNS resolution and disabled redirects", "HTTPS strips internal IP headers automatically", "Block port 443 on external webhooks while allowing port 80", "Use URL base64 decoding inside the backend proxy"],
+             "correct_index": 0, "explanation": "String denylists fail against redirects, decimal/IPv6-mapped IPs, and DNS rebinding. Enforcing IMDSv2 plus post-resolution IP validation stops metadata theft."},
+            {"id": "h_3", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Session Security & XSS",
+             "question": "Incident telemetry shows an attacker executed XSS on a frontend subdomain and called `fetch('/api/account/reset-email', {credentials:'include'})` even though the session cookie had `HttpOnly; Secure; SameSite=Strict`. Why didn't `HttpOnly` prevent the account takeover?",
+             "options": ["`HttpOnly` blocks `document.cookie` exfiltration, NOT authenticated same-site `fetch()` calls triggered by the injected JS inside the victim's own browser", "`SameSite=Strict` disables `HttpOnly` on TLS 1.3 connections", "Subdomain cookies automatically decrypt on XSS load", "`Secure` cookies transmit unencrypted over Fetch API"],
+             "correct_index": 0, "explanation": "XSS runs with the origin's ambient authority: the browser still attaches HttpOnly cookies to same-origin/same-site requests. Fix XSS, enforce CSP, and require step-up auth for sensitive mutations."},
+            {"id": "h_4", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "IDOR vs Auth Failure",
+             "question": "Logs show user `cand_102` sent `GET /api/applications/89651de1.../report` with a valid JWT and got HTTP 200 containing another candidate's scorecard, because the handler only checked `Depends(get_current_user)` without `.eq('candidate_id', current_user.id)`. Which vulnerability class and fix apply?",
+             "options": ["Broken Object Level Authorization (BOLA/IDOR): enforce ownership or recruiter-role authorization against the resource owner inside every endpoint", "Reflected XSS: escape HTML characters in the JSON response", "Clickjacking: add X-Frame-Options: DENY", "Padding Oracle: migrate JWT signing from RS256 to ES256"],
+             "correct_index": 0, "explanation": "Authentication proved who the caller was (`cand_102`), not whether they owned object `89651de1`. Every object lookup must verify caller ownership/role."},
+            {"id": "h_5", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Container Breakout Risk",
+             "question": "A CI build runner executes untrusted candidate code inside Docker launched with `--privileged` and `-v /var/run/docker.sock:/var/run/docker.sock` so builds are fast. Why is `--cap-drop=ALL --network=none --read-only` required instead?",
+             "options": ["Both `--privileged` and mounting `docker.sock` allow a container process to mount host disks or spawn root host containers, yielding immediate host root takeover", "Docker refuses to execute Python scripts without `docker.sock`", "`--privileged` encrypts stderr logs on exit", "`--read-only` disables network sockets cleanly"],
+             "correct_index": 0, "explanation": "Access to `--privileged` devices or the Docker daemon socket equals full root control of the host OS. Untrusted execution requires unprivileged, network-isolated, cap-dropped containers."},
         ]
 
     else:
-        # Default Full Stack Web Development
+        # Full Stack Development
         easy_mcqs = [
-            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JavaScript Array Methods",
+            {"id": "e_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JavaScript Array Map",
              "question": "In JavaScript, what does 'Array.prototype.map()' return?",
-             "options": ["A new array containing the results of invoking a provided callback function on every element in the original array", "The length of the original array", "A mutated original array with elements deleted", "A boolean indicating if an element exists"],
-             "correct_index": 0, "explanation": "map() creates a new array populated with the results of calling a provided function on every element."},
+             "options": ["A new array populated with the results of calling a callback function on every element of the original array", "The integer length of the array", "The mutated original array with undefined elements dropped", "A boolean indicating if any element matched"],
+             "correct_index": 0, "explanation": "map() transforms each item without mutating the source array and returns a new equal-length array."},
             {"id": "e_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JavaScript Equality",
              "question": "In JavaScript, how does strict equality (===) differ from loose equality (==)?",
-             "options": ["Strict equality compares both value and type without performing implicit type coercion", "Loose equality only works on numbers", "Strict equality converts strings to booleans", "They behave identically in all cases"],
-             "correct_index": 0, "explanation": "=== requires operands to have the same type and value; == performs type conversion before comparison."},
-            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "CSS Flexbox Layout",
-             "question": "In CSS Flexbox, which property aligns items along the primary main axis?",
-             "options": ["justify-content", "align-items", "flex-direction", "align-content"],
-             "correct_index": 0, "explanation": "justify-content aligns items along the main axis; align-items aligns items along the cross axis."},
-            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP Status Codes",
-             "question": "Which HTTP status code signifies that a requested resource was successfully created on the server?",
-             "options": ["201 Created", "200 OK", "204 No Content", "301 Moved Permanently"],
-             "correct_index": 0, "explanation": "HTTP 201 Created explicitly indicates that the request succeeded and resulted in a new resource being created."},
-            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JavaScript Variable Scope",
+             "options": ["Strict equality compares both value and type without implicit type coercion", "Loose equality checks memory pointers only", "Strict equality converts strings to numbers before comparing", "Both behave identically for null and undefined"],
+             "correct_index": 0, "explanation": "=== avoids surprising coercion rules (such as '' == 0 evaluating true) by requiring matching types and values."},
+            {"id": "e_3", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "CSS Flexbox",
+             "question": "In CSS Flexbox, which property aligns flex items along the primary main axis?",
+             "options": ["justify-content", "align-items", "flex-direction", "align-self"],
+             "correct_index": 0, "explanation": "justify-content distributes space along the main axis, whereas align-items aligns items on the cross axis."},
+            {"id": "e_4", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP Creation Status",
+             "question": "Which HTTP status code specifically indicates that a POST request succeeded and created a new server resource?",
+             "options": ["201 Created", "200 OK", "204 No Content", "304 Not Modified"],
+             "correct_index": 0, "explanation": "HTTP 201 Created signals successful creation of a new resource, often paired with a Location header."},
+            {"id": "e_5", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JavaScript Scoping",
              "question": "What is the scoping difference between 'let'/'const' and 'var' in modern JavaScript?",
-             "options": ["'let' and 'const' are block-scoped, while 'var' is function-scoped (or globally scoped)", "'var' is block-scoped", "'const' variables can be reassigned anywhere", "'let' cannot be used inside functions"],
-             "correct_index": 0, "explanation": "ES6 'let' and 'const' are bounded by the enclosing curly brace block; 'var' is hoisted and function-scoped."},
+             "options": ["'let' and 'const' are block-scoped, whereas 'var' is function-scoped (or global) and hoisted with undefined", "'var' is strictly block-scoped", "'const' arrays cannot have elements pushed", "'let' declarations hoist as active closures globally"],
+             "correct_index": 0, "explanation": "Block-scoped 'let'/'const' stay bounded inside `{ ... }` blocks and Temporal Dead Zones, avoiding var hoisting bugs."},
             {"id": "e_6", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Semantic HTML",
-             "question": "Why is using semantic HTML tags like '<nav>', '<main>', and '<article>' preferred over generic '<div>' tags?",
-             "options": ["They provide meaningful document structure that enhances accessibility for screen readers and improves SEO", "They make pages load 10x faster", "Browsers refuse to render pages with <div> tags", "They automatically style text with CSS"],
-             "correct_index": 0, "explanation": "Semantic tags convey meaning and structure to browsers, search engines, and assistive screen reader technology."},
-            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP Request Methods",
-             "question": "What is the primary architectural difference between an HTTP GET request and an HTTP POST request?",
-             "options": ["GET is idempotent and passes parameters in the URL query string; POST carries data payloads in the request body", "GET can send files up to 10GB", "POST cannot modify server data", "GET is encrypted while POST is never encrypted"],
-             "correct_index": 0, "explanation": "GET is safe and idempotent, intended for retrieval; POST carries request body payloads to create or modify state."},
-            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Data Serialization",
-             "question": "In JavaScript, which standard function parses a JSON-formatted string into a native object?",
-             "options": ["JSON.parse()", "JSON.stringify()", "JSON.toObject()", "Object.assign()"],
-             "correct_index": 0, "explanation": "JSON.parse() deserializes a JSON string into a JavaScript value or object."},
-            # 2 Core CS Easy
+             "question": "Why are semantic HTML elements such as '<nav>', '<main>', and '<button>' preferred over styled '<div>' tags?",
+             "options": ["They give assistive screen readers, keyboard navigation, and search engines built-in accessibility roles and semantics", "Browsers cannot apply Flexbox to <div> elements", "<div> elements bypass CSS specificity", "Semantic tags automatically minify JavaScript"],
+             "correct_index": 0, "explanation": "Native semantic elements provide keyboard focus, ARIA landmarks, and SEO structure automatically."},
+            {"id": "e_7", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "HTTP GET vs POST",
+             "question": "What is the primary semantic difference between HTTP GET and HTTP POST?",
+             "options": ["GET is safe/idempotent for retrieving data via URL params; POST submits request body payloads to create or mutate server state", "GET supports multipart binary uploads in URLs safely", "POST responses cannot carry JSON", "GET encrypts payloads automatically without TLS"],
+             "correct_index": 0, "explanation": "GET requests should be side-effect-free and cacheable; POST creates resources or triggers non-idempotent state changes."},
+            {"id": "e_8", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "JSON Deserialization",
+             "question": "In JavaScript, which standard method parses a JSON-formatted string into an object?",
+             "options": ["JSON.parse()", "JSON.stringify()", "JSON.decode()", "Object.fromEntries()"],
+             "correct_index": 0, "explanation": "JSON.parse() converts valid JSON text into JavaScript objects or arrays."},
+            {"id": "e_9", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "React List Keys",
+             "question": "Why does React warn when rendering an array of dynamic items without unique, stable 'key' props?",
+             "options": ["Stable keys let React's reconciliation match reordered, inserted, or deleted list items without corrupting component state", "React fails to compile JSX without numeric array keys", "Missing keys disable CSS Grid layouts", "Keys encrypt component props in memory"],
+             "correct_index": 0, "explanation": "Keys identify element identity across renders so React preserves DOM nodes and child state correctly on reorder/insert."},
+            {"id": "e_10", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Event Propagation",
+             "question": "In browser DOM event handling, what does calling 'event.stopPropagation()' inside a child click handler do?",
+             "options": ["Stops the event from bubbling up to trigger parent ancestor click handlers", "Cancels default anchor link navigation instead of parent bubbling", "Removes the DOM node from the document", "Blocks CSS hover transitions permanently"],
+             "correct_index": 0, "explanation": "stopPropagation halts further capture/bubble traversal to ancestors; preventDefault cancels default browser behavior."},
+            {"id": "e_11", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "PostgreSQL Indexes",
+             "question": "Why do primary keys and foreign keys frequently use indexes in PostgreSQL API backends?",
+             "options": ["Indexes let lookups and joins locate matching rows in logarithmic time instead of full sequential table scans", "Indexes automatically convert SQL queries into GraphQL", "PostgreSQL rejects JOIN queries without foreign-key indexes", "Indexes compress HTTP response headers"],
+             "correct_index": 0, "explanation": "B-tree indexes turn O(N) full-table scans into fast tree traversals for point lookups and joins."},
             {"id": "cs_1", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Hash Map Complexity",
-             "question": "What is the average time complexity for key-value lookups in a Hash Table (Hash Map)?",
+             "question": "What is the average time complexity for key lookups in a well-sized Hash Table?",
              "options": ["O(1)", "O(log N)", "O(N)", "O(N^2)"],
-             "correct_index": 0, "explanation": "Hash tables compute array bucket indices in O(1) average time via hashing algorithms."},
-            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Stacks & Queues",
-             "question": "How does the element retrieval order of a Queue differ from that of a Stack?",
-             "options": ["A Queue is FIFO (First-In, First-Out); a Stack is LIFO (Last-In, First-Out)", "A Queue is LIFO; a Stack is FIFO", "Stacks only store numbers", "Queues delete elements in random order"],
-             "correct_index": 0, "explanation": "Queue is FIFO (enqueue at tail, dequeue at head); Stack is LIFO (push and pop at top)."}
+             "correct_index": 0, "explanation": "Hash maps compute bucket addresses in constant O(1) expected time."},
+            {"id": "cs_2", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Queue vs Stack",
+             "question": "How does the retrieval order of a Queue differ from that of a Stack?",
+             "options": ["A Queue is FIFO (First-In, First-Out); a Stack is LIFO (Last-In, First-Out)", "A Queue is LIFO; a Stack is FIFO", "Stacks forbid removing the newest item", "Queues only hold strings"],
+             "correct_index": 0, "explanation": "Queue dequeues oldest insertions (FIFO); Stack pops the most recent push (LIFO)."},
+            {"id": "cs_3_e", "type": "mcq", "difficulty": "easy", "points": 3, "topic": "Core CS: Race Conditions",
+             "question": "What causes a read-modify-write race condition when two API requests increment the same database counter without locking or atomic SQL?",
+             "options": ["Both requests read the same stale count and write back count+1, silently losing one increment", "Database transactions execute backwards alphabetically", "HTTP POST requests become GET requests on retry", "TCP merges both JSON bodies into one string"],
+             "correct_index": 0, "explanation": "Concurrent non-atomic reads see the same old value and overwrite each other unless guarded with atomic `SET col = col + 1` or row locks."},
         ]
         medium_mcqs = [
-            {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "React Hooks & Lifecycle",
-             "question": "In React, why must state and props referenced inside 'useEffect' be listed in its dependency array?",
-             "options": ["To avoid stale closures where effect callbacks capture outdated variable references across re-renders", "To prevent React from compiling", "Because React throws a syntax error if dependencies exist", "To delete the component DOM node"],
-             "correct_index": 0, "explanation": "Omitting referenced dependencies causes effects to close over stale state values from prior renders."},
-            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Asynchronous JavaScript",
-             "question": "When using 'async/await' in JavaScript, how are promise rejections properly handled?",
-             "options": ["By wrapping the awaited call inside a 'try...catch' block", "By adding an if statement check on window.onerror", "By returning false immediately", "Promises cannot be caught when using await"],
-             "correct_index": 0, "explanation": "await throws rejected values as exceptions, which are caught cleanly via standard try/catch blocks."},
-            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "REST API Error Semantics",
-             "question": "When an API client submits an invalid request body that fails schema validation (e.g. missing required field), which HTTP status code is standard?",
-             "options": ["400 Bad Request (or 422 Unprocessable Entity)", "500 Internal Server Error", "200 OK with error string", "404 Not Found"],
-             "correct_index": 0, "explanation": "400/422 indicates client error due to invalid payload formatting or schema validation failure."},
-            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "SQL Relational Joins",
-             "question": "What is the difference between an INNER JOIN and a LEFT JOIN in SQL queries?",
-             "options": ["INNER JOIN returns only rows with matches in both tables; LEFT JOIN returns all rows from the left table plus matched right rows (or NULL)", "INNER JOIN deletes unmatched records", "LEFT JOIN only works with two columns", "INNER JOIN sorts rows alphabetically"],
-             "correct_index": 0, "explanation": "INNER JOIN requires matches on both sides; LEFT JOIN preserves all left rows, filling right columns with NULL when unmatched."},
-            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Browser Storage Mechanisms",
-             "question": "How does HTML5 'localStorage' differ from HTTP Cookies?",
-             "options": ["localStorage data persists purely client-side and is never sent automatically with HTTP requests; cookies are transmitted with every request", "localStorage expires when the browser tab closes", "Cookies can store up to 500MB of data", "localStorage cannot store strings"],
-             "correct_index": 0, "explanation": "localStorage has higher storage capacity (~5-10MB) and stays client-side, reducing unnecessary HTTP header payload overhead."},
-            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Web Security: CORS",
-             "question": "What is the purpose of the 'Access-Control-Allow-Origin' HTTP header in Cross-Origin Resource Sharing (CORS)?",
-             "options": ["It tells the browser which external web origins are permitted to access resources returned by the server", "It encrypts client passwords in transit", "It blocks all search engine crawlers", "It bypasses database passwords"],
-             "correct_index": 0, "explanation": "Browsers enforce the Same-Origin Policy; servers use Access-Control-Allow-Origin to explicitly permit cross-origin access."},
-            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "State Management Architecture",
-             "question": "What does the pattern 'Lifting State Up' in React application design refer to?",
-             "options": ["Moving shared state up to the closest common ancestor component so multiple child components can stay synchronized", "Storing all application data in window.global", "Uploading local state to cloud servers on every keypress", "Deleting child component props"],
-             "correct_index": 0, "explanation": "Lifting state to a shared ancestor enables siblings to consume and update state via props and callbacks."},
-            # 1 Core CS Medium
-            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: Client-Server Protocol",
-             "question": "What does it mean that the HTTP protocol is fundamentally 'stateless'?",
-             "options": ["Each request is executed independently without the server automatically retaining session context from previous requests", "HTTP servers crash after each request", "HTTP cannot transfer JSON data", "HTTP requests must never return headers"],
-             "correct_index": 0, "explanation": "Stateless means servers treat every request as new; session state is managed externally via cookies, tokens, or sessions."}
+            {"id": "m_1", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "React Effect Dependencies",
+             "question": "In React, why should reactive state or props read inside 'useEffect' be declared in its dependency array?",
+             "options": ["Omitting them traps old values inside stale closures from an earlier render instead of re-running with current state", "React strips comments from effects with empty arrays", "React crashes at build time whenever state appears inside useEffect", "Dependency arrays force synchronous blocking DOM painting"],
+             "correct_index": 0, "explanation": "Without accurate dependencies, callbacks inside useEffect keep closing over outdated render snapshots."},
+            {"id": "m_2", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Async Error Handling",
+             "question": "How should an unhandled Promise rejection inside an 'async' API handler be caught cleanly?",
+             "options": ["Wrap the awaited Promise inside a 'try { await ... } catch (err) { ... }' block", "Read 'window.onerror' right after calling the async function", "Return false inside the Promise executor", "Wrap the async call in 'JSON.stringify()'"],
+             "correct_index": 0, "explanation": "Rejected awaited Promises throw inside async functions cleanly into standard try/catch blocks."},
+            {"id": "m_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "REST Validation Semantics",
+             "question": "When an API client sends JSON with a missing required field or wrong field type, which HTTP status semantics are standard?",
+             "options": ["400 Bad Request or 422 Unprocessable Entity with clear field error details", "500 Internal Server Error", "200 OK with `{ok: false}`", "404 Not Found"],
+             "correct_index": 0, "explanation": "400/422 distinguishes malformed or invalid client payloads from 5xx server faults."},
+            {"id": "m_4", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "SQL Join Semantics",
+             "question": "When querying `applications` joined with optional `interviews`, why does LEFT JOIN behave differently from INNER JOIN?",
+             "options": ["LEFT JOIN preserves every application row (filling interview columns with NULL when absent), whereas INNER JOIN drops applications lacking interviews", "INNER JOIN deletes unmatched interview rows from disk", "LEFT JOIN sorts interview timestamps ascending automatically", "INNER JOIN only works on composite primary keys"],
+             "correct_index": 0, "explanation": "INNER JOIN keeps only matched pairs; LEFT JOIN retains every left-table record regardless of match."},
+            {"id": "m_5", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Client Storage Choices",
+             "question": "How does HTML5 'localStorage' differ from 'HttpOnly' Cookies for session management?",
+             "options": ["localStorage stays client-only and is vulnerable to XSS JS access, whereas HttpOnly cookies travel automatically with matching requests and cannot be read by JS", "localStorage expires immediately when a tab closes", "HttpOnly cookies can hold 100MB binary videos", "localStorage is encrypted per domain using TLS private keys"],
+             "correct_index": 0, "explanation": "JavaScript can read localStorage directly (creating XSS token theft exposure), whereas HttpOnly cookies stay inaccessible to DOM scripts."},
+            {"id": "m_6", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "CORS Preflight",
+             "question": "Why does a browser send an HTTP OPTIONS preflight before a cross-origin POST with `Authorization: Bearer ...` and `Content-Type: application/json`?",
+             "options": ["Both Authorization headers and application/json trigger a CORS preflight to verify the server explicitly allows the method and headers", "Browsers send OPTIONS whenever GET URLs exceed 64 bytes", "React Router requires OPTIONS to prefetch pages", "HTTPS handshakes fail unless OPTIONS runs first"],
+             "correct_index": 0, "explanation": "Non-simple headers and JSON content types require a CORS OPTIONS preflight returning matching Allow-Origin/Headers/Methods."},
+            {"id": "m_7", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "React State Architecture",
+             "question": "In React UI design, what problem does 'Lifting State Up' solve?",
+             "options": ["Keeping two sibling components synchronized via a shared single source of truth held in their nearest common parent", "Persisting browser form drafts directly to PostgreSQL", "Eliminating the need for props on child components", "Skipping virtual DOM reconciliation during scroll events"],
+             "correct_index": 0, "explanation": "Moving shared mutable state to a common parent lets siblings read consistent values and emit updates cleanly via callbacks."},
+            {"id": "cs_3", "type": "mcq", "difficulty": "medium", "points": 5, "topic": "Core CS: HTTP Statelessness",
+             "question": "Why does stateless HTTP server design make horizontal scaling behind a load balancer straightforward?",
+             "options": ["When requests carry self-contained tokens or read shared session stores instead of local RAM state, any backend replica can serve any request", "HTTP servers reject concurrent TCP connections above 10", "Load balancers translate GET into WebSockets automatically", "Stateless protocols cache every POST mutation permanently"],
+             "correct_index": 0, "explanation": "Because individual instances hold no per-client session affinity in memory, traffic distributes freely across replicas."},
+        ]
+        hard_mcqs = [
+            {"id": "h_1", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "React Stale Search Race",
+             "question": "In an autocomplete component, typing 'react' triggers async fetches for `'re'` (takes 800ms) and `'react'` (takes 120ms). Users intermittently see results for `'re'` overwrite `'react'`. Which fix prevents stale out-of-order responses cleanly?",
+             "options": ["Attach an `AbortController` (or ignore flag) in `useEffect` cleanup so earlier in-flight fetches abort or never call `setResults` after unmount/query change", "Wrap `setResults` in `setTimeout(..., 0)` so React batches the second render", "Move the `fetch()` call inside a `useMemo` hook with `[query]`", "Increase HTTP keepalive timeout on the FastAPI server"],
+             "correct_index": 0, "explanation": "Network requests resolve out of order; aborting superseded requests with `AbortController` or checking a cleanup `cancelled` flag drops stale responses cleanly."},
+            {"id": "h_2", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Event Loop Starvation",
+             "question": "A FastAPI `async def upload_audio()` endpoint calls synchronous `time.sleep(2)` and CPU-heavy `hashlib.pbkdf2_hmac(..., 500_000)` directly on the async route. Monitoring shows unrelated `GET /health` requests hanging for seconds under just 5 uploads. Why?",
+             "options": ["Blocking synchronous sleep/CPU work inside `async def` stalls the single asyncio event loop thread, freezing all concurrent coroutines", "Uvicorn creates 1,000 OS threads per `async def` call until memory runs out", "FastAPI holds an exclusive global write lock across all GET routes whenever a POST runs", "`hashlib` disables HTTP/1.1 keepalive sockets globally"],
+             "correct_index": 0, "explanation": "All coroutines share one asyncio event loop thread; blocking calls must run in thread/process executors (`run_in_threadpool` or sync `def` route)."},
+            {"id": "h_3", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Backend N+1 Query Spike",
+             "question": "Recruiter dashboard `GET /applications` takes 4.8s once 200 candidates apply. SQL logs show 1 query loading 200 applications followed by 200 separate `SELECT * FROM application_rounds WHERE application_id = $1` queries inside a Python loop. How do you cut latency cleanly?",
+             "options": ["Batch-fetch all rounds with a single `IN` / `JOIN` query (`WHERE application_id IN (...)`) and index them in a dict by `application_id`", "Wrap each per-candidate loop query inside `asyncio.sleep(0)`", "Increase Gunicorn worker timeout from 30s to 120s", "Move the per-row SQL loop onto React's `useEffect` hook"],
+             "correct_index": 0, "explanation": "That is a classic N+1 query pattern; replacing 200 network round-trips with one batched `IN (...)` or `JOIN` query drops latency dramatically."},
+            {"id": "h_4", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "JSONB Lost Update Race",
+             "question": "Two background workers update different keys inside the same PostgreSQL `details` JSONB column concurrently via Python read-modify-write (`details = row['details']; details[k] = v; UPDATE ... SET details = details`). One key intermittently disappears. Which database fix guarantees no lost updates?",
+             "options": ["Perform an atomic server-side JSONB merge in PostgreSQL (`details = COALESCE(details, '{}'::jsonb) || $patch`) or lock with `SELECT ... FOR UPDATE` inside a transaction", "Add a 500ms sleep in Python before executing `UPDATE`", "Store `details` as serialized TEXT instead of JSONB", "Switch client retries from 1 to 5 in JavaScript"],
+             "correct_index": 0, "explanation": "Client-side read-modify-write creates lost updates under concurrency; Postgres atomic `||` or row-level locking serializes mutations cleanly."},
+            {"id": "h_5", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "React Effect Infinite Loop",
+             "question": "After adding `const filters = { status, round }; useEffect(() => { fetchApps(filters); }, [filters]);` to a dashboard, the browser enters an infinite re-render/fetch storm. Why, and what fixes it?",
+             "options": ["`filters` is reallocated as a new object reference on every render so `Object.is` fails `[filters]`; list primitive values `[status, round]` or wrap `filters` in `useMemo`", "`useEffect` triggers twice unconditionally in production builds whenever objects have two keys", "`fetchApps` mutates React props directly inside JSON.parse", "Primitive strings fail reference equality across React 18 renders"],
+             "correct_index": 0, "explanation": "Object literals allocate fresh references every render, re-triggering `[filters]` effects if `fetchApps` updates state. Depend on primitives `[status, round]` cleanly."},
         ]
 
+    return easy_mcqs, medium_mcqs, hard_mcqs
+
+
+def _shuffle_mcq_options_with_rng(mcq: dict, rnd: random.Random) -> dict:
+    opts = list(mcq["options"])
+    orig_correct = opts[mcq["correct_index"]]
+    rnd.shuffle(opts)
+    mcq_copy = dict(mcq)
+    mcq_copy["options"] = opts
+    mcq_copy["correct_index"] = opts.index(orig_correct)
+    return mcq_copy
+
+
+def _prioritize_unseen_bank_items(
+    pool: list[dict],
+    prior_stems: list[str] | None,
+    rnd: random.Random,
+) -> list[dict]:
+    items = [dict(q) for q in pool]
+    rnd.shuffle(items)
+    if not prior_stems:
+        return items
+    seen = {
+        str(stem or "").strip().lower()
+        for stem in prior_stems
+        if str(stem or "").strip()
+    }
+    unseen = [
+        q
+        for q in items
+        if str(q.get("question") or "").strip().lower() not in seen
+    ]
+    already_seen = [
+        q
+        for q in items
+        if str(q.get("question") or "").strip().lower() in seen
+    ]
+    return unseen + already_seen
+
+
+def _get_fallback_question_pool(
+    role_slug: str | None,
+    role_title: str | None,
+    candidate_seed: str = "",
+    prior_stems: list[str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Returns the full pre-audited role bank pool with randomized ordering and shuffled options."""
+    domain = _resolve_bank_domain(role_slug, role_title)
+    easy_mcqs, medium_mcqs, hard_mcqs = _raw_domain_mcq_pools(domain)
     coding_problems = _build_role_coding_problems(domain)
-    # The bank has 10 Easy (3 pts) and 8 Medium (5 pts) items. It has no
-    # genuine Hard items, so assigning a hard tag here would fabricate a tier.
-    for q in easy_mcqs:
+    rnd = random.SystemRandom()
+
+    easy_ordered = _prioritize_unseen_bank_items(easy_mcqs, prior_stems, rnd)
+    med_ordered = _prioritize_unseen_bank_items(medium_mcqs, prior_stems, rnd)
+    hard_ordered = _prioritize_unseen_bank_items(hard_mcqs, prior_stems, rnd)
+
+    all_mcqs: list[dict] = []
+    for q in easy_ordered:
         q["difficulty"] = "easy"
         q["points"] = 3
-    for q in medium_mcqs[:8]:
+        all_mcqs.append(_shuffle_mcq_options_with_rng(q, rnd))
+    for q in med_ordered:
         q["difficulty"] = "medium"
         q["points"] = 5
-
-    all_mcqs = easy_mcqs + medium_mcqs[:8]
-
-    if candidate_seed:
-        rnd = random.Random(f"{candidate_seed}_{domain}")
-        shuffled_mcqs = []
-        for mcq in all_mcqs:
-            opts = list(mcq["options"])
-            orig_correct = opts[mcq["correct_index"]]
-            rnd.shuffle(opts)
-            new_idx = opts.index(orig_correct)
-            mcq_copy = dict(mcq)
-            mcq_copy["options"] = opts
-            mcq_copy["correct_index"] = new_idx
-            shuffled_mcqs.append(mcq_copy)
-        all_mcqs = shuffled_mcqs
+        all_mcqs.append(_shuffle_mcq_options_with_rng(q, rnd))
+    for q in hard_ordered:
+        q["difficulty"] = "hard"
+        q["points"] = 5
+        all_mcqs.append(_shuffle_mcq_options_with_rng(q, rnd))
 
     return all_mcqs, coding_problems
 
 
+def _get_fallback_questions(
+    role_slug: str | None,
+    role_title: str | None,
+    candidate_seed: str = "",
+    prior_stems: list[str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Returns 18 randomized pre-audited MCQs (10 Easy, 5 Medium, 3 Hard) and 2 coding problems.
+
+    Every slot matches its genuine authored difficulty tier; medium items are
+    never relabelled or promoted to fill hard slots.
+    """
+    pool_mcqs, coding_problems = _get_fallback_question_pool(
+        role_slug,
+        role_title,
+        candidate_seed=candidate_seed,
+        prior_stems=prior_stems,
+    )
+    easy = [q for q in pool_mcqs if q.get("difficulty") == "easy"][:10]
+    medium = [q for q in pool_mcqs if q.get("difficulty") == "medium"][:5]
+    hard = [q for q in pool_mcqs if q.get("difficulty") == "hard"][:3]
+    return easy + medium + hard, coding_problems
+
+
 def _generate_bank_questions(role_title: str | None, candidate_seed: str = "") -> tuple[list[dict], list[dict]]:
-    """Returns the 18 honest bank MCQs (10 Easy, 8 Medium, 0 Hard) and 2 coding problems."""
+    """Returns 18 randomized pre-audited bank MCQs (10 Easy, 5 Medium, 3 Hard) and 2 coding problems."""
     return _get_fallback_questions(None, role_title, candidate_seed=candidate_seed)
 
 
@@ -1892,7 +2142,7 @@ def _generate_dynamic_questions_via_gemini(
             skills_required=skills_required,
             application_id=application_id,
             blueprint=bp,
-            fallback_mcq_provider=_get_fallback_questions,
+            fallback_mcq_provider=_get_fallback_question_pool,
             fallback_coding_provider=_build_role_coding_problems,
             candidate_name=candidate_name,
             prior_question_stems=_prior_question_stems_for_role(application_id),
@@ -2015,8 +2265,11 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
         # the static bank" (e.g. Call 1 failed while Call 2 succeeded); caching
         # that as ready is what made every candidate see the same bank MCQs.
         is_fallback_source = (
-            existing_details.get("source") not in {"gemini_dynamic", "mixed"}
-            or not _package_has_llm_mcqs(existing_details)
+            not bool(existing_details.get("preaudited_bank_fallback"))
+            and (
+                existing_details.get("source") not in {"gemini_dynamic", "mixed"}
+                or not _package_has_llm_mcqs(existing_details)
+            )
         )
 
         # If candidate already completed the assessment, lock package and preserve review history
@@ -2261,6 +2514,7 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
         "bank_mcq_count": int(audit_meta.get("bank_mcq_count") or 0),
         "llm_coding_count": int(audit_meta.get("llm_coding_count") or 0),
         "bank_coding_count": int(audit_meta.get("bank_coding_count") or 0),
+        "preaudited_bank_fallback": bool(audit_meta.get("preaudited_bank_fallback")),
         "prior_question_count": int(audit_meta.get("prior_question_count") or 0),
         "mcq_quality_gate": audit_meta.get("mcq_quality_gate") or {},
     })
@@ -2413,6 +2667,12 @@ def _package_has_llm_mcqs(details: dict | None) -> bool:
     return count is None or int(count or 0) > 0
 
 
+def _package_is_ready_and_trusted(details: dict | None) -> bool:
+    """True when a stored ready package came from gated LLM or pre-audited bank fallback."""
+    details = details or {}
+    return _package_has_llm_mcqs(details) or bool(details.get("preaudited_bank_fallback"))
+
+
 def _package_gate_evidence_problem(details: dict | None) -> str | None:
     """Returns why a stored package cannot prove its MCQ gate evidence.
 
@@ -2514,12 +2774,12 @@ def enqueue_assessment_generation(application_id: str, role: dict | None = None)
         details = (existing.get("details") or {}) if existing else {}
 
         # Don't re-enqueue if already ready with both questions, solutions, and
-        # at least some LLM-generated MCQs.
+        # either LLM-generated MCQs or a pre-audited randomized bank fallback.
         if (
             details.get("questions")
             and details.get("solutions")
             and details.get("generation_status") == "ready"
-            and _package_has_llm_mcqs(details)
+            and _package_is_ready_and_trusted(details)
         ):
             with _queue_lock:
                 _queued_ids.discard(application_id)
@@ -2578,7 +2838,7 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
             details.get("questions")
             and details.get("solutions")
             and details.get("generation_status") == "ready"
-            and _package_has_llm_mcqs(details)
+            and _package_is_ready_and_trusted(details)
         ):
             logger.info("[QUIZ-QUEUE] App %s already has ready questions and solutions. Skipping.", application_id)
             return
@@ -2603,8 +2863,51 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
             except Exception:
                 role = {}
 
-        _build_or_load_assessment_package(application, role)
-        logger.info("[QUIZ-QUEUE] Successfully pre-generated assessment for app %s (Status: READY)", application_id)
+        last_generation_err: AssessmentGenerationError | None = None
+        last_unexpected_err: Exception | None = None
+        for attempt_num in range(1, PREGENERATION_MAX_ATTEMPTS + 1):
+            try:
+                _build_or_load_assessment_package(application, role)
+                logger.info(
+                    "[QUIZ-QUEUE] Successfully pre-generated assessment for app %s on attempt %d/%d (Status: READY)",
+                    application_id,
+                    attempt_num,
+                    PREGENERATION_MAX_ATTEMPTS,
+                )
+                last_generation_err = None
+                last_unexpected_err = None
+                break
+            except CodeExecutionDisabled:
+                raise
+            except AssessmentGenerationError as exc:
+                last_generation_err = exc
+                if attempt_num < PREGENERATION_MAX_ATTEMPTS:
+                    logger.warning(
+                        "[QUIZ-QUEUE] Pre-generation attempt %d/%d failed for app %s (%s); retrying in the background...",
+                        attempt_num,
+                        PREGENERATION_MAX_ATTEMPTS,
+                        application_id,
+                        exc,
+                    )
+                    if PREGENERATION_RETRY_DELAY_SECONDS > 0:
+                        time.sleep(PREGENERATION_RETRY_DELAY_SECONDS)
+            except Exception as exc:
+                last_unexpected_err = exc
+                if attempt_num < PREGENERATION_MAX_ATTEMPTS:
+                    logger.warning(
+                        "[QUIZ-QUEUE] Unexpected pre-generation error on attempt %d/%d for app %s (%s); retrying in the background...",
+                        attempt_num,
+                        PREGENERATION_MAX_ATTEMPTS,
+                        application_id,
+                        exc,
+                    )
+                    if PREGENERATION_RETRY_DELAY_SECONDS > 0:
+                        time.sleep(PREGENERATION_RETRY_DELAY_SECONDS)
+
+        if last_generation_err is not None:
+            raise last_generation_err
+        if last_unexpected_err is not None:
+            raise last_unexpected_err
 
         # Once assessment package is 100% ready in DB, advance stage and notify candidate
         try:
@@ -3703,6 +4006,10 @@ def submit_quiz_for_application(
         integrity_flag = False
         criteria_tags.append(f"🛡️ {cam_desc} (0 Device / Focus Flags)")
 
+    auto_submitted_reason = proc.get("auto_submitted_reason")
+    if auto_submitted_reason == "candidate_left_round":
+        criteria_tags.append("Exited Round Early (Unanswered Scored 0)")
+
     proctoring_summary = {
         "integrity_status": integrity_status,
         "integrity_badge": integrity_badge,
@@ -3714,6 +4021,7 @@ def submit_quiz_for_application(
         "phone_detected_count": phone_detected_count,
         "multiple_persons_count": multiple_persons_count,
         "face_missing_count": face_missing_count,
+        "auto_submitted_reason": auto_submitted_reason,
         "switch_timestamps": proc.get("switch_timestamps", []),
         "paste_log": proc.get("paste_log", []),
         "webcam_events": proc.get("webcam_events", []),

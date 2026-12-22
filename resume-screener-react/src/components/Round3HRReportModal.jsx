@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { fetchHRReport, rescoreHRAnswer } from '../api';
+import { fetchHRReport, manualScoreHRAnswer, rescoreHRAnswer } from '../api';
 import AudioTrackPlayer from './AudioTrackPlayer';
-import { canRescoreAnswer } from '../lib/round3Interview';
+import {
+    canManualScoreAnswer,
+    canRescoreAnswer,
+    isManualScoredAnswer,
+} from '../lib/round3Interview';
 
 function isReportEvaluating(report) {
     if (!report) return false;
@@ -15,6 +19,7 @@ export default function Round3HRReportModal({
     isOpen,
     onClose,
     onViewSnapshots,
+    onScoreUpdated,
     // Re-scoring calls a recruiter-only endpoint, so candidates must never see
     // the action even though they can open their own report.
     canRescore = false,
@@ -25,10 +30,14 @@ export default function Round3HRReportModal({
     const [previewImage, setPreviewImage] = useState(null);
     const [rescoringId, setRescoringId] = useState(null);
     const [rescoreError, setRescoreError] = useState('');
+    const [manualScores, setManualScores] = useState({});
+    const [manualReasons, setManualReasons] = useState({});
+    const [savingManualId, setSavingManualId] = useState(null);
+    const [editingManualId, setEditingManualId] = useState(null);
 
     const handleRescore = async (questionId) => {
         const attemptId = report?.attempt_id;
-        if (!attemptId || rescoringId) return;
+        if (!attemptId || rescoringId || savingManualId) return;
 
         setRescoringId(questionId);
         setRescoreError('');
@@ -36,10 +45,44 @@ export default function Round3HRReportModal({
             await rescoreHRAnswer(attemptId, questionId);
             const refreshed = await fetchHRReport(applicationId);
             setReport(refreshed);
+            if (typeof onScoreUpdated === 'function') {
+                await onScoreUpdated(true);
+            }
         } catch (err) {
             setRescoreError(err.message || 'Could not re-score this answer.');
         } finally {
             setRescoringId(null);
+        }
+    };
+
+    const handleManualScore = async (questionId) => {
+        const attemptId = report?.attempt_id;
+        if (!attemptId || savingManualId || rescoringId) return;
+
+        const rawVal = String(manualScores[questionId] ?? '').trim();
+        const parsed = rawVal === '' ? NaN : Number(rawVal);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+            setRescoreError('Enter a manual score between 0 and 100.');
+            return;
+        }
+
+        setSavingManualId(questionId);
+        setRescoreError('');
+        try {
+            await manualScoreHRAnswer(attemptId, questionId, {
+                score: parsed,
+                reason: String(manualReasons[questionId] || '').trim(),
+            });
+            const refreshed = await fetchHRReport(applicationId);
+            setReport(refreshed);
+            setEditingManualId(null);
+            if (typeof onScoreUpdated === 'function') {
+                await onScoreUpdated(true);
+            }
+        } catch (err) {
+            setRescoreError(err.message || 'Could not save manual score.');
+        } finally {
+            setSavingManualId(null);
         }
     };
 
@@ -260,6 +303,11 @@ export default function Round3HRReportModal({
                                                 </div>
 
                                                 <div className="flex gap-1.5 flex-wrap">
+                                                    {isManualScoredAnswer(ans) && (
+                                                        <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                                            Manual Score
+                                                        </span>
+                                                    )}
                                                     <span className="inline-flex items-center px-2 py-0.5 rounded text-2xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                                         Overall: {qScore}
                                                     </span>
@@ -283,21 +331,112 @@ export default function Round3HRReportModal({
                                                 </div>
                                             )}
 
-                                            {canRescore && canRescoreAnswer(ans) && (
-                                                <div className="my-2.5 flex items-center justify-between gap-3 flex-wrap p-2.5 rounded-lg bg-amber-50 border border-amber-200">
-                                                    <span className="text-xs text-amber-800">
-                                                        {ans.evaluation_status === 'manual_review'
-                                                            ? 'This answer is waiting for a recruiter review. Re-score it now if the evaluator is available.'
-                                                            : 'This answer could not be scored. Re-score it from the saved transcript or recording.'}
+                                            {canRescore && isManualScoredAnswer(ans) && editingManualId !== ans.question_id && (
+                                                <div className="my-2.5 flex items-center justify-between gap-3 flex-wrap p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                                                    <span className="text-xs text-slate-700">
+                                                        Manually scored by HR ({qScore}).
+                                                        {ans.manual_score_reason ? ` Note: ${ans.manual_score_reason}` : ''}
                                                     </span>
                                                     <button
                                                         type="button"
-                                                        disabled={Boolean(rescoringId)}
-                                                        onClick={() => handleRescore(ans.question_id)}
-                                                        className="px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                                        onClick={() => {
+                                                            setManualScores((prev) => ({
+                                                                ...prev,
+                                                                [ans.question_id]:
+                                                                    scores.overall !== undefined && scores.overall !== null
+                                                                        ? String(scores.overall)
+                                                                        : '',
+                                                            }));
+                                                            setManualReasons((prev) => ({
+                                                                ...prev,
+                                                                [ans.question_id]: ans.manual_score_reason || '',
+                                                            }));
+                                                            setEditingManualId(ans.question_id);
+                                                        }}
+                                                        className="px-2.5 py-1 bg-white border border-slate-300 text-slate-700 rounded-md text-xs font-medium hover:bg-slate-100 transition-colors cursor-pointer"
                                                     >
-                                                        {rescoringId === ans.question_id ? 'Re-scoring…' : 'Re-score answer'}
+                                                        Edit manual score
                                                     </button>
+                                                </div>
+                                            )}
+
+                                            {canRescore &&
+                                                (canRescoreAnswer(ans) ||
+                                                    (canManualScoreAnswer(ans) &&
+                                                        (!isManualScoredAnswer(ans) ||
+                                                            editingManualId === ans.question_id))) && (
+                                                <div className="my-2.5 p-2.5 rounded-lg bg-amber-50 border border-amber-200 space-y-2">
+                                                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                                                        <span className="text-xs text-amber-800">
+                                                            {isManualScoredAnswer(ans)
+                                                                ? 'Update the manual HR score (0-100). The Round 3 average score will recalculate automatically.'
+                                                                : ans.evaluation_status === 'manual_review'
+                                                                ? 'This answer is waiting for a recruiter review. Re-score it now or enter a manual score (0-100).'
+                                                                : 'This answer could not be scored automatically. Re-score it or enter a manual score (0-100).'}
+                                                        </span>
+                                                        {canRescoreAnswer(ans) && (
+                                                            <button
+                                                                type="button"
+                                                                disabled={Boolean(rescoringId || savingManualId)}
+                                                                onClick={() => handleRescore(ans.question_id)}
+                                                                className="px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700 transition-colors shadow-2xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                                            >
+                                                                {rescoringId === ans.question_id ? 'Re-scoring…' : 'Re-score answer'}
+                                                            </button>
+                                                        )}
+                                                    </div>
+
+                                                    <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-amber-200/70">
+                                                        <label className="text-xs font-semibold text-amber-900" htmlFor={`manual-score-${ans.question_id}`}>
+                                                            HR Score (0-100):
+                                                        </label>
+                                                        <input
+                                                            id={`manual-score-${ans.question_id}`}
+                                                            type="number"
+                                                            min={0}
+                                                            max={100}
+                                                            step="0.5"
+                                                            placeholder="0 - 100"
+                                                            value={manualScores[ans.question_id] ?? ''}
+                                                            onChange={(e) =>
+                                                                setManualScores((prev) => ({
+                                                                    ...prev,
+                                                                    [ans.question_id]: e.target.value,
+                                                                }))
+                                                            }
+                                                            className="w-24 px-2.5 py-1 text-xs bg-white border border-amber-300 rounded-md focus:outline-none focus:ring-2 focus:ring-amber-500"
+                                                        />
+                                                        <input
+                                                            type="text"
+                                                            maxLength={300}
+                                                            placeholder="Optional recruiter note"
+                                                            value={manualReasons[ans.question_id] ?? ''}
+                                                            onChange={(e) =>
+                                                                setManualReasons((prev) => ({
+                                                                    ...prev,
+                                                                    [ans.question_id]: e.target.value,
+                                                                }))
+                                                            }
+                                                            className="flex-1 min-w-[160px] px-2.5 py-1 text-xs bg-white border border-amber-300 rounded-md focus:outline-none focus:ring-2 focus:ring-amber-500"
+                                                        />
+                                                        <button
+                                                            type="button"
+                                                            disabled={Boolean(rescoringId || savingManualId)}
+                                                            onClick={() => handleManualScore(ans.question_id)}
+                                                            className="px-3 py-1 bg-slate-900 text-white rounded-md text-xs font-semibold hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                                                        >
+                                                            {savingManualId === ans.question_id ? 'Saving…' : 'Save score'}
+                                                        </button>
+                                                        {editingManualId === ans.question_id && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setEditingManualId(null)}
+                                                                className="px-2.5 py-1 bg-white border border-slate-300 text-slate-700 rounded-md text-xs font-medium hover:bg-slate-100 transition-colors cursor-pointer"
+                                                            >
+                                                                Cancel
+                                                            </button>
+                                                        )}
+                                                    </div>
                                                 </div>
                                             )}
 

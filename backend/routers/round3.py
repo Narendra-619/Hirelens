@@ -48,6 +48,7 @@ from backend.scoring_config import (
     normalize_round3_status,
     round3_answers_have_unscored,
 )
+from backend.services.applications import invalidate_application_list_cache
 from backend.services.risk_scorer import calculate_proctoring_risk
 from backend.services.proctoring_config import derive_event_severity
 from backend.services.stt import STTError, transcribe_audio
@@ -3493,6 +3494,7 @@ def _find_stored_answer(
 
 
 MANUAL_REVIEW_STATUS = "manual_review"
+MANUAL_SCORED_STATUS = "manual_scored"
 # New answers are durably stored as ``received`` and picked up by the
 # background worker. The old synchronous path used ``processing`` as a crash
 # marker; both values are treated as pending work by the queue.
@@ -3514,18 +3516,28 @@ _MANUAL_REVIEW_REASON_CODES = frozenset(
 )
 
 def _answer_is_final(answer: Dict[str, Any]) -> bool:
-    """True once an answer was successfully transcribed and evaluated.
+    """True once an answer was evaluated (AI completed or HR manual score).
 
-    A stored ``evaluation_status`` is authoritative when present. The optional
-    ``hr_answers`` table does not have that column, so a transcript plus a
-    numeric overall score is accepted as the equivalent proof.
+    A stored ``evaluation_status`` is authoritative when present. For
+    ``manual_scored``, a numeric overall score is sufficient even when no STT
+    transcript exists. The optional ``hr_answers`` table does not have
+    ``evaluation_status``, so a transcript plus a numeric overall score is
+    accepted as the equivalent proof.
     """
     if not isinstance(answer, dict):
         return False
+
+    status = str(answer.get("evaluation_status") or "").strip().lower()
+    if status == MANUAL_SCORED_STATUS:
+        return _optional_float(
+            (answer.get("scores") or {}).get("overall")
+            if isinstance(answer.get("scores"), dict)
+            else None
+        ) is not None
+
     if not str(answer.get("transcript") or "").strip():
         return False
 
-    status = str(answer.get("evaluation_status") or "").strip().lower()
     if status:
         return status == "completed"
 
@@ -4907,6 +4919,102 @@ def _rescore_stt_meta(stt: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+class ManualAnswerScorePayload(BaseModel):
+    score: float
+    reason: Optional[str] = ""
+
+
+def _persist_recruiter_scored_answer(
+    supabase: Any,
+    real_attempt_id: str,
+    target_app_id: str,
+    question_id: str,
+    updated: Dict[str, Any],
+    answers_map: Dict[str, Any],
+    now_str: str,
+) -> Tuple[Optional[float], str, bool]:
+    """Persists an updated/scored answer and recomputes Round 3 + attempt totals."""
+    hr_row = _hr_answer_row_from_record(real_attempt_id, question_id, updated)
+    if hr_row:
+        _write_hr_answer_row(supabase, hr_row)
+
+    merged_details = _merge_answer_into_details(
+        supabase, target_app_id, question_id, updated
+    )
+    if merged_details is None:
+        avg_score, rec = _legacy_sync_answer_to_details(
+            supabase, target_app_id, question_id, updated, now_str
+        )
+        merged_answers = dict(answers_map)
+        merged_answers[question_id] = updated
+        review_required = bool(
+            is_round3_score_near_threshold(avg_score)
+            or round3_answers_have_unscored(merged_answers)
+        )
+    else:
+        merged_answers = merged_details.get("answers")
+        if not isinstance(merged_answers, dict):
+            merged_answers = {}
+        avg_score, rec = _compute_running_score(merged_answers)
+        has_unscored = round3_answers_have_unscored(merged_answers)
+        review_required = bool(
+            is_round3_score_near_threshold(avg_score) or has_unscored
+        )
+        round_details = dict(merged_details)
+        round_details["overall_score"] = avg_score
+        round_details["ai_recommendation"] = rec
+        round_details["review_required"] = review_required
+        round_details["needs_human_review"] = review_required
+        if not has_unscored and isinstance(round_details.get("review_reasons"), list):
+            resolved_codes = _MANUAL_REVIEW_REASON_CODES | {"manual_review", "no_speech"}
+            round_details["review_reasons"] = [
+                reason
+                for reason in round_details["review_reasons"]
+                if str(reason or "").strip().lower() not in resolved_codes
+            ]
+        try:
+            (
+                supabase.table("application_rounds")
+                .update({"score": avg_score, "details": round_details})
+                .eq("application_id", target_app_id)
+                .eq("round_number", 3)
+                .execute()
+            )
+        except Exception as round_err:
+            logger.warning(
+                "Could not update the re-scored Round 3 result for %s: %s",
+                target_app_id,
+                round_err,
+            )
+
+    try:
+        (
+            supabase.table("hr_attempts")
+            .update(
+                {
+                    "overall_score": avg_score,
+                    "ai_recommendation": rec,
+                    "updated_at": now_str,
+                }
+            )
+            .eq("id", real_attempt_id)
+            .execute()
+        )
+    except Exception as attempt_err:
+        logger.warning(
+            "Could not update the re-scored attempt %s: %s",
+            real_attempt_id,
+            attempt_err,
+        )
+
+    try:
+        invalidate_application_list_cache()
+    except Exception:
+        pass
+
+    return avg_score, rec, review_required
+
+
 @router.post("/attempts/{attempt_id}/answers/{question_id}/rescore")
 def rescore_hr_answer(
     attempt_id: str,
@@ -5095,70 +5203,15 @@ def rescore_hr_answer(
         }
     )
 
-    hr_row = _hr_answer_row_from_record(real_attempt_id, question_id, updated)
-    if hr_row:
-        _write_hr_answer_row(supabase, hr_row)
-
-    merged_details = _merge_answer_into_details(
-        supabase, target_app_id, question_id, updated
+    avg_score, rec, review_required = _persist_recruiter_scored_answer(
+        supabase,
+        real_attempt_id,
+        target_app_id,
+        question_id,
+        updated,
+        answers_map,
+        now_str,
     )
-    if merged_details is None:
-        avg_score, rec = _legacy_sync_answer_to_details(
-            supabase, target_app_id, question_id, updated, now_str
-        )
-        merged_answers = dict(answers_map)
-        merged_answers[question_id] = updated
-        review_required = bool(
-            is_round3_score_near_threshold(avg_score)
-            or round3_answers_have_unscored(merged_answers)
-        )
-    else:
-        merged_answers = merged_details.get("answers")
-        if not isinstance(merged_answers, dict):
-            merged_answers = {}
-        avg_score, rec = _compute_running_score(merged_answers)
-        review_required = bool(
-            is_round3_score_near_threshold(avg_score)
-            or round3_answers_have_unscored(merged_answers)
-        )
-        round_details = dict(merged_details)
-        round_details["overall_score"] = avg_score
-        round_details["ai_recommendation"] = rec
-        round_details["review_required"] = review_required
-        try:
-            (
-                supabase.table("application_rounds")
-                .update({"score": avg_score, "details": round_details})
-                .eq("application_id", target_app_id)
-                .eq("round_number", 3)
-                .execute()
-            )
-        except Exception as round_err:
-            logger.warning(
-                "Could not update the re-scored Round 3 result for %s: %s",
-                target_app_id,
-                round_err,
-            )
-
-    try:
-        (
-            supabase.table("hr_attempts")
-            .update(
-                {
-                    "overall_score": avg_score,
-                    "ai_recommendation": rec,
-                    "updated_at": now_str,
-                }
-            )
-            .eq("id", real_attempt_id)
-            .execute()
-        )
-    except Exception as attempt_err:
-        logger.warning(
-            "Could not update the re-scored attempt %s: %s",
-            real_attempt_id,
-            attempt_err,
-        )
 
     return {
         "status": "rescored",
@@ -5171,10 +5224,199 @@ def rescore_hr_answer(
     }
 
 
+@router.post("/attempts/{attempt_id}/answers/{question_id}/manual-score")
+def manual_score_hr_answer(
+    attempt_id: str,
+    question_id: str,
+    payload: ManualAnswerScorePayload,
+    user: Dict[str, Any] = Depends(require_recruiter),
+) -> Dict[str, Any]:
+    """Allows a recruiter to assign a manual 0-100 score to an unscored/manual-review answer.
+
+    Recomputes the Round 3 average score and recommendation across all scored
+    non-practice answers, recording audit metadata in ``rescore_history``.
+    Completed AI-scored answers cannot be overwritten here.
+    """
+    _require_recruiter_user(user)
+
+    question_id = str(question_id or "").strip()
+    if not question_id:
+        raise HTTPException(status_code=422, detail="A question id is required.")
+
+    raw_score = payload.score
+    if isinstance(raw_score, bool):
+        raise HTTPException(
+            status_code=422, detail="Manual score must be a number between 0 and 100."
+        )
+    try:
+        numeric_score = float(raw_score)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422, detail="Manual score must be a number between 0 and 100."
+        ) from exc
+    if not math.isfinite(numeric_score) or numeric_score < 0.0 or numeric_score > 100.0:
+        raise HTTPException(
+            status_code=422, detail="Manual score must be between 0 and 100."
+        )
+    clean_score = round(numeric_score, 1)
+    clean_reason = str(payload.reason or "").strip()[:500]
+
+    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=True)
+    real_attempt_id = str(attempt["id"])
+    target_app_id = str(attempt.get("application_id") or attempt_id)
+    supabase = get_supabase()
+
+    _, answers_map = _load_attempt_answers(
+        supabase, real_attempt_id, target_app_id
+    )
+    answer = answers_map.get(question_id)
+    if not isinstance(answer, dict):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No stored answer was found for this question.",
+        )
+
+    if answer.get("is_practice") or str(
+        answer.get("question_category") or ""
+    ).lower() == "practice":
+        raise HTTPException(
+            status_code=400,
+            detail="Practice answers are not scored.",
+        )
+
+    current_status = str(answer.get("evaluation_status") or "").strip().lower()
+    if _answer_is_final(answer) and current_status != MANUAL_SCORED_STATUS:
+        raise HTTPException(
+            status_code=400,
+            detail="This answer already has an automated AI score.",
+        )
+
+    now_str = datetime.now(timezone.utc).isoformat()
+    recruiter_actor = str(user.get("email") or user.get("id") or "recruiter")
+    history = list(answer.get("rescore_history") or [])
+    history.append(
+        {
+            "at": now_str,
+            "by": recruiter_actor,
+            "action": "manual_score",
+            "manual_score": clean_score,
+            "reason": clean_reason,
+            "previous_evaluation_status": answer.get("evaluation_status"),
+            "previous_reason_code": answer.get("reason_code") or "",
+            "previous_scores": (
+                dict(answer.get("scores"))
+                if isinstance(answer.get("scores"), dict)
+                else {}
+            ),
+        }
+    )
+
+    existing_scores = (
+        dict(answer.get("scores")) if isinstance(answer.get("scores"), dict) else {}
+    )
+    existing_scores["overall"] = clean_score
+    resolved_codes = _MANUAL_REVIEW_REASON_CODES | {"manual_review", "no_speech"}
+    cleaned_reasons = [
+        r
+        for r in (answer.get("review_reasons") or [])
+        if str(r or "").strip().lower() not in resolved_codes
+    ]
+
+    updated = dict(answer)
+    updated.update(
+        {
+            "question_id": question_id,
+            "scores": existing_scores,
+            "evaluation_status": MANUAL_SCORED_STATUS,
+            "reason_code": "",
+            "retryable": False,
+            "needs_human_review": False,
+            "review_reasons": cleaned_reasons,
+            "manual_score": clean_score,
+            "manual_score_reason": clean_reason,
+            "manual_scored_at": now_str,
+            "manual_scored_by": recruiter_actor,
+            "rescored_at": now_str,
+            "rescored_by": recruiter_actor,
+            "rescore_history": history,
+        }
+    )
+
+    avg_score, rec, review_required = _persist_recruiter_scored_answer(
+        supabase,
+        real_attempt_id,
+        target_app_id,
+        question_id,
+        updated,
+        answers_map,
+        now_str,
+    )
+
+    return {
+        "status": "manual_scored",
+        "question_id": question_id,
+        "score": clean_score,
+        "manual_score_reason": clean_reason,
+        "overall_score": avg_score,
+        "ai_recommendation": rec,
+        "review_required": review_required,
+        "evaluation_status": MANUAL_SCORED_STATUS,
+    }
+
+
 class AttemptSubmitPayload(BaseModel):
     precheck_data: Dict[str, Any] = {}
     consent_at: Optional[str] = None
     consent_version: Optional[str] = "1.0"
+    leave_early: bool = False
+    exit_reason: Optional[str] = None
+
+
+def _zero_score_unanswered_record(question: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "question_id": str(question.get("id") or ""),
+        "question_category": str(question.get("category") or "general"),
+        "is_practice": False,
+        "evaluation_status": "unanswered",
+        "transcript": "",
+        "scores": {
+            "overall": 0.0,
+            "communication": 0.0,
+            "clarity": 0.0,
+            "relevance": 0.0,
+        },
+        "overall_score": 0.0,
+        "unanswered_zero": True,
+        "needs_human_review": False,
+    }
+
+
+def _apply_unanswered_zeros_on_leave(
+    required_questions: List[Dict[str, Any]],
+    answers_map: Dict[str, Any],
+) -> int:
+    """Marks every unanswered required question with 0.0 so final averaging scores unanswered=0."""
+    added = 0
+    for q in required_questions:
+        qid = str(q.get("id") or "")
+        if not qid:
+            continue
+        answer = answers_map.get(qid)
+        if isinstance(answer, dict):
+            eval_status = str(answer.get("evaluation_status") or "").strip().lower()
+            durable_audio = _is_durable_audio_path(answer.get("audio_storage_path"))
+            has_usable_answer = (
+                _answer_is_final(answer)
+                or _answer_needs_manual_review(answer)
+                or eval_status == "unanswered"
+                or (eval_status in PENDING_ANSWER_STATUSES and durable_audio)
+                or (eval_status == "no_speech" and durable_audio)
+            )
+            if has_usable_answer:
+                continue
+        answers_map[qid] = _zero_score_unanswered_record(q)
+        added += 1
+    return added
 
 
 def _round3_round_row(supabase: Any, application_id: str) -> Dict[str, Any]:
@@ -5386,6 +5628,17 @@ def _finalize_round3_attempt(
         if status == MANUAL_REVIEW_STATUS:
             review_reasons.add("manual_review")
 
+    unanswered_zero_count = sum(
+        1
+        for qid in expected_ids
+        if qid not in practice_ids
+        and isinstance(answers_map.get(qid), dict)
+        and str(answers_map[qid].get("evaluation_status") or "").strip().lower()
+        == "unanswered"
+    )
+    answered_scored_count = max(0, len(scores_list) - unanswered_zero_count)
+    left_early = bool(existing_details.get("left_early"))
+
     final_score = round(sum(scores_list) / len(scores_list), 1) if scores_list else None
     if final_score is not None:
         ai_rec = derive_round3_recommendation(final_score, answers_map)
@@ -5396,11 +5649,19 @@ def _finalize_round3_attempt(
             or bool(manual_review_questions)
             or practice_no_speech
         )
-        ai_summary = (
-            f"Candidate completed Round 3 AI HR Interview with an overall evaluation score of {final_score:g}%. "
-            f"Spoken delivery demonstrated structured responses across {len(scores_list)} questions. "
-            f"In-browser integrity monitoring rated session as {severity} risk (score: {risk_score}/100)."
-        )
+        if left_early or unanswered_zero_count > 0:
+            ai_summary = (
+                f"Candidate left the Round 3 HR interview early (score: {final_score:g}%). "
+                f"{answered_scored_count} of {len(required_questions)} question(s) were evaluated "
+                f"and {unanswered_zero_count} unanswered question(s) received 0 marks. "
+                f"In-browser integrity monitoring rated session as {severity} risk (score: {risk_score}/100)."
+            )
+        else:
+            ai_summary = (
+                f"Candidate completed Round 3 AI HR Interview with an overall evaluation score of {final_score:g}%. "
+                f"Spoken delivery demonstrated structured responses across {len(scores_list)} questions. "
+                f"In-browser integrity monitoring rated session as {severity} risk (score: {risk_score}/100)."
+            )
         if near_threshold:
             ai_summary += (
                 " The overall score is within the review margin of a decision threshold "
@@ -5647,21 +5908,30 @@ async def submit_hr_attempt(
         else:
             unscored_questions.append(qid)
 
-    if required_questions and (missing_questions or unscored_questions):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Please record a clear answer to all {len(required_questions)} interview "
-                f"questions before submitting. {len(missing_questions)} unanswered and "
-                f"{len(unscored_questions)} without a usable transcript. Re-record the "
-                "flagged answers and check that your microphone is unmuted."
-            ),
+    if payload.leave_early:
+        _apply_unanswered_zeros_on_leave(required_questions, answers_map)
+        existing_details["left_early"] = True
+        existing_details["exit_reason"] = str(
+            payload.exit_reason or "candidate_left_round"
         )
-    if not answers_map:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No interview answers were found for this attempt.",
-        )
+        existing_details["left_early_at"] = now_str
+        existing_details["answers"] = answers_map
+    else:
+        if required_questions and (missing_questions or unscored_questions):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Please record a clear answer to all {len(required_questions)} interview "
+                    f"questions before submitting. {len(missing_questions)} unanswered and "
+                    f"{len(unscored_questions)} without a usable transcript. Re-record the "
+                    "flagged answers and check that your microphone is unmuted."
+                ),
+            )
+        if not answers_map:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No interview answers were found for this attempt.",
+            )
 
     expected_ids = {str(q.get("id") or "") for q in expected_questions}
     relevant_ids = expected_ids or set(answers_map)
@@ -5812,7 +6082,7 @@ def _round3_answer_aggregate(answers: List[Dict[str, Any]]) -> Dict[str, Any]:
         scores = answer.get("scores")
         has_score = isinstance(scores, dict) and scores.get("overall") is not None
         evaluation_status = str(answer.get("evaluation_status") or "").lower()
-        if has_score or evaluation_status in {"completed", "scored"}:
+        if has_score or evaluation_status in {"completed", "scored", MANUAL_SCORED_STATUS}:
             scored += 1
         else:
             unscored += 1

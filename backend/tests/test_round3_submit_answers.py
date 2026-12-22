@@ -523,3 +523,95 @@ def test_persistent_server_evaluation_failure_is_saved_for_manual_review(
     row = round3._hr_answer_row_from_record(ATTEMPT_ID, "q1", completed)
     assert row["transcript"] == ""
     assert row["audio_storage_path"].startswith(f"{ATTEMPT_ID}/audio/")
+
+
+def test_submit_leave_early_scores_answered_and_zeros_unanswered(monkeypatch):
+    answers = _full_answers()
+    partial_answers = {
+        "q1": {**answers["q1"], "scores": {"overall": 80.0}},
+        "q2": {**answers["q2"], "scores": {"overall": 70.0}},
+    }
+    details = {
+        "answers": partial_answers,
+        "served_questions": _served_questions(),
+    }
+    client = FakeSupabase(details, _trimmed_hr_rows(partial_answers))
+
+    monkeypatch.setattr(round3, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        round3,
+        "_require_attempt_access",
+        lambda *_a, **_k: {
+            "id": ATTEMPT_ID,
+            "application_id": APPLICATION_ID,
+            "status": "in_progress",
+            "proctoring_risk_score": 0,
+            "proctoring_severity": "SAFE",
+            "ai_recommendation": "Hold",
+        },
+    )
+
+    payload = round3.AttemptSubmitPayload(
+        precheck_data={},
+        consent_at="2026-12-22T06:20:00Z",
+        leave_early=True,
+        exit_reason="candidate_left_round",
+    )
+    result = asyncio.run(
+        round3.submit_hr_attempt(
+            ATTEMPT_ID, payload, user={"id": "candidate-1", "role": "candidate"}
+        )
+    )
+
+    assert result["status"] == "completed"
+    # (80 + 70 + 0 + 0 + 0) / 5 = 30.0
+    assert result["overall_score"] == 30.0
+    saved = client.upserts[-1]
+    assert saved["score"] == 30.0
+    assert saved["details"]["left_early"] is True
+    assert saved["details"]["exit_reason"] == "candidate_left_round"
+    for qid in ("q3", "q4", "q5"):
+        assert saved["details"]["answers"][qid]["evaluation_status"] == "unanswered"
+        assert saved["details"]["answers"][qid]["scores"]["overall"] == 0.0
+        assert saved["details"]["answers"][qid]["unanswered_zero"] is True
+
+
+def test_submit_leave_early_with_zero_answers_scores_zero(monkeypatch):
+    details = {
+        "answers": {},
+        "served_questions": _served_questions(),
+    }
+    client = FakeSupabase(details, [])
+
+    monkeypatch.setattr(round3, "get_supabase", lambda: client)
+    monkeypatch.setattr(
+        round3,
+        "_require_attempt_access",
+        lambda *_a, **_k: {
+            "id": ATTEMPT_ID,
+            "application_id": APPLICATION_ID,
+            "status": "in_progress",
+            "proctoring_risk_score": 0,
+            "proctoring_severity": "SAFE",
+            "ai_recommendation": "Hold",
+        },
+    )
+
+    payload = round3.AttemptSubmitPayload(
+        precheck_data={},
+        leave_early=True,
+        exit_reason="candidate_left_round",
+    )
+    result = asyncio.run(
+        round3.submit_hr_attempt(
+            ATTEMPT_ID, payload, user={"id": "candidate-1", "role": "candidate"}
+        )
+    )
+
+    assert result["status"] == "completed"
+    assert result["overall_score"] == 0.0
+    saved = client.upserts[-1]
+    assert saved["score"] == 0.0
+    assert saved["details"]["left_early"] is True
+    for qid in ("q1", "q2", "q3", "q4", "q5"):
+        assert saved["details"]["answers"][qid]["scores"]["overall"] == 0.0

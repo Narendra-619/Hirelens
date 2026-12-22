@@ -1094,6 +1094,31 @@ export default function TechnicalAssessmentPage() {
         return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
     }, [isStarted, isCompleted]);
 
+    // Prevent accidental tab close / browser back navigation once Round 2 has started.
+    useEffect(() => {
+        if (!isStarted || isCompleted || autoSubmitFiredRef.current) return undefined;
+
+        const handleBeforeUnload = (event) => {
+            if (isSubmittingRef.current || auditResultRef.current) return;
+            event.preventDefault();
+            event.returnValue = '';
+        };
+
+        window.history.pushState({ round2Lock: true }, '', window.location.href);
+        const handlePopState = () => {
+            if (isSubmittingRef.current || auditResultRef.current) return;
+            window.history.pushState({ round2Lock: true }, '', window.location.href);
+            setShowLeaveModal(true);
+        };
+
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        window.addEventListener('popstate', handlePopState);
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+            window.removeEventListener('popstate', handlePopState);
+        };
+    }, [isStarted, isCompleted]);
+
     useEffect(() => {
         if (!isStarted || isCompleted || !deadline) return undefined;
 
@@ -1358,6 +1383,7 @@ export default function TechnicalAssessmentPage() {
         setSubmitting(true);
         setSubmitError('');
         setShowSubmitModal(false);
+        setShowLeaveModal(false);
         setShowTabWarningModal(false);
         saveStateRef.current();
 
@@ -1406,7 +1432,12 @@ export default function TechnicalAssessmentPage() {
             localStorage.removeItem(`${STATE_KEY_PREFIX}${id}`);
             sessionStorage.removeItem(`${TABS_KEY_PREFIX}${id}`);
 
-            if (merged.passed) {
+            if (overrideReason === 'candidate_left_round') {
+                toastRef.current.warning(
+                    `Assessment submitted on exit (${merged.score}%). Answered questions were scored and unanswered questions received 0.`,
+                    'Round 2 finalized'
+                );
+            } else if (merged.passed) {
                 toastRef.current.success(
                     `You scored ${merged.score}% and advanced to the interview stage.`,
                     'Round 2 passed'
@@ -1554,7 +1585,7 @@ export default function TechnicalAssessmentPage() {
                             className="btn btn-outline"
                             onClick={() => loadQuizRef.current(true)}
                         >
-                            Refresh status
+                            {generationFailed ? 'Retry generation' : 'Refresh status'}
                         </button>
                         <Link to="/dashboard" className="btn btn-ghost">
                             Return to dashboard
@@ -1811,7 +1842,7 @@ export default function TechnicalAssessmentPage() {
                             <li className="flex gap-2.5">
                                 <span className="bullet-dot mt-2 text-indigo-600" />
                                 <span>
-                                    60 minutes total. The clock does not pause if you leave this page.
+                                    60 minutes total. Once you enter, you cannot leave and rejoin — exiting ends and submits your attempt (unanswered questions receive 0 marks).
                                 </span>
                             </li>
                             <li className="flex gap-2.5">
@@ -1827,6 +1858,7 @@ export default function TechnicalAssessmentPage() {
                             <ul className="mt-2 space-y-2 text-xs leading-relaxed text-slate-600">
                                 <li>Take the assessment alone, in a well-lit room.</li>
                                 <li>Keep phones and other devices out of the camera view.</li>
+                                <li>Once started, leaving the round ends your attempt and scores unanswered questions as 0.</li>
                                 <li>
                                     Leaving this tab three times ends the attempt and submits your answers.
                                 </li>
@@ -1912,9 +1944,10 @@ export default function TechnicalAssessmentPage() {
                         <button
                             type="button"
                             onClick={() => setShowLeaveModal(true)}
+                            disabled={submitting}
                             className="btn btn-ghost btn-sm shrink-0 px-2"
                         >
-                            &larr; Dashboard
+                            &larr; Leave round
                         </button>
                         <span className="h-4 w-px bg-slate-200" />
                         <div className="min-w-0">
@@ -2533,20 +2566,22 @@ export default function TechnicalAssessmentPage() {
             <ConfirmModal
                 isOpen={showLeaveModal}
                 onClose={() => setShowLeaveModal(false)}
-                onConfirm={() => navigate('/dashboard')}
-                title="Leave the assessment?"
-                subtitle="The clock keeps running"
-                confirmText="Leave and return to dashboard"
-                cancelText="Stay here"
-                tone="warning"
+                onConfirm={() => handleSubmitAssessment('candidate_left_round')}
+                title="Leave and submit assessment?"
+                subtitle="You cannot join again once you leave"
+                confirmText={submitting ? 'Submitting & exiting...' : 'Leave & submit attempt'}
+                cancelText="Stay in assessment"
+                tone="danger"
+                busy={submitting}
             >
                 <div className="flex flex-col gap-3">
-                    <div className="rounded-[10px] border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900">
-                        <strong className="font-semibold">The 60-minute timer will not pause.</strong>{' '}
-                        You can return before it expires and continue from your saved answers.
+                    <div className="rounded-[10px] border border-rose-200 bg-rose-50 p-3.5 text-xs leading-relaxed text-rose-900">
+                        <strong className="font-semibold">If you leave now, you cannot join this round again.</strong>{' '}
+                        Your assessment will be submitted immediately — you will receive marks based only on the
+                        questions you have answered, and all unanswered questions will take 0 marks.
                     </div>
                     <p className="text-xs leading-relaxed text-slate-500">
-                        Your answers are saved in this browser as you work.
+                        Click <strong>Stay in assessment</strong> to keep answering the remaining questions before your timer expires.
                     </p>
                 </div>
             </ConfirmModal>

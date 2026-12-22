@@ -397,6 +397,15 @@ export const rescoreHRAnswer = (attemptId, questionId) =>
         { method: 'POST', timeout: 120000 }
     );
 
+export const manualScoreHRAnswer = (attemptId, questionId, { score, reason = '' }) =>
+    request(
+        `/round3/attempts/${attemptId}/answers/${encodeURIComponent(questionId)}/manual-score`,
+        {
+            method: 'POST',
+            body: { score, reason },
+        }
+    );
+
 export const reportApplicationIssue = (applicationId, payload) =>
     request(`/applications/${applicationId}/report-issue`, {
         method: 'POST',

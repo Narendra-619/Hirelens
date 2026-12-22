@@ -377,3 +377,49 @@ def test_round1_caching_returns_stable_results():
         # call_llm count should still be 2 (cache hit!)
         assert mock_call.call_count == 2
 
+
+def test_call_b_failure_preserves_call_a_verified_evidence():
+    clear_round1_cache()
+    analyzer = GeminiAnalyzer(api_key="test-key")
+
+    mock_result_a = MagicMock()
+    mock_result_a.to_dict.return_value = {
+        "skills": [
+            {
+                "name": "Infrastructure as Code",
+                "required": True,
+                "evidence": "demonstrated",
+                "contexts": ["Terraform"],
+                "evidence_text": "Provisioned AWS infrastructure using modular Terraform",
+                "confidence": 0.95,
+            }
+        ],
+        "experience": {"roles": []},
+        "education": {"degree_level": "bachelor"},
+        "projects": [],
+        "ats": {"readable": True},
+        "confidence": 0.9,
+    }
+    mock_result_a.model_used = "gemini-flash-lite-latest"
+
+    resume_text = "Skills: Terraform. Provisioned AWS infrastructure using modular Terraform."
+
+    with patch(
+        "backend.utils.ai_analyzer.call_llm",
+        side_effect=[mock_result_a, RuntimeError("503 UNAVAILABLE on Call B")],
+    ):
+        res = analyzer.analyze_resume_semantically_sync(
+            text=resume_text,
+            role="Cloud DevOps Engineer",
+            filename="saroj_resume.pdf",
+            required_skills=["Infrastructure as Code"],
+        )
+
+    assert res is not None
+    assert any(
+        s.get("name") == "Infrastructure as Code"
+        for s in (res.get("skills") or [])
+    )
+    assert res["model_used"] == "gemini-flash-lite-latest"
+    assert res["final_report"]["executive_summary"]
+
