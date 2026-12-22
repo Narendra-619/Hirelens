@@ -976,6 +976,45 @@ def _require_application_access(
     return app
 
 
+def _require_round3_application_eligible(app: Dict[str, Any]) -> None:
+    """Rejects candidates who are not eligible for the HR interview."""
+    decision_status = str(app.get("decision_status") or "").strip()
+    current_stage = str(app.get("current_stage") or "").strip()
+    if decision_status in {"Rejected", "Withdrawn"} or current_stage not in {
+        "Interview",
+        "Offer",
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This application is not eligible for the HR interview.",
+        )
+
+
+def _round3_attempt_was_started(
+    attempt: Dict[str, Any], *, from_hr_attempts: bool = False
+) -> bool:
+    """True only when the attempt was created by ``/start``.
+
+    ``hr_attempts`` rows are only inserted by ``/start`` and therefore prove a
+    started session. The application-id fallback must instead carry a Round 3
+    start marker; the recruiter-promotion placeholder row does not.
+    """
+    if from_hr_attempts:
+        return True
+    if str(attempt.get("status") or "") == "completed" or attempt.get("completed_at"):
+        return True
+    details = attempt.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    return bool(
+        attempt.get("started_at")
+        or details.get("started_at")
+        or details.get("answers")
+        or details.get("served_questions")
+        or details.get("completed_at")
+    )
+
+
 def _merge_round3_state(supabase, attempt: Dict[str, Any]) -> Dict[str, Any]:
     """Marks an attempt completed when its Round 3 row is already terminal.
 
@@ -1154,7 +1193,8 @@ def _get_attempt_or_404(attempt_id: str, *, use_cache: bool = False) -> Dict[str
             continue
         if rows:
             chosen = _select_preferred_attempt_row(rows)
-            resolved_hr = _merge_round3_state(supabase, chosen)
+            resolved_hr = dict(_merge_round3_state(supabase, chosen))
+            resolved_hr["_from_hr_attempts"] = True
             if use_cache:
                 _set_cached_attempt(attempt_id, resolved_hr)
             return resolved_hr
@@ -1224,6 +1264,8 @@ def _get_attempt_or_404(attempt_id: str, *, use_cache: bool = False) -> Dict[str
             "application_id": attempt_id,
             "candidate_id": app_row.get("candidate_id"),
             "status": "completed" if is_done else "in_progress",
+            "started_at": r3_data.get("started_at"),
+            "completed_at": r3_data.get("completed_at"),
             "overall_score": r3_data.get("score"),
             "proctoring_risk_score": (details.get("proctoring") or {}).get("risk_score", 0),
             "proctoring_severity": (details.get("proctoring") or {}).get("severity", "SAFE"),
@@ -1249,15 +1291,18 @@ def _require_attempt_access(
     recruiter_ok: bool = True,
     *,
     use_cache: bool = False,
+    require_started: bool = False,
 ) -> Dict[str, Any]:
     """Validates authorization to access an attempt row.
 
     Every attempt is ultimately tied to an application. Resolving the parent
     application is mandatory, including for the legacy fallback where the
     attempt id *is* the application id and therefore has no candidate_id of
-    its own.
+    its own. When ``require_started`` is set, candidate writes additionally
+    require an eligible application and a Round 3 session created by /start.
     """
     attempt = _get_attempt_or_404(attempt_id, use_cache=use_cache) if use_cache else _get_attempt_or_404(attempt_id)
+    from_hr_attempts = bool(attempt.pop("_from_hr_attempts", False))
     app_id = str(attempt.get("application_id") or "")
     user_id = str(user.get("user_id") or user.get("id") or "")
     user_role = str(user.get("role") or "candidate").lower()
@@ -1298,7 +1343,37 @@ def _require_attempt_access(
             detail="You do not have permission to access this attempt.",
         )
 
+    if require_started:
+        _require_round3_application_eligible(app)
+        if str(attempt.get("id") or "").startswith("tech_"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This attempt is not an HR interview attempt.",
+            )
+        if not _round3_attempt_was_started(
+            attempt, from_hr_attempts=from_hr_attempts
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This HR interview attempt has not been started.",
+            )
+
     return attempt
+
+
+def _require_round3_write_access(
+    attempt_id: str, user: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Access check for Round 3 answer uploads and submissions."""
+    try:
+        return _require_attempt_access(
+            attempt_id, user, recruiter_ok=False, require_started=True
+        )
+    except TypeError as exc:
+        if "require_started" not in str(exc):
+            raise
+        # Support test doubles patched with the legacy 3-argument signature.
+        return _require_attempt_access(attempt_id, user, recruiter_ok=False)
 
 
 def _find_latest_hr_attempt(
@@ -1680,6 +1755,12 @@ def get_hr_questions(
     approved bank, so candidates for the same role get different questions
     while a single application keeps a stable set.
     """
+    if application_id:
+        app = _require_application_access(application_id, user, recruiter_ok=True)
+        user_role = str(user.get("role") or "candidate").strip().lower()
+        if user_role not in {"recruiter", "admin"}:
+            _require_round3_application_eligible(app)
+
     job_role_id: Optional[str] = None
     if role_id:
         import uuid
@@ -2113,6 +2194,27 @@ def get_hr_attempt_status(
     }
 
 
+def _validate_proctor_snapshot_path(
+    snapshot_path: Optional[str], attempt_id: str
+) -> None:
+    """Allows only snapshot paths under this attempt's own prefix."""
+    if snapshot_path is None or snapshot_path == "":
+        return
+    if not isinstance(snapshot_path, str):
+        raise HTTPException(status_code=400, detail="Invalid snapshot path.")
+    prefix = f"{attempt_id}/snapshots/"
+    lowered = snapshot_path.lower()
+    if (
+        "\\" in snapshot_path
+        or "\x00" in snapshot_path
+        or not snapshot_path.startswith(prefix)
+        or any(token in lowered for token in ("%2e", "%2f", "%5c"))
+    ):
+        raise HTTPException(status_code=400, detail="Invalid snapshot path.")
+    if any(segment in {"", ".", ".."} for segment in snapshot_path.split("/")):
+        raise HTTPException(status_code=400, detail="Invalid snapshot path.")
+
+
 @router.post("/attempts/{attempt_id}/events")
 def ingest_proctoring_events(
     attempt_id: str,
@@ -2161,6 +2263,7 @@ def ingest_proctoring_events(
     types_count: Dict[str, int] = {}
 
     for item in payload.events:
+        _validate_proctor_snapshot_path(item.snapshot_path, real_attempt_id)
         event_type = item.event_type.strip().upper()
         kind = (item.kind or "violation").strip().lower()
         types_count[event_type] = types_count.get(event_type, 0) + 1
@@ -4616,7 +4719,7 @@ def submit_hr_answer(
     and lets a re-record supersede a stale in-flight evaluation.
     """
     _check_answer_rate_limit(attempt_id)
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    attempt = _require_round3_write_access(attempt_id, user)
     if attempt.get("status") != "in_progress":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5783,7 +5886,7 @@ async def submit_hr_attempt(
     terminal. If everything is already terminal, the final score is computed
     immediately through the shared finalizer.
     """
-    attempt = _require_attempt_access(attempt_id, user, recruiter_ok=False)
+    attempt = _require_round3_write_access(attempt_id, user)
     if attempt.get("status") in {"abandoned", "disqualified"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

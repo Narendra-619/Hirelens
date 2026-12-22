@@ -191,13 +191,6 @@ def create_signed_snapshot_url(storage_path: str, expires_in: int = 3600) -> str
                 return url
     except Exception:
         pass
-
-    try:
-        res = supabase.storage.from_(settings.resume_bucket).create_signed_url(storage_path, expires_in)
-        if isinstance(res, dict):
-            return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url") or ""
-    except Exception as exc:
-        logger.warning("Could not create signed url for snapshot %s: %s", storage_path, exc)
     return ""
 
 
@@ -535,11 +528,4 @@ def create_signed_audio_url(storage_path: str, expires_in: int = 3600) -> str:
     except Exception:
         pass
 
-    # Try resumes bucket
-    try:
-        res = supabase.storage.from_(settings.resume_bucket).create_signed_url(storage_path, expires_in)
-        if isinstance(res, dict):
-            return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url") or ""
-    except Exception as exc:
-        logger.warning("Could not create signed url for audio %s: %s", storage_path, exc)
     return ""

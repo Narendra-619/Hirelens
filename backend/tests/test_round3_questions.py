@@ -150,7 +150,13 @@ def test_load_round3_questions_reads_the_db_bank_but_returns_six():
             handle.select.return_value.eq.return_value.execute.return_value.data = rows
         elif name == "applications":
             handle.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
-                {"job_role_id": ROLE_A}
+                {
+                    "id": "app-1",
+                    "candidate_id": "candidate-1",
+                    "current_stage": "Interview",
+                    "decision_status": "Shortlisted",
+                    "job_role_id": ROLE_A,
+                }
             ]
         return handle
 
@@ -169,7 +175,16 @@ def test_questions_endpoint_falls_back_when_supabase_is_unavailable():
     supabase = MagicMock()
     supabase.table.side_effect = Exception("DB offline")
 
-    with patch("backend.routers.round3.get_supabase", return_value=supabase):
+    with patch("backend.routers.round3.get_supabase", return_value=supabase), patch(
+        "backend.routers.round3._require_application_access",
+        return_value={
+            "id": "app-1",
+            "candidate_id": "candidate-1",
+            "current_stage": "Interview",
+            "decision_status": "Shortlisted",
+            "job_role_id": ROLE_A,
+        },
+    ):
         questions = get_hr_questions(application_id="app-1", user=user)
 
     assert len(questions) == 6
@@ -188,7 +203,13 @@ def test_endpoint_and_submission_agree_on_the_required_set():
             handle.select.return_value.eq.return_value.execute.return_value.data = rows
         elif name == "applications":
             handle.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
-                {"job_role_id": ROLE_A}
+                {
+                    "id": "app-1",
+                    "candidate_id": "candidate-1",
+                    "current_stage": "Interview",
+                    "decision_status": "Shortlisted",
+                    "job_role_id": ROLE_A,
+                }
             ]
         return handle
 

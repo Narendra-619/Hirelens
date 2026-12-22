@@ -466,7 +466,15 @@ def test_questions_endpoint_serves_the_saved_attempt_snapshot(monkeypatch):
         {"id": "q0", "category": "practice", "prompt": "practice", "is_practice": True},
         {"id": "q_saved", "category": "intro", "prompt": "saved"},
     ]
-    client = FakeSupabase(rounds=[{"details": {"served_questions": saved}}])
+    client = FakeSupabase(
+        rounds=[{"details": {"served_questions": saved}}],
+        application={
+            "id": "app-1",
+            "candidate_id": "cand-1",
+            "current_stage": "Interview",
+            "decision_status": "Shortlisted",
+        },
+    )
 
     monkeypatch.setattr(round3, "get_supabase", lambda: client)
 
