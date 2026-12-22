@@ -322,8 +322,11 @@ def _integrity_counts_from_events(events) -> dict[str, int]:
     return counts
 
 
-def _stored_round2_integrity(application_id: str) -> dict[str, int]:
-    """Reads the Round 2 telemetry the server already persisted."""
+def _stored_round2_integrity(
+    application_id: str,
+    started_at: str | None = None,
+) -> dict[str, int]:
+    """Reads the Round 2 telemetry the server already persisted for the active attempt."""
     try:
         rows = (
             get_supabase()
@@ -340,6 +343,22 @@ def _stored_round2_integrity(application_id: str) -> dict[str, int]:
         return {}
     details = (rows[0].get("details") if rows else None) or {}
     events = details.get("proctoring_events")
+    if not isinstance(events, list) or not events:
+        return {}
+
+    cutoff = _parse_iso(started_at) or _parse_iso(details.get("assessment_started_at"))
+    if cutoff is not None:
+        filtered = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_dt = _parse_iso(
+                ev.get("timestamp") or ev.get("created_at") or ev.get("occurred_at")
+            )
+            if ev_dt is not None and ev_dt < cutoff:
+                continue
+            filtered.append(ev)
+        events = filtered
     return _integrity_counts_from_events(events) if events else {}
 
 
@@ -3147,6 +3166,30 @@ def _round_completed(existing_round: dict | None, details: dict | None) -> bool:
     )
 
 
+def _round2_idempotent_response(
+    application_id: str,
+    existing_round: dict,
+) -> dict:
+    existing_details = existing_round.get("details") or {}
+    effective_details = _effective_round2_details(existing_round, existing_details)
+    return {
+        "application_id": application_id,
+        "passed": effective_details.get("passed", False),
+        "round_status": effective_details["round_status"],
+        "review_needed": effective_details.get("review_needed", False),
+        "in_progress": effective_details.get("in_progress", False),
+        "decision_label": effective_details.get("decision_label", "Finalized"),
+        "criteria_tags": existing_details.get("criteria_tags", []),
+        "score": existing_round.get("score"),
+        "pass_mark": PASS_THRESHOLD_SCORE,
+        "review_threshold": REVIEW_THRESHOLD_SCORE,
+        "earned_points": existing_details.get("earned_points", 0),
+        "total_points": existing_details.get("total_points", 100),
+        "message": "Assessment was already submitted and scored.",
+        "details": _candidate_safe_quiz_details(effective_details),
+    }
+
+
 def start_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
     """Starts the 60-minute clock only when the candidate explicitly begins.
 
@@ -3165,113 +3208,114 @@ def start_quiz_for_application(application_id: str, candidate_user: dict) -> dic
             detail=f"This application is currently '{status}'. Round 2 is only unlocked after a recruiter shortlists your profile.",
         )
 
-    round_res = (
-        get_supabase()
-        .table("application_rounds")
-        .select("*")
-        .eq("application_id", application_id)
-        .eq("round_number", 2)
-        .execute()
-    )
-    existing_round = round_res.data[0] if round_res.data else None
-    if not existing_round:
-        raise HTTPException(status_code=409, detail="Round 2 has not been unlocked for this application yet.")
+    with _package_lock_for(application_id):
+        round_res = (
+            get_supabase()
+            .table("application_rounds")
+            .select("*")
+            .eq("application_id", application_id)
+            .eq("round_number", 2)
+            .execute()
+        )
+        existing_round = round_res.data[0] if round_res.data else None
+        if not existing_round:
+            raise HTTPException(status_code=409, detail="Round 2 has not been unlocked for this application yet.")
 
-    details = existing_round.get("details") or {}
-    package_id = (
-        _ensure_package_id(details)
-        if details.get("questions") and details.get("solutions")
-        else str(details.get("package_id") or "")
-    )
-    timing = _assessment_timing(details, existing_round)
-    if _round_completed(existing_round, details):
+        details = existing_round.get("details") or {}
+        package_id = (
+            _ensure_package_id(details)
+            if details.get("questions") and details.get("solutions")
+            else str(details.get("package_id") or "")
+        )
+        timing = _assessment_timing(details, existing_round)
+        if _round_completed(existing_round, details):
+            return {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_status": _effective_round2_status(existing_round, details),
+                "is_started": True,
+                "is_completed": True,
+                "resumed": True,
+                "package_id": package_id,
+                **timing,
+            }
+
+        if not (details.get("questions") and details.get("solutions")):
+            raise HTTPException(
+                status_code=409,
+                detail="The assessment is still being prepared. Try again in a few seconds.",
+            )
+
+        if timing["is_started"]:
+            return {
+                "application_id": application_id,
+                "round_number": 2,
+                "round_status": "In Progress",
+                "is_completed": False,
+                "resumed": True,
+                "package_id": package_id,
+                **timing,
+            }
+
+        # The candidate must not be able to consume their 60-minute window on a
+        # package the quality gate cannot vouch for. The status/GET endpoints
+        # archive it and make the retry build a fresh package.
+        if _package_gate_evidence_problem(details):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This assessment package failed quality verification and was "
+                    "not served. Reload the assessment to retry generation."
+                ),
+            )
+
+        if _invitation_expired(details):
+            raise HTTPException(
+                status_code=403,
+                detail="The 24-hour invitation window to begin this assessment has expired. Contact your recruiter for a new invitation.",
+            )
+
+        # Starting a coding assessment without a runner would consume the
+        # candidate's 60-minute window on a section that cannot be submitted.
+        if any(q.get("type") == "coding" for q in (details.get("questions") or [])):
+            try:
+                ensure_code_execution_available()
+            except CodeExecutionDisabled as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        now = datetime.now(timezone.utc)
+        started_at = now.isoformat()
+        assessment_expires_at = (now + timedelta(minutes=TIME_LIMIT_MINUTES)).isoformat()
+        details = dict(details)
+        details["assessment_started_at"] = started_at
+        details["assessment_expires_at"] = assessment_expires_at
+        details["in_progress"] = True
+        details["session_locked"] = True
+
+        get_supabase().table("application_rounds").update(
+            {
+                "details": details,
+                "started_at": started_at,
+                "round_status": "In Progress",
+            }
+        ).eq("application_id", application_id).eq("round_number", 2).execute()
+
         return {
             "application_id": application_id,
             "round_number": 2,
-            "round_status": _effective_round2_status(existing_round, details),
+            "round_status": "In Progress",
             "is_started": True,
-            "is_completed": True,
-            "resumed": True,
-            "package_id": package_id,
-            **timing,
-        }
-
-    if not (details.get("questions") and details.get("solutions")):
-        raise HTTPException(
-            status_code=409,
-            detail="The assessment is still being prepared. Try again in a few seconds.",
-        )
-
-    if timing["is_started"]:
-        return {
-            "application_id": application_id,
-            "round_number": 2,
-            "round_status": "In Progress",
             "is_completed": False,
-            "resumed": True,
+            "resumed": False,
             "package_id": package_id,
-            **timing,
+            "assessment_started_at": started_at,
+            "assessment_expires_at": assessment_expires_at,
+            "remaining_seconds": TIME_LIMIT_MINUTES * 60,
+            "grace_seconds": ASSESSMENT_GRACE_SECONDS,
+            "grace_seconds_remaining": 0,
+            "is_expired": False,
+            "time_limit_minutes": TIME_LIMIT_MINUTES,
         }
-
-    # The candidate must not be able to consume their 60-minute window on a
-    # package the quality gate cannot vouch for. The status/GET endpoints
-    # archive it and make the retry build a fresh package.
-    if _package_gate_evidence_problem(details):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This assessment package failed quality verification and was "
-                "not served. Reload the assessment to retry generation."
-            ),
-        )
-
-    if _invitation_expired(details):
-        raise HTTPException(
-            status_code=403,
-            detail="The 24-hour invitation window to begin this assessment has expired. Contact your recruiter for a new invitation.",
-        )
-
-    # Starting a coding assessment without a runner would consume the
-    # candidate's 60-minute window on a section that cannot be submitted.
-    if any(q.get("type") == "coding" for q in (details.get("questions") or [])):
-        try:
-            ensure_code_execution_available()
-        except CodeExecutionDisabled as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    now = datetime.now(timezone.utc)
-    started_at = now.isoformat()
-    assessment_expires_at = (now + timedelta(minutes=TIME_LIMIT_MINUTES)).isoformat()
-    details = dict(details)
-    details["assessment_started_at"] = started_at
-    details["assessment_expires_at"] = assessment_expires_at
-    details["in_progress"] = True
-    details["session_locked"] = True
-
-    get_supabase().table("application_rounds").update(
-        {
-            "details": details,
-            "started_at": started_at,
-            "round_status": "In Progress",
-        }
-    ).eq("application_id", application_id).eq("round_number", 2).execute()
-
-    return {
-        "application_id": application_id,
-        "round_number": 2,
-        "round_status": "In Progress",
-        "is_started": True,
-        "is_completed": False,
-        "resumed": False,
-        "package_id": package_id,
-        "assessment_started_at": started_at,
-        "assessment_expires_at": assessment_expires_at,
-        "remaining_seconds": TIME_LIMIT_MINUTES * 60,
-        "grace_seconds": ASSESSMENT_GRACE_SECONDS,
-        "grace_seconds_remaining": 0,
-        "is_expired": False,
-        "time_limit_minutes": TIME_LIMIT_MINUTES,
-    }
 
 
 def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
@@ -3584,6 +3628,13 @@ def run_code_for_question(
     if not _is_owner(application, candidate_user):
         raise HTTPException(status_code=403, detail="You cannot run code for this application.")
 
+    status = application.get("decision_status")
+    if status != "Shortlisted":
+        raise HTTPException(
+            status_code=400,
+            detail=f"This application is currently '{status}'. Round 2 is only open to Shortlisted candidates.",
+        )
+
     # Guard against code execution after round finalization
     round_res = (
         get_supabase()
@@ -3764,24 +3815,7 @@ def submit_quiz_for_application(
         or existing_round.get("score") is not None
         or existing_round.get("round_status") in ("Passed", "Failed", "Under Review")
     ):
-        existing_details = existing_round.get("details") or {}
-        effective_details = _effective_round2_details(existing_round, existing_details)
-        return {
-            "application_id": application_id,
-            "passed": effective_details.get("passed", False),
-            "round_status": effective_details["round_status"],
-            "review_needed": effective_details.get("review_needed", False),
-            "in_progress": effective_details.get("in_progress", False),
-            "decision_label": effective_details.get("decision_label", "Finalized"),
-            "criteria_tags": existing_details.get("criteria_tags", []),
-            "score": existing_round.get("score"),
-            "pass_mark": PASS_THRESHOLD_SCORE,
-            "review_threshold": REVIEW_THRESHOLD_SCORE,
-            "earned_points": existing_details.get("earned_points", 0),
-            "total_points": existing_details.get("total_points", 100),
-            "message": "Assessment was already submitted and scored.",
-            "details": _candidate_safe_quiz_details(effective_details),
-        }
+        return _round2_idempotent_response(application_id, existing_round)
 
     status = application.get("decision_status")
     if status != "Shortlisted":
@@ -3912,12 +3946,15 @@ def submit_quiz_for_application(
                 # Server-side execution across ALL test cases (Public + Hidden)
                 # Eliminates hardcoded if-condition bypasses
                 coding_signature = sol.get("signature") or infer_coding_signature(q)
-                exec_result = execute_code_submission(
-                    submitted_lang,
-                    submitted_code,
-                    all_cases,
-                    signature=coding_signature,
-                )
+                try:
+                    exec_result = execute_code_submission(
+                        submitted_lang,
+                        submitted_code,
+                        all_cases,
+                        signature=coding_signature,
+                    )
+                except CodeExecutionDisabled as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
                 total_tests = len(all_cases)
                 tests_passed = exec_result.get("passed_count", 0)
                 all_results = exec_result.get("results", [])
@@ -4038,7 +4075,10 @@ def submit_quiz_for_application(
 
     # The submission body is candidate-controlled. Server-recorded events are
     # authoritative, so keep the stricter of the two counts for every signal.
-    stored_integrity = _stored_round2_integrity(application_id)
+    stored_integrity = _stored_round2_integrity(
+        application_id,
+        started_at=pkg_details.get("assessment_started_at"),
+    )
     if stored_integrity:
         tab_switches = max(tab_switches, stored_integrity.get("tab_switches", 0))
         paste_events = max(paste_events, stored_integrity.get("paste_events", 0))
@@ -4292,15 +4332,82 @@ def submit_quiz_for_application(
         }
     )
 
-    _persist_round2_submission(
-        get_supabase(),
-        application_id,
-        str(candidate_user.get("user_id") or ""),
-        round2_payload=round2_payload,
-        application_patch=application_patch,
-        round3_payload=round3_payload,
-        events=events,
-    )
+    with _package_lock_for(application_id):
+        latest_res = (
+            get_supabase()
+            .table("application_rounds")
+            .select("round_status,score,details,completed_at,started_at")
+            .eq("application_id", application_id)
+            .eq("round_number", 2)
+            .execute()
+        )
+        latest_round = latest_res.data[0] if latest_res.data else None
+        if latest_round and (
+            latest_round.get("completed_at")
+            or latest_round.get("score") is not None
+            or latest_round.get("round_status") in ("Passed", "Failed", "Under Review")
+        ):
+            return _round2_idempotent_response(application_id, latest_round)
+
+        if latest_round:
+            latest_details = latest_round.get("details") or {}
+            latest_timing = _assessment_timing(latest_details, latest_round)
+            latest_pkg_id = str(latest_details.get("package_id") or "")
+            expected_pkg_id = str(
+                audit_details.get("scored_package_id") or package_id or ""
+            )
+            if not latest_timing["is_started"] or (
+                latest_pkg_id and expected_pkg_id and latest_pkg_id != expected_pkg_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This assessment attempt was reset before submission completed. Reload and start the new attempt.",
+                )
+
+        try:
+            _persist_round2_submission(
+                get_supabase(),
+                application_id,
+                str(candidate_user.get("user_id") or ""),
+                round2_payload=round2_payload,
+                application_patch=application_patch,
+                round3_payload=round3_payload,
+                events=events,
+            )
+        except HTTPException as exc:
+            # Handle multi-worker race if another worker committed or reconducted
+            # right between the pre-check above and round2_submit_atomic.
+            if exc.status_code == 503:
+                recheck_res = (
+                    get_supabase()
+                    .table("application_rounds")
+                    .select("round_status,score,details,completed_at,started_at")
+                    .eq("application_id", application_id)
+                    .eq("round_number", 2)
+                    .execute()
+                )
+                recheck_round = recheck_res.data[0] if recheck_res.data else None
+                if recheck_round and (
+                    recheck_round.get("completed_at")
+                    or recheck_round.get("score") is not None
+                    or recheck_round.get("round_status") in ("Passed", "Failed", "Under Review")
+                ):
+                    return _round2_idempotent_response(application_id, recheck_round)
+                if recheck_round:
+                    recheck_details = recheck_round.get("details") or {}
+                    recheck_timing = _assessment_timing(recheck_details, recheck_round)
+                    recheck_pkg_id = str(recheck_details.get("package_id") or "")
+                    expected_pkg_id = str(
+                        audit_details.get("scored_package_id") or package_id or ""
+                    )
+                    if not recheck_timing["is_started"] or (
+                        recheck_pkg_id and expected_pkg_id and recheck_pkg_id != expected_pkg_id
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="This assessment attempt was reset before submission completed. Reload and start the new attempt.",
+                        ) from exc
+            raise
 
     if email_kind == "passed":
         try:

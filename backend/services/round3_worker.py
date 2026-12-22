@@ -155,11 +155,45 @@ def collect_candidate_refs(
     now_dt: Optional[datetime] = None,
     limit: Optional[int] = None,
 ) -> List[Tuple[str, str]]:
-    """Lists ``(application_id, question_id)`` pairs with pending work."""
+    """Lists ``(application_id, question_id)`` pairs with pending work.
+
+    Prefers the indexed Postgres ``round3_list_pending_refs`` RPC (using
+    ``FOR UPDATE SKIP LOCKED``) to avoid scanning up to 5,000 full JSONB blobs.
+    Falls back to the table scan only when the RPC is absent in tests or
+    unmigrated deployments.
+    """
     settings = settings or round3.get_settings()
     lease, max_attempts, batch = _worker_settings_values(settings)
     cap = max(1, int(limit)) if limit is not None else batch
     now_value = now_dt or datetime.now(timezone.utc)
+
+    rpc = getattr(supabase, "rpc", None)
+    if callable(rpc):
+        try:
+            rpc_res = rpc(
+                "round3_list_pending_refs",
+                {
+                    "p_lease_seconds": int(lease),
+                    "p_max_attempts": int(max_attempts),
+                    "p_limit": int(cap),
+                },
+            ).execute()
+            rpc_rows = getattr(rpc_res, "data", None)
+            if isinstance(rpc_rows, list):
+                rpc_refs: List[Tuple[str, str]] = []
+                for item in rpc_rows:
+                    if not isinstance(item, dict):
+                        continue
+                    app_id = str(item.get("application_id") or "").strip()
+                    qid = str(item.get("question_id") or "").strip()
+                    if app_id and qid:
+                        rpc_refs.append((app_id, qid))
+                        if len(rpc_refs) >= cap:
+                            break
+                return rpc_refs
+        except Exception as exc:
+            logger.debug("Indexed round3_list_pending_refs RPC unavailable: %s", exc)
+
     refs: List[Tuple[str, str]] = []
     for row in _fetch_round3_rows(supabase):
         app_id = str(row.get("application_id") or "").strip()
@@ -794,6 +828,36 @@ def process_pending_answers(
         )
         results[outcome] = results.get(outcome, 0) + 1
     return results
+
+
+_GLOBAL_WORKER_LOCK = threading.Lock()
+_GLOBAL_WORKER: Optional["Round3Worker"] = None
+
+
+def start_embedded_worker() -> "Round3Worker":
+    """Starts (or returns) the single server-wide Round3Worker coordinator."""
+    global _GLOBAL_WORKER
+    with _GLOBAL_WORKER_LOCK:
+        if (
+            _GLOBAL_WORKER is not None
+            and _GLOBAL_WORKER._thread is not None
+            and _GLOBAL_WORKER._thread.is_alive()
+        ):
+            return _GLOBAL_WORKER
+        worker = Round3Worker()
+        worker.start()
+        _GLOBAL_WORKER = worker
+        return worker
+
+
+def stop_embedded_worker(timeout: float = 10.0) -> None:
+    """Stops the single server-wide Round3Worker coordinator if running."""
+    global _GLOBAL_WORKER
+    with _GLOBAL_WORKER_LOCK:
+        worker = _GLOBAL_WORKER
+        _GLOBAL_WORKER = None
+    if worker is not None:
+        worker.stop(timeout=timeout)
 
 
 class Round3Worker:

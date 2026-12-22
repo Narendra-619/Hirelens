@@ -687,7 +687,11 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
     };
   }, [active, fps, isDebugMode, currentQuestionId]);
 
-  // Dev simulation helper
+  // Dev simulation helper & direct event emitter
+  const emitDirectEvent = useCallback((type: string, meta?: Record<string, unknown>) => {
+    ruleEngineRef.current?.feedDirectEvent(type, meta || {});
+  }, []);
+
   const simulateEvent = useCallback((type: string) => {
     ruleEngineRef.current?.feedDirectEvent(type, { simulated: true });
   }, []);
@@ -700,6 +704,7 @@ export function useProctoring(attemptId: string | null, options: UseProctoringOp
     detectorReady,
     proctorDegraded,
     proctorDegradedReason,
+    emitDirectEvent,
     simulateEvent,
     debugInfo,
     flushEvents,

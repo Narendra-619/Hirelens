@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -67,8 +68,8 @@ _CLIENT_CACHE_LOCK = threading.Lock()
 
 def _is_transient_error(exc: Exception) -> bool:
     """True when the failure is a temporary Gemini/transport problem."""
-    text = str(exc)
-    return any(marker in text for marker in _TRANSIENT_ERROR_MARKERS)
+    text = str(exc).lower()
+    return any(marker.lower() in text for marker in _TRANSIENT_ERROR_MARKERS)
 
 
 def _get_shared_client(api_key: str) -> genai.Client:
@@ -148,6 +149,17 @@ def _compute_input_hash(prompt: str, audio: Optional[Union[tuple, dict]] = None)
     return hasher.hexdigest()
 
 
+def _redact_audit_error(error: Optional[str]) -> str:
+    text = str(error or "").strip()
+    if not text:
+        return ""
+    # Scrub common PII/secret shapes before storing a short diagnostic prefix.
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", text)
+    text = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[id]", text)
+    text = re.sub(r"\b\d{7,}\b", "[number]", text)
+    return text[:200]
+
+
 def _log_llm_call(
     *,
     purpose: str,
@@ -160,9 +172,10 @@ def _log_llm_call(
     attempt_count: int,
     error: Optional[str] = None,
 ) -> None:
-    """Persists structured audit record of the LLM call to backend/logs/llm_calls.jsonl."""
+    """Persists metadata-only audit record of the LLM call to backend/logs/llm_calls.jsonl."""
     try:
         LLM_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        raw_text = str(raw_output or "")
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "purpose": purpose,
@@ -171,12 +184,13 @@ def _log_llm_call(
             "latency": latency_ms,
             "latency_ms": latency_ms,
             "success": success,
-            "raw_output": raw_output[:4000] if raw_output else "",
+            "raw_output_length": len(raw_text),
+            "raw_output_sha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest() if raw_text else "",
             "input_hash": input_hash,
             "attempt_count": attempt_count,
         }
         if error:
-            record["error"] = error
+            record["error"] = _redact_audit_error(error)
 
         append_audit_log(LLM_LOG_PATH, json.dumps(record) + "\n")
     except Exception as exc:
@@ -259,12 +273,14 @@ def call_llm(
         "response_schema": response_model,
         "temperature": temperature,
     }
+    total_timeout_sec: Optional[float] = None
+    deadline: Optional[float] = None
     if timeout is not None:
-        # types.HttpOptions timeout is in milliseconds. If timeout is in seconds (< 1000), convert to ms.
-        timeout_ms = int(timeout * 1000) if timeout < 1000 else int(timeout)
-        config_kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
-
-    config = types.GenerateContentConfig(**config_kwargs)
+        # Values < 1000 are seconds; larger values are legacy millisecond args.
+        total_timeout_sec = max(
+            0.25, float(timeout) if float(timeout) < 1000 else float(timeout) / 1000.0
+        )
+        deadline = time.monotonic() + total_timeout_sec
 
     attempt_count = 0
     last_validation_error: Optional[Exception] = None
@@ -275,6 +291,8 @@ def call_llm(
     model_chain = [m for m in models if m]
 
     for pass_index in range(max(1, max_retry_passes)):
+        if deadline is not None and (deadline - time.monotonic()) <= 0.05:
+            break
         if pass_index > 0:
             if not execution_failures:
                 # Every failure was a schema/JSON problem; another pass over the
@@ -285,14 +303,32 @@ def call_llm(
                 RETRY_BACKOFF_CAP_SECONDS,
             )
             delay *= 0.75 + (random.random() * 0.5)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.1:
+                    break
+                delay = min(delay, max(0.0, remaining - 0.05))
             logger.info(
                 "Retrying purpose '%s' after %.1fs (pass %d/%d across %d models)",
                 purpose, delay, pass_index + 1, max_retry_passes, len(model_chain),
             )
-            time.sleep(delay)
+            if delay > 0:
+                time.sleep(delay)
             execution_failures = 0
 
         for model in model_chain:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05:
+                    break
+                attempt_config_kwargs = dict(config_kwargs)
+                attempt_config_kwargs["http_options"] = types.HttpOptions(
+                    timeout=max(250, int(remaining * 1000))
+                )
+                config = types.GenerateContentConfig(**attempt_config_kwargs)
+            else:
+                config = types.GenerateContentConfig(**config_kwargs)
+
             attempt_count += 1
             last_model_used = model
             start_time = time.perf_counter()
@@ -328,9 +364,16 @@ def call_llm(
                     ),
                 )
                 if _is_transient_error(api_exc):
-                    # Pause briefly (1.5-2.5s) on 503/429/timeout so Google's temporary demand spike clears
+                    # Pause briefly (1.5-2.5s) on 503/429/timeout so Google's temporary demand spike clears,
+                    # clamped strictly to any overall wall-clock deadline.
                     transient_sleep = 1.5 + (random.random() * 1.0)
-                    time.sleep(transient_sleep)
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.08:
+                            break
+                        transient_sleep = min(transient_sleep, max(0.0, remaining - 0.05))
+                    if transient_sleep > 0:
+                        time.sleep(transient_sleep)
                 continue
 
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)

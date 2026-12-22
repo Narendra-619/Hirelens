@@ -215,6 +215,8 @@ class ScoringService:
                         candidate_name=candidate_name,
                         college_name=college_name,
                         today=today,
+                        min_experience=role_requirements.get("min_experience"),
+                        education_required=role_requirements.get("education_required"),
                     ),
                     timeout=50.0,
                 )
@@ -302,8 +304,9 @@ class ScoringService:
             except (TypeError, ValueError):
                 ai_confidence = None
 
-        round_status = "Passed" if ats_score >= ATS_SHORTLIST_MIN else "Pending"
+        round_status = "Passed" if ats_score >= ATS_SHORTLIST_MIN else "Under Review"
         evidence = rule_result.get("evidence") or {}
+        ats_detail = (rule_result.get("component_details") or {}).get("ats") or {}
 
         candidate_feedback = {
             "summary": summary,
@@ -316,6 +319,9 @@ class ScoringService:
             "next_steps": action_plan,
             "ats_band": band,
             "ai_confidence": ai_confidence,
+            "ai_fallback": not bool(ai_result),
+            "likely_english": ats_detail.get("likely_english", True),
+            "language_warning": ats_detail.get("language_warning", ""),
             "evidence": evidence,
             "source": "rules+ai_evidence" if ai_result else "rules",
             "scoring_config_version": SCORING_CONFIG_VERSION,

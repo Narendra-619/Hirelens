@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -47,22 +49,25 @@ def _first(data):
 # focus + poll) into one query without making mutations feel stale.
 _LIST_CACHE_TTL_SECONDS = 5.0
 _list_cache: dict[tuple, tuple[float, Any]] = {}
+_list_cache_lock = threading.Lock()
 _hr_attempts_available: bool | None = None
 
 
 def _cache_get(key: tuple):
-    entry = _list_cache.get(key)
-    if not entry:
-        return None
-    stored_at, value = entry
-    if time.monotonic() - stored_at > _LIST_CACHE_TTL_SECONDS:
-        _list_cache.pop(key, None)
-        return None
-    return value
+    with _list_cache_lock:
+        entry = _list_cache.get(key)
+        if not entry:
+            return None
+        stored_at, value = entry
+        if time.monotonic() - stored_at > _LIST_CACHE_TTL_SECONDS:
+            _list_cache.pop(key, None)
+            return None
+        return value
 
 
 def _cache_set(key: tuple, value) -> None:
-    _list_cache[key] = (time.monotonic(), value)
+    with _list_cache_lock:
+        _list_cache[key] = (time.monotonic(), value)
 
 
 def _paginate_items(items: list, page: int = 1, page_size: int = 25) -> dict:
@@ -95,7 +100,8 @@ def _paginate_items(items: list, page: int = 1, page_size: int = 25) -> dict:
 
 def invalidate_application_list_cache() -> None:
     """Drop cached dashboard reads after a write."""
-    _list_cache.clear()
+    with _list_cache_lock:
+        _list_cache.clear()
 
 
 def _is_missing_relation_error(exc: BaseException) -> bool:
@@ -297,6 +303,25 @@ def _round3_row_risk(round_row: dict | None) -> tuple[float | None, str]:
     return risk, severity
 
 
+def _round3_has_injection_flag(round_row: dict | None) -> bool:
+    details = (round_row or {}).get("details") or {}
+    reasons = details.get("review_reasons")
+    if isinstance(reasons, list) and any(
+        str(r or "").strip().lower() == "injection_attempt" for r in reasons
+    ):
+        return True
+    answers = details.get("answers")
+    if isinstance(answers, dict):
+        for ans in answers.values():
+            if not isinstance(ans, dict) or ans.get("is_practice"):
+                continue
+            if str(ans.get("question_category") or "").lower() == "practice":
+                continue
+            if bool(ans.get("injection_attempt")):
+                return True
+    return False
+
+
 def _round3_offer_override_required(round_row: dict | None) -> bool:
     """True when the Round 3 result needs a written offer override."""
     details = (round_row or {}).get("details") or {}
@@ -308,6 +333,7 @@ def _round3_offer_override_required(round_row: dict | None) -> bool:
         or score < ROUND3_PASS_MARK
         or severity in ROUND3_REVIEW_SEVERITIES
         or decision == "Failed"
+        or _round3_has_injection_flag(round_row)
     )
 
 
@@ -318,9 +344,8 @@ def _round3_offer_gate_reason(
     """Returns a blocking message when an offer needs more than completion.
 
     Round 3 completion is mandatory. A failing or missing score, a recorded
-    Failed decision, and HIGH/CRITICAL proctoring risk are allowed only with a
-    written override reason. This is the server-side authority; the frontend
-    copy is only a convenience.
+    Failed decision, HIGH/CRITICAL proctoring risk, and spoken prompt-injection
+    flags are allowed only with a written override reason.
     """
     if not _round3_row_completed(round_row):
         return "An offer cannot be extended until the Round 3 HR interview is complete."
@@ -328,8 +353,8 @@ def _round3_offer_gate_reason(
     if _round3_offer_override_required(round_row) and not str(override_reason or "").strip():
         return (
             "A written override reason is required when the Round 3 score is "
-            "failing or missing, the recruiter recorded a Failed decision, or "
-            "proctoring risk is HIGH/CRITICAL."
+            "failing or missing, the recruiter recorded a Failed decision, "
+            "a spoken prompt-injection flag is present, or proctoring risk is HIGH/CRITICAL."
         )
     return None
 
@@ -1168,8 +1193,20 @@ async def create_application(
     file_bytes: bytes,
     content_type: str,
 ) -> dict:
-    role = fetch_role(role_id)
-    text = parse_resume(file_bytes, filename)
+    role = await asyncio.to_thread(fetch_role, role_id)
+    try:
+        text = await asyncio.wait_for(
+            asyncio.to_thread(parse_resume, file_bytes, filename),
+            timeout=15.0,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Resume parsing timed out. Please upload a simpler PDF, DOCX, or TXT file.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     if len(text.strip()) < 20:
         raise HTTPException(
             status_code=422,
@@ -1179,71 +1216,50 @@ async def create_application(
             ),
         )
 
-    existing = (
-        get_supabase()
-        .table("applications")
-        .select("id, decision_status, current_stage")
-        .eq("candidate_id", candidate["user_id"])
-        .eq("job_role_id", role_id)
-        .is_("deleted_at", "null")
-        .neq("decision_status", "Withdrawn")
-        .limit(1)
-        .execute()
-    )
-    if existing.data:
-        existing_app_data = existing.data[0]
-        existing_app_id = existing_app_data["id"]
-        existing_analysis = _fetch_analysis(existing_app_id)
-        if not existing_analysis:
-            # Previous upload timed out or was interrupted before analysis completed.
-            # Clean up the orphaned application so the user can re-apply cleanly.
-            logger.info("Cleaning up unanalyzed application %s for candidate %s", existing_app_id, candidate["user_id"])
-            _cleanup_application(existing_app_id, storage_path="")
-        elif existing_app_data.get("current_stage") == "ATS" and existing_app_data.get("decision_status") == "Submitted":
-            # Analysis already completed in the background. Return the finished application directly.
-            logger.info("Returning completed existing application %s for candidate %s", existing_app_id, candidate["user_id"])
-            return {
-                "id": existing_app_id,
-                "decision_status": existing_app_data["decision_status"],
-                "current_stage": existing_app_data["current_stage"],
-                "overall_score": existing_analysis.get("ats_score"),
-                "ai_score": None,
-                "ats_band": existing_analysis.get("recommendation"),
-            }
-        else:
+    def _check_existing_and_insert() -> tuple[str, str, dict]:
+        existing = (
+            get_supabase()
+            .table("applications")
+            .select("id, decision_status, current_stage")
+            .eq("candidate_id", candidate["user_id"])
+            .eq("job_role_id", role_id)
+            .is_("deleted_at", "null")
+            .neq("decision_status", "Withdrawn")
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
             raise HTTPException(
                 status_code=409,
                 detail="You already have an active application for this role.",
             )
 
-    application_id = str(uuid.uuid4())
-    logger.info(
-        "Application %s upload: role=%s file=%s size=%s chars=%s",
-        application_id,
-        role["slug"],
-        filename,
-        len(file_bytes),
-        len(text),
-    )
-    uploaded_at = datetime.now(timezone.utc)
-    storage_path = build_resume_storage_path(
-        candidate["user_id"],
-        application_id,
-        candidate.get("full_name"),
-        filename,
-        uploaded_at,
-    )
-    sha256 = hashlib.sha256(file_bytes).hexdigest()
+        app_id = str(uuid.uuid4())
+        logger.info(
+            "Application %s upload: role=%s file=%s size=%s chars=%s",
+            app_id,
+            role["slug"],
+            filename,
+            len(file_bytes),
+            len(text),
+        )
+        uploaded_at = datetime.now(timezone.utc)
+        spath = build_resume_storage_path(
+            candidate["user_id"],
+            app_id,
+            candidate.get("full_name"),
+            filename,
+            uploaded_at,
+        )
+        sha256 = hashlib.sha256(file_bytes).hexdigest()
 
-    application = None
-    try:
         try:
             inserted = (
                 get_supabase()
                 .table("applications")
                 .insert(
                     {
-                        "id": application_id,
+                        "id": app_id,
                         "candidate_id": candidate["user_id"],
                         "job_role_id": role_id,
                         "decision_status": "Submitted",
@@ -1265,31 +1281,47 @@ async def create_application(
                     detail="You already have an active application for this role.",
                 ) from exc
             raise
-        application = _first(inserted.data)
+        app_row = _first(inserted.data)
+        try:
+            upload_resume(spath, file_bytes, content_type)
+            get_supabase().table("resumes").insert(
+                {
+                    "application_id": app_id,
+                    "storage_path": spath,
+                    "original_filename": filename,
+                    "mime_type": content_type,
+                    "size_bytes": len(file_bytes),
+                    "sha256": sha256,
+                    "uploaded_at": uploaded_at.isoformat(),
+                }
+            ).execute()
 
-        upload_resume(storage_path, file_bytes, content_type)
-        get_supabase().table("resumes").insert(
-            {
-                "application_id": application_id,
-                "storage_path": storage_path,
-                "original_filename": filename,
-                "mime_type": content_type,
-                "size_bytes": len(file_bytes),
-                "sha256": sha256,
-                "uploaded_at": uploaded_at.isoformat(),
-            }
-        ).execute()
+            get_supabase().table("application_events").insert(
+                {
+                    "application_id": app_id,
+                    "actor_id": candidate["user_id"],
+                    "action": "application_submitted",
+                    "to_status": "Submitted",
+                    "metadata": {"filename": filename, "role": role["title"]},
+                }
+            ).execute()
+        except Exception as inner_exc:
+            if app_row:
+                _cleanup_application(app_id, spath)
+            if isinstance(inner_exc, HTTPException):
+                raise
+            logger.exception("Application creation failed for candidate %s", candidate["user_id"])
+            raise HTTPException(
+                status_code=502,
+                detail="We could not process this application. Please try again.",
+            ) from inner_exc
+        return app_id, spath, app_row
 
-        get_supabase().table("application_events").insert(
-            {
-                "application_id": application_id,
-                "actor_id": candidate["user_id"],
-                "action": "application_submitted",
-                "to_status": "Submitted",
-                "metadata": {"filename": filename, "role": role["title"]},
-            }
-        ).execute()
+    application_id, storage_path, application = await asyncio.to_thread(
+        _check_existing_and_insert
+    )
 
+    try:
         scores = await run_analysis(
             application_id=application_id,
             text=text,
@@ -1309,17 +1341,17 @@ async def create_application(
         }
     except HTTPException:
         if application:
-            _cleanup_application(application_id, storage_path)
+            await asyncio.to_thread(_cleanup_application, application_id, storage_path)
         raise
     except asyncio.CancelledError:
         logger.warning("Application creation cancelled for candidate %s, cleaning up", candidate["user_id"])
         if application:
-            _cleanup_application(application_id, storage_path)
+            await asyncio.to_thread(_cleanup_application, application_id, storage_path)
         raise
     except Exception as exc:
         logger.exception("Application creation failed for candidate %s", candidate["user_id"])
         if application:
-            _cleanup_application(application_id, storage_path)
+            await asyncio.to_thread(_cleanup_application, application_id, storage_path)
         raise HTTPException(
             status_code=502,
             detail="We could not process this application. Please try again.",
@@ -1361,6 +1393,11 @@ async def run_analysis(
             candidate_name = candidate_name or cand_meta.get("full_name") or cand_meta.get("name")
             college_name = cand_meta.get("college") or cand_meta.get("university")
         college_name = college_name or current.get("college") or current.get("university")
+        if not candidate_name:
+            prof = _fetch_profile(current.get("candidate_id") or actor_id)
+            if isinstance(prof, dict):
+                candidate_name = prof.get("full_name") or prof.get("name")
+                college_name = college_name or prof.get("college") or prof.get("university")
 
     scores = await get_scoring_service().score(
         text=text,
@@ -1427,7 +1464,9 @@ async def run_analysis(
         },
         "started_at": _now(),
         "completed_at": (
-            _now() if scores["round_1_status"] in {"Passed", "Failed"} else None
+            _now()
+            if scores["round_1_status"] in {"Passed", "Failed", "Under Review", "Completed"}
+            else None
         ),
     }
     get_supabase().table("application_rounds").upsert(
@@ -1573,10 +1612,153 @@ def _cleanup_interview_media(application_id: str) -> None:
             logger.warning("Could not delete interview media %s: %s", path, exc)
 
 
+def _round_has_malpractice_flag(round_row: dict) -> bool:
+    if not isinstance(round_row, dict):
+        return False
+    details = round_row.get("details")
+    if not isinstance(details, dict):
+        details = {}
+
+    if details.get("evicted"):
+        return True
+
+    proctoring = details.get("proctoring")
+    if not isinstance(proctoring, dict):
+        proctoring = {}
+
+    if proctoring.get("integrity_flag"):
+        return True
+
+    for key in ("severity",):
+        if str(proctoring.get(key) or "").strip().upper() in ROUND3_REVIEW_SEVERITIES:
+            return True
+    if str(details.get("proctoring_severity") or "").strip().upper() in ROUND3_REVIEW_SEVERITIES:
+        return True
+
+    risk = _float(proctoring.get("risk_score"))
+    if risk is None:
+        risk = _float(details.get("proctoring_risk_score"))
+    if risk is not None and resolve_severity(int(max(0, min(100, risk)))) in ROUND3_REVIEW_SEVERITIES:
+        return True
+
+    if (_float(proctoring.get("phone_detected_count")) or 0) > 0:
+        return True
+    if (_float(proctoring.get("multiple_persons_count")) or 0) > 0:
+        return True
+    if (_float(proctoring.get("tab_switches")) or 0) >= 3:
+        return True
+
+    events = details.get("proctoring_events")
+    if isinstance(events, list):
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_kind = str(ev.get("kind") or "").strip().lower()
+            ev_sev = str(ev.get("severity") or "").strip().upper()
+            if ev_kind == "violation" and ev_sev in ROUND3_REVIEW_SEVERITIES:
+                return True
+    return False
+
+
+def _ensure_candidate_can_delete(application_id: str, application: dict) -> None:
+    """Restricts candidate hard-deletion strictly to clean early-stage ATS applications."""
+    decision_status = str(application.get("decision_status") or "Submitted").strip()
+    current_stage = str(application.get("current_stage") or "ATS").strip()
+    raw_round = application.get("current_round_number")
+    try:
+        current_round = int(raw_round) if raw_round is not None else 1
+    except (TypeError, ValueError):
+        current_round = 1
+
+    if decision_status in {"Rejected", "Withdrawn"} or current_stage == "Closed":
+        raise HTTPException(
+            status_code=409,
+            detail="Rejected or closed applications cannot be deleted.",
+        )
+    if current_stage == "Offer" or current_round >= 4:
+        raise HTTPException(
+            status_code=409,
+            detail="Applications at the Offer stage cannot be deleted.",
+        )
+    if decision_status != "Submitted" or current_stage != "ATS" or current_round > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Only early-stage applications at the ATS screening stage can be deleted. Use Withdraw instead.",
+        )
+
+    sb = get_supabase()
+    try:
+        rounds = (
+            sb.table("application_rounds")
+            .select("*")
+            .eq("application_id", application_id)
+            .execute()
+        ).data or []
+    except AssertionError:
+        rounds = []
+
+    for row in rounds:
+        if not isinstance(row, dict):
+            continue
+        if _round_has_malpractice_flag(row):
+            raise HTTPException(
+                status_code=409,
+                detail="Applications with proctoring integrity flags cannot be deleted.",
+            )
+        rnum = row.get("round_number")
+        if isinstance(rnum, int) and rnum >= 2:
+            rstatus = str(row.get("round_status") or "").strip()
+            if (
+                row.get("started_at")
+                or row.get("completed_at")
+                or (rstatus and rstatus != "Pending")
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Applications that have started Round 2 or Round 3 cannot be deleted.",
+                )
+
+    try:
+        attempts = (
+            sb.table("hr_attempts")
+            .select("id,status,proctoring_severity,proctoring_risk_score")
+            .eq("application_id", application_id)
+            .execute()
+        ).data or []
+    except AssertionError:
+        attempts = []
+    except Exception as exc:
+        if _is_missing_hr_attempts_error(exc):
+            attempts = []
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="Could not verify application status. Please try again.",
+            ) from exc
+
+    for att in attempts:
+        if not isinstance(att, dict):
+            continue
+        att_status = str(att.get("status") or "").strip().lower()
+        att_sev = str(att.get("proctoring_severity") or "").strip().upper()
+        att_risk = _float(att.get("proctoring_risk_score"))
+        if (
+            att_status == "disqualified"
+            or att_sev in ROUND3_REVIEW_SEVERITIES
+            or (att_risk is not None and resolve_severity(int(max(0, min(100, att_risk)))) in ROUND3_REVIEW_SEVERITIES)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Applications with proctoring disqualification or high-risk flags cannot be deleted.",
+            )
+
+
 def delete_application(application_id: str, actor: dict, allow_any: bool = False) -> dict:
     application = fetch_application(application_id)
     if not allow_any and not _is_owner(application, actor):
         raise HTTPException(status_code=403, detail="You cannot delete this application.")
+    if not allow_any:
+        _ensure_candidate_can_delete(application_id, application)
 
     resume = _fetch_resume(application_id)
     storage_path = resume.get("storage_path") if resume else None
@@ -1921,6 +2103,112 @@ def recruiter_stats() -> dict:
     return payload
 
 
+_VALID_STATUS_STAGES: dict[str, set[str]] = {
+    "Submitted": {"ATS"},
+    "On Hold": {"ATS", "Technical Quiz", "Interview"},
+    "Shortlisted": {"Technical Quiz", "Interview", "Offer"},
+    "Rejected": {"Closed"},
+}
+_STAGE_TO_ROUND = {
+    "ATS": 1,
+    "Technical Quiz": 2,
+    "Interview": 3,
+    "Offer": 4,
+}
+
+
+def _resolve_recruiter_transition(
+    old_status: str,
+    old_stage: str,
+    old_round: int,
+    new_status: str,
+    requested_stage: str | None,
+    reason: str | None,
+) -> tuple[str, int]:
+    """Validates and computes target (current_stage, current_round_number) for recruiter status changes."""
+    if new_status not in _VALID_STATUS_STAGES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid application status '{new_status}'.",
+        )
+
+    clean_reason = (reason or "").strip()
+    try:
+        numeric_old_round = int(old_round or 1)
+    except (TypeError, ValueError):
+        numeric_old_round = 1
+
+    if requested_stage:
+        if requested_stage not in _STAGE_TO_ROUND and requested_stage != "Closed":
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid application stage '{requested_stage}'.",
+            )
+        target_stage = requested_stage
+    elif new_status == "Rejected":
+        target_stage = "Closed"
+    elif old_stage == "Closed":
+        if not clean_reason:
+            raise HTTPException(
+                status_code=422,
+                detail="A written reason is required to re-open a rejected application.",
+            )
+        if numeric_old_round >= 4:
+            target_stage = "Offer"
+        elif numeric_old_round == 3:
+            target_stage = "Interview"
+        elif new_status == "On Hold" and numeric_old_round <= 1:
+            target_stage = "ATS"
+        else:
+            target_stage = "Technical Quiz"
+    elif new_status == "Shortlisted" and old_stage == "ATS":
+        target_stage = "Technical Quiz"
+    else:
+        target_stage = old_stage
+
+    if target_stage not in _VALID_STATUS_STAGES[new_status]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Status '{new_status}' is not valid in stage '{target_stage}'.",
+        )
+
+    if old_stage == "Closed" and target_stage != "Closed":
+        if not clean_reason:
+            raise HTTPException(
+                status_code=422,
+                detail="A written reason is required to re-open a rejected application.",
+            )
+        max_reopen_round = max(2, numeric_old_round)
+        if _STAGE_TO_ROUND[target_stage] > max_reopen_round:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot re-open from Closed directly to '{target_stage}' without completing prior rounds.",
+            )
+    elif old_stage != "Closed":
+        allowed_from_stage: dict[str, set[str]] = {
+            "ATS": {"ATS", "Technical Quiz", "Closed"},
+            "Technical Quiz": {"Technical Quiz", "Interview", "Closed"},
+            "Interview": {"Interview", "Offer", "Closed"},
+            "Offer": {"Offer", "Closed"},
+        }
+        allowed_targets = allowed_from_stage.get(old_stage, {old_stage, "Closed"})
+        if target_stage not in allowed_targets:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot move application directly from '{old_stage}' to '{target_stage}'.",
+            )
+        if old_stage == "Technical Quiz" and target_stage == "Interview" and not clean_reason:
+            raise HTTPException(
+                status_code=422,
+                detail="A written reason is required to advance directly from Technical Quiz to Interview.",
+            )
+
+    target_round = (
+        numeric_old_round if target_stage == "Closed" else _STAGE_TO_ROUND[target_stage]
+    )
+    return target_stage, target_round
+
+
 def update_application_status(
     application_id: str,
     new_status: str,
@@ -1941,28 +2229,14 @@ def update_application_status(
 
     now_str = _now()
 
-    # Determine stage and round_number without destroying in-flight progression
-    if stage:
-        target_stage = stage
-        if stage == "Offer":
-            target_round = 4
-        elif stage == "Interview":
-            target_round = 3
-        elif stage == "Technical Quiz":
-            target_round = 2
-        elif stage == "Closed":
-            target_round = old_round
-        else:
-            target_round = 1
-    elif new_status == "Rejected":
-        target_stage = "Closed"
-        target_round = old_round
-    elif new_status == "Shortlisted" and old_stage == "ATS":
-        target_stage = "Technical Quiz"
-        target_round = 2
-    else:
-        target_stage = old_stage
-        target_round = old_round
+    target_stage, target_round = _resolve_recruiter_transition(
+        old_status=old_status,
+        old_stage=old_stage,
+        old_round=old_round,
+        new_status=new_status,
+        requested_stage=stage,
+        reason=reason,
+    )
 
     offer_rounds: list[dict] | None = None
     round3_row: dict | None = None
@@ -2772,85 +3046,105 @@ def reconduct_application_round(
     now_str = _now()
 
     if round_number == 2:
-        new_expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
-        r_res = (
-            get_supabase()
-            .table("application_rounds")
-            .select("details")
-            .eq("application_id", application_id)
-            .eq("round_number", 2)
-            .execute()
+        from backend.services.quiz_service import (
+            _package_lock_for,
+            archive_package_for_reconduct,
+            enqueue_assessment_generation,
+            fetch_role,
         )
-        details = (r_res.data[0].get("details") or {}) if r_res.data else {}
-        details["in_progress"] = False
-        details["session_locked"] = False
-        details["assessment_started_at"] = None
-        details["assessment_expires_at"] = None
-        details["expires_at"] = new_expires_at
-        details["issue_pending"] = False
-        details["reconducted_at"] = now_str
-        details["reconducted_by"] = recruiter.get("email") or "Recruiter"
-        details["reconduct_reason"] = reason or "Recruiter reset assessment session."
-        details["evicted"] = False
-        details["eviction_reason"] = None
-        # Clear every derived result from the previous attempt. Leaving
-        # ``completed_at``/``score`` behind makes the round read as completed
-        # (by _round_completed) so the candidate could never retake it.
-        for key in (
-            "completed_at",
-            "score",
-            "passed",
-            "round_status",
-            "db_round_status",
-            "review_needed",
-            "decision_label",
-            "criteria_tags",
-            "breakdown",
-            "proctoring",
-            "coding_stats",
-            "earned_points",
-            "total_points",
-            "raw_points",
-            "score_weights",
-        ):
-            details.pop(key, None)
 
-        # Preserve the reset package for audit/diversity before clearing the
-        # attempt. The new generation must avoid the questions the candidate
-        # just saw, and a package from an earlier attempt must never be
-        # submittable against the new attempt.
-        try:
-            from backend.services.quiz_service import archive_package_for_reconduct
+        new_expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+        with _package_lock_for(application_id):
+            r_res = (
+                get_supabase()
+                .table("application_rounds")
+                .select("details")
+                .eq("application_id", application_id)
+                .eq("round_number", 2)
+                .execute()
+            )
+            details = dict((r_res.data[0].get("details") or {}) if r_res.data else {})
 
-            details = archive_package_for_reconduct(details)
-        except Exception as archive_err:  # pragma: no cover - best effort audit
-            logger.warning("Could not archive Round 2 package on reconduct for %s: %s", application_id, archive_err)
+            prior_events = details.get("proctoring_events")
+            if isinstance(prior_events, list) and prior_events:
+                archived_ev = list(details.get("previous_proctoring_events") or [])
+                archived_ev.append(
+                    {
+                        "archived_at": now_str,
+                        "started_at": details.get("assessment_started_at"),
+                        "events": prior_events,
+                    }
+                )
+                details["previous_proctoring_events"] = archived_ev[-5:]
 
-        # Clean any prior incomplete submission answers and clear locked questions for fresh dynamic generation
-        details["answers_submitted"] = {}
-        details.pop("questions", None)
-        details.pop("solutions", None)
-        details.pop("source", None)
-        details["generation_status"] = "queued"
+            details["in_progress"] = False
+            details["session_locked"] = False
+            details["assessment_started_at"] = None
+            details["assessment_expires_at"] = None
+            details["expires_at"] = new_expires_at
+            details["issue_pending"] = False
+            details["reconducted_at"] = now_str
+            details["reconducted_by"] = recruiter.get("email") or "Recruiter"
+            details["reconduct_reason"] = reason or "Recruiter reset assessment session."
+            details["evicted"] = False
+            details["eviction_reason"] = None
+            # Clear every derived result and prior telemetry marker from the
+            # previous attempt so the retake starts with a clean slate.
+            for key in (
+                "completed_at",
+                "score",
+                "passed",
+                "round_status",
+                "db_round_status",
+                "review_needed",
+                "decision_label",
+                "criteria_tags",
+                "breakdown",
+                "proctoring",
+                "proctoring_events",
+                "proctoring_evidence_incomplete",
+                "proctoring_evidence_gap",
+                "coding_stats",
+                "earned_points",
+                "total_points",
+                "raw_points",
+                "score_weights",
+            ):
+                details.pop(key, None)
 
-        get_supabase().table("application_rounds").update({
-            "round_status": "Pending",
-            "score": None,
-            "started_at": None,
-            "completed_at": None,
-            "details": details,
-        }).eq("application_id", application_id).eq("round_number", 2).execute()
+            # Preserve the reset package for audit/diversity before clearing the
+            # attempt. The new generation must avoid the questions the candidate
+            # just saw, and a package from an earlier attempt must never be
+            # submittable against the new attempt.
+            try:
+                details = archive_package_for_reconduct(details)
+            except Exception as archive_err:  # pragma: no cover - best effort audit
+                logger.warning("Could not archive Round 2 package on reconduct for %s: %s", application_id, archive_err)
 
-        get_supabase().table("applications").update({
-            "current_stage": "Technical Quiz",
-            "current_round_number": 2,
-            "decision_status": "Shortlisted",
-            "updated_at": now_str,
-        }).eq("id", application_id).execute()
+            # Clean any prior incomplete submission answers and clear locked questions for fresh dynamic generation
+            details["answers_submitted"] = {}
+            details.pop("questions", None)
+            details.pop("solutions", None)
+            details.pop("source", None)
+            details["generation_status"] = "queued"
+
+            get_supabase().table("application_rounds").update({
+                "round_status": "Pending",
+                "score": None,
+                "started_at": None,
+                "completed_at": None,
+                "details": details,
+            }).eq("application_id", application_id).eq("round_number", 2).execute()
+
+            get_supabase().table("applications").update({
+                "current_stage": "Technical Quiz",
+                "current_round_number": 2,
+                "decision_status": "Shortlisted",
+                "updated_at": now_str,
+            }).eq("id", application_id).execute()
 
         # Enqueue fresh dynamic question generation via Gemini
         try:
-            from backend.services.quiz_service import enqueue_assessment_generation, fetch_role
             role_info = fetch_role(application.get("job_role_id")) if application.get("job_role_id") else {}
             enqueue_assessment_generation(application_id, role_info)
         except Exception as enq_err:
@@ -2912,6 +3206,8 @@ def reconduct_application_round(
             details.get("answers")
             or details.get("proctoring")
             or details.get("proctoring_events")
+            or details.get("proctoring_evidence_incomplete")
+            or details.get("proctoring_evidence_gap")
             or details.get("served_questions")
             or archived_overall_score is not None
         )
@@ -2946,6 +3242,8 @@ def reconduct_application_round(
                 "answers": details.get("answers") or {},
                 "proctoring": details.get("proctoring") or {},
                 "proctoring_events": details.get("proctoring_events") or [],
+                "proctoring_evidence_incomplete": details.get("proctoring_evidence_incomplete"),
+                "proctoring_evidence_gap": details.get("proctoring_evidence_gap"),
                 "served_questions": details.get("served_questions") or [],
                 "overall_score": archived_overall_score,
                 "stored_round_score": stored_round_score,
@@ -2972,6 +3270,8 @@ def reconduct_application_round(
             "answers",
             "proctoring",
             "proctoring_events",
+            "proctoring_evidence_incomplete",
+            "proctoring_evidence_gap",
             "proctoring_risk_score",
             "proctoring_severity",
             "overall_score",

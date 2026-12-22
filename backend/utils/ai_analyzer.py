@@ -8,15 +8,19 @@ and evidence verification strictly deterministic in Python.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import copy
 from datetime import date, datetime
 import hashlib
+import json
 import logging
 import re
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.prompts import (
     ROUND1_PROMPT_VERSION,
@@ -24,6 +28,7 @@ from backend.prompts import (
     ResumeEvidenceOnlyOutput,
     ResumeNarrativeReportOutput,
 )
+from backend.scoring_config import SCORING_CONFIG_VERSION
 from backend.skill_synonyms import (
     SKILL_SYNONYMS,
     format_synonym_guide_for_prompt,
@@ -33,8 +38,11 @@ from backend.utils.llm_client import call_llm
 
 logger = get_logger(__name__)
 
-# In-memory persistent cache for Round 1 evaluations: key -> dict
-_ROUND1_CACHE: Dict[str, Dict[str, Any]] = {}
+# Bounded LRU+TTL cache for Round 1 evaluations: key -> (stored_at, payload)
+MAX_ROUND1_CACHE_ENTRIES = 256
+ROUND1_CACHE_TTL_SECONDS = 3600.0
+_ROUND1_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
+_ROUND1_CACHE_LOCK = threading.Lock()
 
 MONTH_MAP: Dict[str, int] = {
     "jan": 1, "january": 1,
@@ -58,19 +66,19 @@ MONTH_MAP: Dict[str, int] = {
 
 def sanitize_resume_delimiters(text: str) -> str:
     """
-    Strips or neutralizes any text in the resume that resembles <resume_...> markers
-    or the old '--- BEGIN/END RESUME ---' delimiters before prompt injection.
+    Strips or neutralizes any text in the resume that resembles <resume...> markers
+    or section/rule delimiter blocks before prompt injection.
     """
     if not text:
         return ""
-    # 1. Neutralize <resume_*> and </resume_*> tag-like markers
+    # 1. Neutralize <resume>, </resume>, <resume_*>, and attributed tag variants
     sanitized = re.sub(
-        r'</?resume_[a-zA-Z0-9_-]*>',
+        r'</?resume(?:_[a-zA-Z0-9_-]*)?(?:\s+[^>]*)?>',
         '[DELIMITER_REMOVED]',
         text,
         flags=re.IGNORECASE,
     )
-    # 2. Neutralize old style BEGIN/END RESUME markers
+    # 2. Neutralize old style BEGIN/END RESUME markers and fake === HEADER === dividers
     sanitized = re.sub(
         r'[-=]{2,}\s*(BEGIN|END)\s*(/|\s+)?(RESUME)?\s*[-=]{2,}',
         '[DELIMITER_REMOVED]',
@@ -82,6 +90,12 @@ def sanitize_resume_delimiters(text: str) -> str:
         '[DELIMITER_REMOVED]',
         sanitized,
         flags=re.IGNORECASE,
+    )
+    sanitized = re.sub(
+        r'^={3,}\s*[^\n=]+\s*={3,}$',
+        '[DELIMITER_REMOVED]',
+        sanitized,
+        flags=re.MULTILINE,
     )
     return sanitized
 
@@ -276,41 +290,68 @@ def compute_experience_metrics(
 
 def fuzzy_match_evidence(quote: str, text: str) -> bool:
     """
-    Fuzzy-matches evidence_text quote against the resume text.
-    Returns True if quote or its core phrase exists in text.
+    Fuzzy-matches a non-empty evidence_text quote against the resume text.
+    Empty or non-matching quotes strictly return False.
     """
-    if not quote or not quote.strip():
-        return True
+    if not quote or not quote.strip() or not text or not text.strip():
+        return False
 
     def _clean(s: str) -> str:
         s = s.lower()
-        s = re.sub(r'[^a-z0-9\s]', ' ', s)
+        s = re.sub(r'[^\w\s]|_', ' ', s, flags=re.UNICODE)
         return re.sub(r'\s+', ' ', s).strip()
 
     c_quote = _clean(quote)
     c_text = _clean(text)
 
-    if not c_quote:
+    if not c_quote or not c_text:
+        return False
+
+    # Whole-token boundaries prevent short tokens like "go" from matching "algorithm".
+    if re.search(rf'(?<!\w){re.escape(c_quote)}(?!\w)', c_text, flags=re.UNICODE):
         return True
 
-    # Exact normalized substring match
-    if c_quote in c_text:
-        return True
-
-    # Word sequence overlap
     words = c_quote.split()
+    text_tokens = set(c_text.split())
     if len(words) <= 3:
-        return all(w in c_text for w in words)
+        return all(w in text_tokens for w in words)
 
     for i in range(len(words) - 3):
         ngram = " ".join(words[i:i + 4])
-        if ngram in c_text:
+        if re.search(rf'(?<!\w){re.escape(ngram)}(?!\w)', c_text, flags=re.UNICODE):
             return True
 
-    # Distinct word overlap check (at least 75%)
     distinct = set(words)
-    present_count = sum(1 for w in distinct if w in c_text)
+    present_count = sum(1 for w in distinct if w in text_tokens)
     return (present_count / len(distinct)) >= 0.75
+
+
+def _skill_mentioned_in_resume(skill_name: str, resume_text: str) -> bool:
+    """Checks whole-token presence of a skill or its known synonyms in resume_text."""
+    if not skill_name or not resume_text:
+        return False
+    candidates = [skill_name]
+    for canonical, aliases in SKILL_SYNONYMS.items():
+        if canonical.lower() == skill_name.lower() or any(a.lower() == skill_name.lower() for a in aliases):
+            candidates.append(canonical)
+            candidates.extend(aliases)
+            break
+    lower_text = resume_text.lower()
+    for term in candidates:
+        clean = term.strip().lower()
+        if not clean:
+            continue
+        if re.search(rf'(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])', lower_text):
+            return True
+    return False
+
+
+_DEGREE_PROOF_TERMS = {
+    "phd": ("phd", "ph.d", "doctorate", "doctor of philosophy"),
+    "master": ("master", "masters", "m.s", "ms ", "m.tech", "mtech", "m.sc", "msc", "mba", "m.e"),
+    "bachelor": ("bachelor", "bachelors", "b.s", "bs ", "b.tech", "btech", "b.e", "b.sc", "bsc", "b.a"),
+    "diploma": ("diploma", "associate", "polytechnic"),
+}
 
 
 def verify_extracted_evidence(
@@ -323,7 +364,8 @@ def verify_extracted_evidence(
 ) -> dict:
     """
     Verifies extracted evidence in Python:
-    - Fuzzy-matches evidence_text against resume text; downgrades unverified evidence
+    - Requires non-empty evidence_text quotes matching resume_text for every skill claim
+    - Verifies AI experience roles, education claims, and projects against resume_text
     - Enforces 'quantified' requires a number, percentage, or scale
     - Enforces 'demonstrated' requires projects or experience context
     - Sets 'required' strictly from the role specification
@@ -357,17 +399,18 @@ def verify_extracted_evidence(
         item["evidence_verified"] = True
         item["verification_issue"] = None
 
-        # Fuzzy match evidence_text
-        if evidence_label not in {"missing", "none"} and evidence_text:
-            if not fuzzy_match_evidence(evidence_text, resume_text):
-                # Downgrade to listed or missing
-                if canonical_name.lower() in resume_text.lower():
+        # Non-empty quote verification is mandatory for ALL non-missing claims.
+        if evidence_label not in {"missing", "none"}:
+            if not evidence_text or not fuzzy_match_evidence(evidence_text, resume_text):
+                if _skill_mentioned_in_resume(canonical_name, resume_text):
                     evidence_label = "listed"
                 else:
                     evidence_label = "missing"
                 item["flagged"] = True
                 item["evidence_verified"] = False
-                item["verification_issue"] = "Evidence quote was not found in the resume (unverified quote)."
+                item["verification_issue"] = (
+                    "Evidence quote was empty or not found in the resume (unverified quote)."
+                )
 
         # Validate 'quantified'
         if evidence_label == "quantified":
@@ -397,12 +440,28 @@ def verify_extracted_evidence(
 
     data["skills"] = verified_skills
 
-    # 2. Process and compute experience in Python
+    # 2. Verify and compute experience in Python (drop ungrounded roles)
     exp_data = data.get("experience") or {}
-    roles = exp_data.get("roles") or []
-    if isinstance(roles, list):
+    if isinstance(exp_data, dict):
+        raw_roles = exp_data.get("roles") or []
+        verified_roles = []
+        role_flagged = False
+        if isinstance(raw_roles, list):
+            for role_item in raw_roles:
+                if not isinstance(role_item, dict):
+                    continue
+                title = str(role_item.get("title") or "").strip()
+                company = str(role_item.get("company") or "").strip()
+                title_ok = bool(title) and fuzzy_match_evidence(title, resume_text)
+                company_ok = bool(company) and fuzzy_match_evidence(company, resume_text)
+                if title_ok or company_ok:
+                    verified_roles.append(role_item)
+                else:
+                    role_flagged = True
+        exp_data["roles"] = verified_roles
+        exp_data["evidence_verified"] = bool(verified_roles) and not role_flagged
         total_years, relevant_years = compute_experience_metrics(
-            roles,
+            verified_roles,
             target_role=target_role,
             required_skills=required_skills,
             today=today,
@@ -411,6 +470,48 @@ def verify_extracted_evidence(
         exp_data["relevant_years"] = relevant_years
         data["experience"] = exp_data
 
+    # 3. Verify education claims against resume_text
+    edu_data = data.get("education")
+    if isinstance(edu_data, dict):
+        degree_str = str(edu_data.get("degree") or "").strip()
+        deg_level = str(edu_data.get("degree_level") or "unknown").strip().lower()
+        lower_resume = resume_text.lower()
+        deg_verified = False
+        if degree_str and fuzzy_match_evidence(degree_str, resume_text):
+            deg_verified = True
+        elif deg_level in _DEGREE_PROOF_TERMS:
+            deg_verified = any(term in lower_resume for term in _DEGREE_PROOF_TERMS[deg_level])
+        if not deg_verified:
+            edu_data["degree_level"] = "unknown"
+            edu_data["degree"] = ""
+        for list_key in ("fields", "certifications", "additional_qualifications"):
+            raw_vals = edu_data.get(list_key)
+            if isinstance(raw_vals, list):
+                edu_data[list_key] = [
+                    v for v in raw_vals if isinstance(v, str) and v.strip() and fuzzy_match_evidence(v, resume_text)
+                ]
+        edu_data["evidence_verified"] = deg_verified or any(
+            bool(edu_data.get(k)) for k in ("fields", "certifications", "additional_qualifications")
+        )
+        data["education"] = edu_data
+
+    # 4. Verify AI projects against resume_text
+    raw_projects = data.get("projects")
+    if isinstance(raw_projects, list):
+        verified_projects = []
+        for proj in raw_projects:
+            if not isinstance(proj, dict):
+                continue
+            p_title = str(proj.get("title") or "").strip()
+            p_desc = str(proj.get("description") or "").strip()
+            if (p_title and fuzzy_match_evidence(p_title, resume_text)) or (
+                p_desc and fuzzy_match_evidence(p_desc, resume_text)
+            ):
+                proj_copy = dict(proj)
+                proj_copy["evidence_verified"] = True
+                verified_projects.append(proj_copy)
+        data["projects"] = verified_projects
+
     return data
 
 
@@ -418,22 +519,64 @@ def verify_extracted_evidence(
 # 5. Caching Helpers
 # --------------------------------------------------------------------------
 
-def get_cache_key(redacted_text: str, role_id_or_title: str, prompt_version: str) -> str:
-    """Computes SHA-256 cache key for stable re-scoring."""
-    content = f"{redacted_text.strip()}:{role_id_or_title.strip()}:{prompt_version.strip()}"
+def get_cache_key(
+    redacted_text: str,
+    role_id_or_title: str,
+    prompt_version: str,
+    *,
+    required_skills: Optional[List[str]] = None,
+    preferred_skills: Optional[List[str]] = None,
+    job_description: Optional[str] = None,
+    min_experience: Optional[Any] = None,
+    education_required: Optional[str] = None,
+    today: Optional[date] = None,
+    scoring_version: Optional[str] = None,
+) -> str:
+    """Computes SHA-256 cache key across resume text, full role spec, and date."""
+    spec = json.dumps(
+        {
+            "role": role_id_or_title.strip(),
+            "prompt": prompt_version.strip(),
+            "scoring": str(scoring_version or SCORING_CONFIG_VERSION),
+            "required": sorted(str(s).strip().lower() for s in (required_skills or []) if str(s).strip()),
+            "preferred": sorted(str(s).strip().lower() for s in (preferred_skills or []) if str(s).strip()),
+            "desc": str(job_description or "").strip()[:1000],
+            "min_exp": min_experience,
+            "edu_req": str(education_required or "").strip().lower(),
+            "today": today.isoformat() if isinstance(today, date) else date.today().isoformat(),
+        },
+        sort_keys=True,
+    )
+    content = f"{redacted_text.strip()}:{spec}"
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def get_cached_analysis(cache_key: str) -> Optional[Dict[str, Any]]:
-    return _ROUND1_CACHE.get(cache_key)
+    now = time.monotonic()
+    with _ROUND1_CACHE_LOCK:
+        entry = _ROUND1_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        stored_at, data = entry
+        if (now - stored_at) > ROUND1_CACHE_TTL_SECONDS:
+            _ROUND1_CACHE.pop(cache_key, None)
+            return None
+        _ROUND1_CACHE.move_to_end(cache_key)
+        return copy.deepcopy(data)
 
 
 def set_cached_analysis(cache_key: str, data: Dict[str, Any]) -> None:
-    _ROUND1_CACHE[cache_key] = copy.deepcopy(data)
+    now = time.monotonic()
+    with _ROUND1_CACHE_LOCK:
+        _ROUND1_CACHE[cache_key] = (now, copy.deepcopy(data))
+        _ROUND1_CACHE.move_to_end(cache_key)
+        while len(_ROUND1_CACHE) > MAX_ROUND1_CACHE_ENTRIES:
+            _ROUND1_CACHE.popitem(last=False)
 
 
 def clear_round1_cache() -> None:
-    _ROUND1_CACHE.clear()
+    with _ROUND1_CACHE_LOCK:
+        _ROUND1_CACHE.clear()
 
 
 # --------------------------------------------------------------------------
@@ -446,13 +589,8 @@ class GeminiAnalyzer:
         self.model_id = model_id
 
     def _get_models(self) -> List[str]:
-        models = [
-            self.model_id,
-            "gemini-3.5-flash",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-flash-lite-latest",
-        ]
+        configured = list(get_settings().gemini_model_list)
+        models = [self.model_id, *configured]
         unique_models = []
         for m in models:
             if m and m not in unique_models:
@@ -576,11 +714,13 @@ Return ONLY valid JSON adhering to the specified schema."""
         college_name: Optional[str] = None,
         today: Optional[date] = None,
         computed_scores: Optional[dict] = None,
+        min_experience: Optional[Any] = None,
+        education_required: Optional[str] = None,
     ) -> Optional[dict]:
         """
         Hardened Round 1 execution:
         1. Redacts PII from resume.
-        2. Checks cache by SHA-256(redacted_text, role, prompt_version).
+        2. Checks cache by SHA-256(redacted_text, full role spec, today, versions).
         3. Wraps resume with random token and sanitized delimiters.
         4. Call A: extracts evidence only.
         5. Verifies evidence, normalizes skills, and merges experience intervals in Python.
@@ -592,7 +732,18 @@ Return ONLY valid JSON adhering to the specified schema."""
         redacted_text = redact_pii(text, candidate_name=candidate_name, college_name=college_name)
 
         # 2. Cache Lookup
-        cache_key = get_cache_key(redacted_text, role, ROUND1_PROMPT_VERSION)
+        cache_key = get_cache_key(
+            redacted_text,
+            role,
+            ROUND1_PROMPT_VERSION,
+            required_skills=required_skills,
+            preferred_skills=preferred_skills,
+            job_description=job_description,
+            min_experience=min_experience,
+            education_required=education_required,
+            today=today,
+            scoring_version=SCORING_CONFIG_VERSION,
+        )
         cached = get_cached_analysis(cache_key)
         if cached is not None:
             logger.info("Round 1 cache hit for %s (key=%s)", filename, cache_key[:12])
@@ -646,9 +797,17 @@ Return ONLY valid JSON adhering to the specified schema."""
         if not computed_scores:
             try:
                 from backend.utils.analyzer import DepthAnalyzer, normalize_role_requirements
-                norm_role = normalize_role_requirements(
-                    {"title": role, "skills_required": required_skills or [], "preferred_skills": preferred_skills or []}
-                )
+                role_payload: Dict[str, Any] = {
+                    "title": role,
+                    "skills_required": required_skills or [],
+                    "preferred_skills": preferred_skills or [],
+                    "description": job_description or "",
+                }
+                if min_experience is not None:
+                    role_payload["min_experience"] = min_experience
+                if education_required is not None:
+                    role_payload["education_required"] = education_required
+                norm_role = normalize_role_requirements(role_payload)
                 rule_analyzer = DepthAnalyzer(ai_api_key=None)
                 coro = rule_analyzer.analyze(text, norm_role, filename, ai_evidence=verified_evidence)
                 try:
@@ -748,6 +907,8 @@ Return ONLY valid JSON adhering to the specified schema."""
         college_name: Optional[str] = None,
         today: Optional[date] = None,
         computed_scores: Optional[dict] = None,
+        min_experience: Optional[Any] = None,
+        education_required: Optional[str] = None,
     ) -> Optional[dict]:
         return await asyncio.to_thread(
             self.analyze_resume_semantically_sync,
@@ -761,4 +922,6 @@ Return ONLY valid JSON adhering to the specified schema."""
             college_name,
             today,
             computed_scores,
+            min_experience,
+            education_required,
         )

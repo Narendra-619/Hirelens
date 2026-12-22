@@ -19,7 +19,7 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 @router.post("/recruiters")
-async def create_recruiter(
+def create_recruiter(
     payload: RecruiterCreate,
     admin: dict = Depends(require_admin),
 ) -> dict:
@@ -35,7 +35,7 @@ async def create_recruiter(
 
 
 @router.get("/users")
-async def users(
+def users(
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=100),
     admin: dict = Depends(require_admin),
@@ -44,7 +44,7 @@ async def users(
 
 
 @router.patch("/users/{user_id}")
-async def update_user(
+def update_user(
     user_id: str,
     payload: UserUpdate,
     admin: dict = Depends(require_admin),
@@ -60,7 +60,7 @@ async def update_user(
 
 
 @router.delete("/applications/{application_id}")
-async def purge_application(
+def purge_application(
     application_id: str,
     admin: dict = Depends(require_admin),
 ) -> dict:
@@ -68,7 +68,7 @@ async def purge_application(
 
 
 @router.get("/stats")
-async def stats(admin: dict = Depends(require_admin)) -> dict:
+def stats(admin: dict = Depends(require_admin)) -> dict:
     users = list_users()
     roles: dict[str, int] = {}
     for row in users:

@@ -1,11 +1,15 @@
+import io
 import os
 import re
+import threading
 import time
 import unicodedata
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import HTTPException, status
+from pypdf import PdfReader
 
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
@@ -61,6 +65,85 @@ def build_resume_storage_path(
     )
 
 
+MAX_PDF_PAGES = 50
+MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_DOCX_ENTRIES = 500
+MAX_DOCX_COMPRESSION_RATIO = 100
+_BINARY_PREFIXES = (
+    b"MZ",
+    b"\x7fELF",
+    b"\xca\xfe\xba\xbe",
+    b"\xfe\xed\xfa",
+    b"\x89PNG",
+    b"\xff\xd8\xff",
+    b"GIF8",
+    b"PK\x03\x04",
+    b"%PDF-",
+)
+
+
+def _validate_docx_archive(file_bytes: bytes) -> None:
+    if not file_bytes.startswith(b"PK"):
+        raise HTTPException(status_code=422, detail="This file is not a valid DOCX.")
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DOCX_ENTRIES:
+                raise HTTPException(
+                    status_code=422,
+                    detail="This DOCX archive contains too many entries.",
+                )
+            total_uncompressed = 0
+            names = set()
+            for info in infos:
+                names.add(info.filename)
+                size = max(0, int(info.file_size))
+                csize = max(0, int(info.compress_size))
+                total_uncompressed += size
+                if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="This DOCX archive exceeds safe uncompressed size limits.",
+                    )
+                if csize > 0 and size > 1024 * 1024 and (size / csize) > MAX_DOCX_COMPRESSION_RATIO:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="This DOCX archive has an unsafe compression ratio.",
+                    )
+            if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                raise HTTPException(
+                    status_code=422,
+                    detail="This file is not a valid DOCX document.",
+                )
+    except HTTPException:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=422, detail="This file is not a valid DOCX.") from exc
+
+
+def _validate_txt_bytes(file_bytes: bytes) -> None:
+    if b"\x00" in file_bytes or file_bytes.startswith(_BINARY_PREFIXES):
+        raise HTTPException(
+            status_code=422,
+            detail="This file appears to be binary data rather than a plain text resume.",
+        )
+    try:
+        decoded = file_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Text resumes must be UTF-8 encoded plain text.",
+        ) from exc
+    ctrl_count = sum(
+        1 for ch in decoded if ord(ch) < 32 and ch not in "\t\n\r\f\v"
+    )
+    if ctrl_count > 3 and (ctrl_count / max(1, len(decoded))) > 0.01:
+        raise HTTPException(
+            status_code=422,
+            detail="This file contains unsupported control characters.",
+        )
+
+
 def validate_resume_upload(filename: str, file_bytes: bytes) -> tuple[str, str]:
     settings = get_settings()
     suffix = Path(filename or "").suffix.lower()
@@ -76,10 +159,24 @@ def validate_resume_upload(filename: str, file_bytes: bytes) -> tuple[str, str]:
             status_code=413,
             detail=f"File is too large. Maximum size is {settings.max_upload_mb} MB.",
         )
-    if suffix == ".pdf" and not file_bytes.startswith(b"%PDF"):
-        raise HTTPException(status_code=422, detail="This file is not a valid PDF.")
-    if suffix == ".docx" and not file_bytes.startswith(b"PK"):
-        raise HTTPException(status_code=422, detail="This file is not a valid DOCX.")
+    if suffix == ".pdf":
+        if not file_bytes.startswith(b"%PDF"):
+            raise HTTPException(status_code=422, detail="This file is not a valid PDF.")
+        try:
+            reader = PdfReader(io.BytesIO(file_bytes))
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"This PDF exceeds the maximum {MAX_PDF_PAGES}-page limit.",
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="This PDF file is corrupted or unreadable.") from exc
+    elif suffix == ".docx":
+        _validate_docx_archive(file_bytes)
+    elif suffix == ".txt":
+        _validate_txt_bytes(file_bytes)
     return suffix, CONTENT_TYPES[suffix]
 
 
@@ -99,12 +196,49 @@ def upload_resume(storage_path: str, file_bytes: bytes, content_type: str) -> No
         ) from exc
 
 
-def delete_resume(storage_path: str) -> None:
+_ORPHAN_DELETE_LOCK = threading.Lock()
+_ORPHAN_DELETE_FAILURES: set[str] = set()
+
+
+def get_pending_orphan_deletes() -> list[str]:
+    with _ORPHAN_DELETE_LOCK:
+        return sorted(_ORPHAN_DELETE_FAILURES)
+
+
+def delete_resume(storage_path: str) -> bool:
+    if not storage_path:
+        return True
     settings = get_settings()
-    try:
-        get_supabase().storage.from_(settings.resume_bucket).remove([storage_path])
-    except Exception:
-        logger.warning("Could not remove orphaned resume %s", storage_path, exc_info=True)
+    last_exc = None
+    for attempt in range(2):
+        try:
+            get_supabase().storage.from_(settings.resume_bucket).remove([storage_path])
+            with _ORPHAN_DELETE_LOCK:
+                _ORPHAN_DELETE_FAILURES.discard(storage_path)
+            return True
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.05)
+    logger.warning(
+        "Could not remove orphaned resume %s after retry: %s",
+        storage_path,
+        last_exc,
+        exc_info=True,
+    )
+    with _ORPHAN_DELETE_LOCK:
+        _ORPHAN_DELETE_FAILURES.add(storage_path)
+    return False
+
+
+def retry_orphan_deletes() -> dict[str, int]:
+    """Best-effort reconciliation pass for resumes whose cleanup deletion failed."""
+    pending = get_pending_orphan_deletes()
+    succeeded = 0
+    for path in pending:
+        if delete_resume(path):
+            succeeded += 1
+    return {"attempted": len(pending), "succeeded": succeeded, "remaining": len(get_pending_orphan_deletes())}
 
 
 def delete_resume_if_present(storage_path: str) -> bool:

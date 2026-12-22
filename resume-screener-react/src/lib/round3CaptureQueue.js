@@ -323,6 +323,46 @@ export function createCaptureQueue({ store } = {}) {
                 );
             await Promise.all(deletes);
         },
+
+        async clearStaleForInterview({ applicationId, activeAttemptId, reconductedAt } = {}) {
+            const appStr = String(applicationId || '').trim();
+            const activeStr = String(activeAttemptId || '').trim();
+            const parsedReconduct = reconductedAt ? Date.parse(reconductedAt) : NaN;
+            const reconductMs =
+                Number.isFinite(parsedReconduct) && parsedReconduct > 0 ? parsedReconduct : NaN;
+            const shouldDrop = (record) => {
+                if (!record || typeof record !== 'object') return false;
+                const recAttempt = String(record.attemptId || '').trim();
+                const recApp = String(record.applicationId || '').trim();
+                if (appStr && recApp === appStr && activeStr && recAttempt && recAttempt !== activeStr) {
+                    return true;
+                }
+                if (
+                    activeStr &&
+                    recAttempt === activeStr &&
+                    Number.isFinite(reconductMs) &&
+                    Number(record.createdAt || 0) < reconductMs
+                ) {
+                    return true;
+                }
+                return false;
+            };
+
+            Array.from(memoryMirror.entries()).forEach(([key, record]) => {
+                if (shouldDrop(record)) memoryMirror.delete(key);
+            });
+            const stored = await safeStoreCall('values', () => []);
+            const deletes = (Array.isArray(stored) ? stored : [])
+                .filter((record) => shouldDrop(record))
+                .map((record) =>
+                    safeStoreCall(
+                        'delete',
+                        () => {},
+                        record.key || captureKey(record.attemptId, record.questionId)
+                    ).catch(() => {})
+                );
+            await Promise.all(deletes);
+        },
     };
 }
 

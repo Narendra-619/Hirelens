@@ -1,6 +1,8 @@
+import threading
+import time
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
 from backend.core.config import get_settings
 from backend.core.security import get_current_user, require_candidate, require_recruiter
@@ -26,6 +28,56 @@ from backend.services.storage import validate_resume_upload
 
 router = APIRouter(prefix="/applications", tags=["applications"])
 
+_APP_RATE_LIMIT_LOCK = threading.Lock()
+_APP_RATE_LIMIT_STORE: dict[str, list[float]] = {}
+_CODE_RUN_RATE_LIMIT_STORE: dict[str, list[float]] = {}
+_APP_RATE_LIMIT_LAST_SWEEP = 0.0
+APP_RATE_WINDOW_SECONDS = 60.0
+MAX_APPLICATION_UPLOADS_PER_MINUTE = 10
+MAX_CODE_RUNS_PER_MINUTE = 20
+_APP_RATE_MAX_KEYS = 5000
+
+
+def _enforce_app_rate_limit(
+    store: dict[str, list[float]],
+    user_key: str,
+    limit: int,
+    detail: str,
+) -> None:
+    global _APP_RATE_LIMIT_LAST_SWEEP
+    now = time.time()
+    with _APP_RATE_LIMIT_LOCK:
+        if now - _APP_RATE_LIMIT_LAST_SWEEP >= APP_RATE_WINDOW_SECONDS:
+            _APP_RATE_LIMIT_LAST_SWEEP = now
+            for target_store in (_APP_RATE_LIMIT_STORE, _CODE_RUN_RATE_LIMIT_STORE):
+                stale = [
+                    k
+                    for k, hits in target_store.items()
+                    if not hits or now - hits[-1] >= APP_RATE_WINDOW_SECONDS
+                ]
+                for k in stale:
+                    target_store.pop(k, None)
+                overflow = len(target_store) - _APP_RATE_MAX_KEYS
+                if overflow > 0:
+                    oldest = sorted(
+                        target_store.items(),
+                        key=lambda item: item[1][-1] if item[1] else 0.0,
+                    )[:overflow]
+                    for k, _hits in oldest:
+                        target_store.pop(k, None)
+
+        hits = [t for t in store.get(user_key, []) if now - t < APP_RATE_WINDOW_SECONDS]
+        if len(hits) >= limit:
+            store[user_key] = hits
+            retry_after = max(1, int(APP_RATE_WINDOW_SECONDS - (now - hits[0])) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=detail,
+                headers={"Retry-After": str(retry_after)},
+            )
+        hits.append(now)
+        store[user_key] = hits
+
 
 @router.post("")
 async def submit_application(
@@ -33,6 +85,12 @@ async def submit_application(
     file: Annotated[UploadFile, File()],
     user: dict = Depends(require_candidate),
 ) -> dict:
+    _enforce_app_rate_limit(
+        _APP_RATE_LIMIT_STORE,
+        str(user.get("user_id") or "anonymous"),
+        MAX_APPLICATION_UPLOADS_PER_MINUTE,
+        "Too many application uploads in a short period. Please wait a moment and try again.",
+    )
     filename = file.filename or "resume"
     max_bytes = get_settings().max_upload_mb * 1024 * 1024
     # Read at most one byte past the limit: an oversized (or chunked, and so
@@ -49,13 +107,13 @@ async def submit_application(
 
 
 @router.get("/me")
-async def my_applications(user: dict = Depends(require_candidate)) -> dict:
+def my_applications(user: dict = Depends(require_candidate)) -> dict:
     items = list_candidate_applications(user["user_id"])
     return {"items": items, "total": len(items)}
 
 
 @router.get("/{application_id}")
-async def application_detail(
+def application_detail(
     application_id: str,
     user: dict = Depends(get_current_user),
 ) -> dict:
@@ -63,7 +121,7 @@ async def application_detail(
 
 
 @router.get("/{application_id}/analysis")
-async def application_analysis(
+def application_analysis(
     application_id: str,
     user: dict = Depends(get_current_user),
 ) -> dict:
@@ -76,7 +134,7 @@ async def application_analysis(
 
 
 @router.get("/{application_id}/resume-url")
-async def application_resume_url(
+def application_resume_url(
     application_id: str,
     user: dict = Depends(get_current_user),
 ) -> dict:
@@ -84,7 +142,7 @@ async def application_resume_url(
 
 
 @router.delete("/{application_id}")
-async def delete_my_application(
+def delete_my_application(
     application_id: str,
     user: dict = Depends(require_candidate),
 ) -> dict:
@@ -92,7 +150,7 @@ async def delete_my_application(
 
 
 @router.post("/{application_id}/withdraw")
-async def withdraw(
+def withdraw(
     application_id: str,
     user: dict = Depends(require_candidate),
 ) -> dict:
@@ -100,7 +158,7 @@ async def withdraw(
 
 
 @router.get("/{application_id}/round-2")
-async def get_round_2(
+def get_round_2(
     application_id: str,
     user: dict = Depends(require_candidate),
 ) -> dict:
@@ -108,7 +166,7 @@ async def get_round_2(
 
 
 @router.get("/{application_id}/round-2/status")
-async def get_round_2_status(
+def get_round_2_status(
     application_id: str,
     user: dict = Depends(require_candidate),
 ) -> dict:
@@ -116,7 +174,7 @@ async def get_round_2_status(
 
 
 @router.post("/{application_id}/round-2/start")
-async def start_round_2(
+def start_round_2(
     application_id: str,
     user: dict = Depends(require_candidate),
 ) -> dict:
@@ -124,7 +182,7 @@ async def start_round_2(
 
 
 @router.post("/{application_id}/round-2/submit")
-async def submit_round_2(
+def submit_round_2(
     application_id: str,
     payload: QuizSubmission,
     user: dict = Depends(require_candidate),
@@ -139,11 +197,17 @@ async def submit_round_2(
 
 
 @router.post("/{application_id}/round-2/run-code")
-async def run_quiz_code(
+def run_quiz_code(
     application_id: str,
     payload: CodeRunRequest,
     user: dict = Depends(require_candidate),
 ) -> dict:
+    _enforce_app_rate_limit(
+        _CODE_RUN_RATE_LIMIT_STORE,
+        str(user.get("user_id") or "anonymous"),
+        MAX_CODE_RUNS_PER_MINUTE,
+        "Too many code executions in a short period. Please wait a moment and try again.",
+    )
     return run_code_for_question(
         application_id=application_id,
         candidate_user=user,
@@ -155,7 +219,7 @@ async def run_quiz_code(
 
 
 @router.post("/{application_id}/report-issue")
-async def report_issue(
+def report_issue(
     application_id: str,
     payload: ReportIssueRequest,
     user: dict = Depends(get_current_user),
@@ -170,7 +234,7 @@ async def report_issue(
 
 
 @router.post("/{application_id}/reconduct-round")
-async def reconduct_round(
+def reconduct_round(
     application_id: str,
     payload: ReconductRoundRequest,
     user: dict = Depends(require_recruiter),

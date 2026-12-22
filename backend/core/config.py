@@ -127,6 +127,7 @@ class Settings(BaseSettings):
     sandbox_cpus: float = 1.0
     sandbox_pids_limit: int = 128
     sandbox_output_kb: int = 64
+    sandbox_max_concurrency: int = 4
 
     @property
     def gemini_model_list(self) -> list[str]:

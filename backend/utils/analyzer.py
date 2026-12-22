@@ -186,7 +186,7 @@ COMPLEXITY_TERMS = [
 
 FIELD_PATTERNS = {
     "computer science": r"\b(?:computer science|computer engineering|cs|cse)\b",
-    "information technology": r"\b(?:information technology|information systems|\bit\b)\b",
+    "information technology": r"\b(?:information technology|information systems)\b",
     "software engineering": r"\b(?:software engineering)\b",
     "data science": r"\b(?:data science|data analytics)\b",
     "artificial intelligence": r"\b(?:artificial intelligence|ai)\b",
@@ -698,7 +698,8 @@ class StructuralExtractor:
 
     def _extract_education(self) -> dict:
         text = self.sections.get("education", "") or self.sections.get("header", "")
-        search_text = f"{text}\n{self.sections.get('full', '')}".lower()
+        raw_search_text = f"{text}\n{self.sections.get('full', '')}"
+        search_text = raw_search_text.lower()
 
         degree_level = "unknown"
         degree_line = "Unknown"
@@ -748,6 +749,11 @@ class StructuralExtractor:
             for field, pattern in FIELD_PATTERNS.items()
             if re.search(pattern, search_text, re.I)
         ]
+        if (
+            "information technology" not in fields
+            and re.search(r"\bIT\b", raw_search_text)
+        ):
+            fields.append("information technology")
 
         certification_text = "\n".join(
             [self.sections.get("certifications", ""), self.sections.get("awards", "")]
@@ -895,7 +901,29 @@ class StructuralExtractor:
             + list(self.role.get("preferred_skills") or [])
         )
         keyword_hits = [skill for skill in keywords if _skill_in_text(skill, full)]
-        keyword_coverage = len(keyword_hits) / len(keywords) if keywords else 1.0
+        keyword_coverage = len(keyword_hits) / len(keywords) if keywords else 0.0
+
+        alpha_chars = [ch for ch in full if ch.isalpha()]
+        ascii_alpha = sum(1 for ch in alpha_chars if "a" <= ch.lower() <= "z")
+        ascii_alpha_ratio = ascii_alpha / max(len(alpha_chars), 1)
+        english_markers = {
+            "the", "and", "with", "for", "in", "to", "of", "on", "is", "at",
+            "as", "by", "from", "an", "experience", "skills", "education",
+            "project", "projects", "work", "built", "developed", "software",
+        }
+        lower_tokens = re.findall(r"[a-z]+", full.lower())
+        english_marker_hits = sum(1 for tok in lower_tokens if tok in english_markers)
+        likely_english = True
+        language_warning = ""
+        if word_count >= 12 and (
+            ascii_alpha_ratio < 0.55
+            or (ascii_alpha_ratio >= 0.55 and len(lower_tokens) >= 12 and english_marker_hits < 2)
+        ):
+            likely_english = False
+            language_warning = (
+                "Resume text does not appear to be primarily in English; "
+                "automated English keyword/section scoring may underestimate the candidate."
+            )
 
         has_email = bool(re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", full))
         has_phone = bool(re.search(r"(?:\+?\d[\d\s().-]{7,}\d)", full))
@@ -956,12 +984,21 @@ class StructuralExtractor:
             "score": round(score, 2),
             "skill_evidence_count": len(skills),
             "experience_detected": bool(experience.get("has_experience")),
+            "likely_english": likely_english,
+            "language_warning": language_warning,
         }
 
 
-def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bool:
+def _merge_ai_evidence(
+    resume: dict,
+    role: dict,
+    ai_evidence: dict | None,
+    resume_text: str = "",
+) -> bool:
     if not isinstance(ai_evidence, dict):
         return False
+
+    from backend.utils.ai_analyzer import fuzzy_match_evidence
 
     used = False
     skill_map = {item["name"].lower(): item for item in resume.get("skills", [])}
@@ -973,12 +1010,24 @@ def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bo
         ]
 
     for item in ai_skills if isinstance(ai_skills, list) else []:
+        if not isinstance(item, dict):
+            continue
         name = _canonical_skill(item.get("name") or item.get("skill") or "")
         if not name:
             continue
+        if item.get("evidence_verified") is False:
+            continue
+        quote_text = str(item.get("evidence_text") or "").strip()
+        if not quote_text:
+            continue
+        if resume_text and not fuzzy_match_evidence(quote_text, resume_text):
+            continue
+
         evidence_label = str(item.get("evidence") or "").lower()
-        if evidence_label in {"quantified", "demonstrated", "strong"}:
+        if evidence_label in {"quantified", "strong"}:
             level = 1.0
+        elif evidence_label in {"demonstrated"}:
+            level = 0.85
         elif evidence_label in {"partial", "contextual", "listed"}:
             level = 0.6
         elif evidence_label in {"missing", "none"}:
@@ -989,14 +1038,15 @@ def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bo
             except (TypeError, ValueError):
                 level = 0.6
 
+        if level <= 0:
+            continue
+
         existing = skill_map.get(name.lower())
         if existing:
             if level > existing.get("evidence_level", 0):
                 existing["evidence_level"] = level
                 existing["evidence"] = evidence_label or existing.get("evidence")
-                existing["evidence_text"] = str(
-                    item.get("evidence_text") or existing.get("evidence_text") or ""
-                )[:220]
+                existing["evidence_text"] = quote_text[:220]
                 existing["confidence"] = max(
                     float(existing.get("confidence", 0)), float(level)
                 )
@@ -1011,7 +1061,7 @@ def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bo
                     "contexts": contexts,
                     "evidence_level": level,
                     "evidence": evidence_label or "ai_detected",
-                    "evidence_text": str(item.get("evidence_text") or "")[:220],
+                    "evidence_text": quote_text[:220],
                     "confidence": round(max(level, 0.6), 2),
                 }
             )
@@ -1019,39 +1069,56 @@ def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bo
             used = True
 
     ai_experience = ai_evidence.get("experience") or {}
-    if isinstance(ai_experience, dict) and not resume["experience"].get("has_experience"):
+    if isinstance(ai_experience, dict) and (
+        not resume["experience"].get("has_experience")
+        or float(resume["experience"].get("total_months") or 0) <= 0
+    ):
+        ai_titles = ai_experience.get("roles") or []
+        verified_roles = [
+            item
+            for item in (ai_titles if isinstance(ai_titles, list) else [])
+            if isinstance(item, dict)
+            and (
+                (item.get("title") and (not resume_text or fuzzy_match_evidence(str(item.get("title")), resume_text)))
+                or (item.get("company") and (not resume_text or fuzzy_match_evidence(str(item.get("company")), resume_text)))
+            )
+        ]
         try:
             ai_years = float(ai_experience.get("total_years") or 0)
         except (TypeError, ValueError):
             ai_years = 0
-        if 0 < ai_years <= 60:
+        if verified_roles and 0 < ai_years <= 60 and ai_experience.get("evidence_verified") is not False:
             resume["experience"]["total_years"] = round(ai_years, 1)
             resume["experience"]["total_months"] = int(ai_years * 12)
             resume["experience"]["has_experience"] = True
             resume["experience"]["source"] = "ai"
-            ai_titles = ai_experience.get("roles") or []
-            if isinstance(ai_titles, list):
-                resume["experience"]["titles"] = [
-                    str(item.get("title"))
-                    for item in ai_titles
-                    if isinstance(item, dict) and item.get("title")
-                ]
+            resume["experience"]["titles"] = [
+                str(item.get("title"))
+                for item in verified_roles
+                if item.get("title")
+            ]
             used = True
 
     ai_education = ai_evidence.get("education") or {}
-    if isinstance(ai_education, dict):
+    if isinstance(ai_education, dict) and ai_education.get("evidence_verified") is not False:
         education = resume["education"]
-        if education.get("degree_level") == "unknown" and ai_education.get("degree_level"):
+        raw_degree = str(ai_education.get("degree") or "").strip()
+        if (
+            education.get("degree_level") == "unknown"
+            and ai_education.get("degree_level")
+            and str(ai_education.get("degree_level")).lower() != "unknown"
+            and (not resume_text or (raw_degree and fuzzy_match_evidence(raw_degree, resume_text)))
+        ):
             level = str(ai_education["degree_level"]).lower()
             if level in DEGREE_RANK:
                 education["degree_level"] = level
-                education["degree"] = str(ai_education.get("degree") or level.title())
+                education["degree"] = raw_degree or level.title()
                 used = True
         for key in ("fields", "certifications", "additional_qualifications"):
             values = [
                 str(item).strip()
                 for item in _as_list(ai_education.get(key))
-                if str(item).strip()
+                if str(item).strip() and (not resume_text or fuzzy_match_evidence(str(item).strip(), resume_text))
             ]
             for value in values:
                 if value not in education[key]:
@@ -1063,8 +1130,16 @@ def _merge_ai_evidence(resume: dict, role: dict, ai_evidence: dict | None) -> bo
         for item in ai_projects:
             if not isinstance(item, dict):
                 continue
-            title = str(item.get("title") or "Project")[:140]
-            description = str(item.get("description") or "")[:700]
+            if item.get("evidence_verified") is False:
+                continue
+            title = str(item.get("title") or "").strip()[:140]
+            description = str(item.get("description") or "").strip()[:700]
+            if resume_text and not (
+                (title and fuzzy_match_evidence(title, resume_text))
+                or (description and fuzzy_match_evidence(description, resume_text))
+            ):
+                continue
+            title = title or "Project"
             technologies = [
                 _canonical_skill(value)
                 for value in _as_list(item.get("technologies"))
@@ -1103,7 +1178,7 @@ class DepthAnalyzer:
         role = normalize_role_requirements(raw_role)
         extractor = StructuralExtractor(text, filename, role)
         resume = extractor.extract()
-        ai_used = _merge_ai_evidence(resume, role, ai_evidence)
+        ai_used = _merge_ai_evidence(resume, role, ai_evidence, resume_text=text)
         result = self.calculate_final_score(resume, role)
         result["ai_assisted"] = ai_used
         result["role"] = role.get("slug") or role.get("title")
@@ -1131,7 +1206,7 @@ class DepthAnalyzer:
             skill for skill in preferred if skill.lower() not in matched_map
         ]
 
-        coverage = len(required_matched) / len(required) if required else 1.0
+        coverage = len(required_matched) / len(required) if required else 0.0
         contextual = [
             skill
             for skill in required_matched
@@ -1140,13 +1215,13 @@ class DepthAnalyzer:
                 for context in matched_map[skill.lower()].get("contexts", [])
             )
         ]
-        context_ratio = len(contextual) / len(required) if required else 1.0
+        context_ratio = len(contextual) / len(required) if required else 0.0
         evidence_levels = [
             float(matched_map[skill.lower()].get("evidence_level", 0))
             for skill in required_matched
         ]
         evidence_ratio = (
-            sum(evidence_levels) / len(required) if required else 1.0
+            sum(evidence_levels) / len(required) if required else 0.0
         )
         preferred_bonus = (
             (len(preferred_matched) / len(preferred)) * PREFERRED_SKILL_BONUS_MAX
@@ -1199,7 +1274,7 @@ class DepthAnalyzer:
 
         required = role.get("skills_required") or []
         skills_used = experience.get("skills_used") or []
-        skills_used_ratio = len(skills_used) / len(required) if required else 1.0
+        skills_used_ratio = min(1.0, len(skills_used) / len(required)) if required else 0.0
         relevance = float(experience.get("role_relevance") or 0)
         if required_years <= 0 and not has_experience:
             relevance = max(relevance, 0.6)
@@ -1458,6 +1533,8 @@ class DepthAnalyzer:
                     "missing_sections": ats_details.get("missing_sections"),
                     "keyword_coverage": ats_details.get("keyword_coverage"),
                     "contact": ats_details.get("contact"),
+                    "likely_english": ats_details.get("likely_english", True),
+                    "language_warning": ats_details.get("language_warning", ""),
                 },
                 "scoring_config_version": SCORING_CONFIG_VERSION,
                 "weights": OVERALL_WEIGHTS,

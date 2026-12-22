@@ -4,6 +4,7 @@ import AudioTrackPlayer from './AudioTrackPlayer';
 import {
     canManualScoreAnswer,
     canRescoreAnswer,
+    formatRound3OverallScore,
     isManualScoredAnswer,
 } from '../lib/round3Interview';
 
@@ -128,7 +129,7 @@ export default function Round3HRReportModal({
 
     const answers = report?.answers || [];
     const proctoring = report?.proctoring || {};
-    const overallScore = report?.overall_score ?? 0;
+    const overallScoreLabel = formatRound3OverallScore(report?.overall_score);
     const passMark = Number(report?.pass_mark ?? 65);
     const finalDecision = report?.final_decision || null;
     const passed = finalDecision === 'Passed';
@@ -234,8 +235,8 @@ export default function Round3HRReportModal({
                                             <span className="text-xs font-semibold text-slate-700 block">Overall HR Score</span>
                                             <span className="text-2xs text-slate-400">Pass mark {passMark}%</span>
                                         </div>
-                                        <span className={`text-lg font-black ${passed ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                            {overallScore}%
+                                        <span className={`text-lg font-black ${passed ? 'text-emerald-600' : report?.overall_score == null ? 'text-slate-600' : 'text-amber-600'}`}>
+                                            {overallScoreLabel}
                                         </span>
                                     </div>
 

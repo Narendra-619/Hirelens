@@ -29,7 +29,7 @@ router = APIRouter(prefix="/recruiter", tags=["recruiter"])
 
 
 @router.get("/applications")
-async def applications(
+def applications(
     role_id: str | None = None,
     status: str | None = None,
     stage: str | None = None,
@@ -53,7 +53,7 @@ async def applications(
 
 
 @router.get("/applications/{application_id}")
-async def application_detail(
+def application_detail(
     application_id: str,
     user: dict = Depends(require_recruiter),
 ) -> dict:
@@ -61,7 +61,7 @@ async def application_detail(
 
 
 @router.patch("/applications/{application_id}/status")
-async def change_status(
+def change_status(
     application_id: str,
     payload: StatusUpdate,
     user: dict = Depends(require_recruiter),
@@ -77,7 +77,7 @@ async def change_status(
 
 
 @router.patch("/applications/{application_id}/round3-decision")
-async def round3_decision(
+def round3_decision(
     application_id: str,
     payload: Round3DecisionRequest,
     user: dict = Depends(require_recruiter),
@@ -92,7 +92,7 @@ async def round3_decision(
 
 
 @router.post("/applications/{application_id}/extend-offer")
-async def extend_offer(
+def extend_offer(
     application_id: str,
     payload: AdvanceRoundRequest,
     user: dict = Depends(require_recruiter),
@@ -105,7 +105,7 @@ async def extend_offer(
 
 
 @router.post("/applications/{application_id}/final-interview")
-async def invite_final_interview(
+def invite_final_interview(
     application_id: str,
     payload: FinalInterviewRequest,
     user: dict = Depends(require_recruiter),
@@ -118,7 +118,7 @@ async def invite_final_interview(
 
 
 @router.get("/applications/{application_id}/rejection-feedback-preview")
-async def preview_rejection_feedback(
+def preview_rejection_feedback(
     application_id: str,
     user: dict = Depends(require_recruiter),
 ) -> dict:
@@ -126,7 +126,7 @@ async def preview_rejection_feedback(
 
 
 @router.post("/applications/{application_id}/reject-with-feedback")
-async def reject_with_feedback(
+def reject_with_feedback(
     application_id: str,
     payload: RejectWithFeedbackRequest,
     user: dict = Depends(require_recruiter),
@@ -139,7 +139,7 @@ async def reject_with_feedback(
 
 
 @router.post("/applications/{application_id}/advance-to-round-3")
-async def advance_to_round_3(
+def advance_to_round_3(
     application_id: str,
     payload: AdvanceRoundRequest,
     user: dict = Depends(require_recruiter),
@@ -152,7 +152,7 @@ async def advance_to_round_3(
 
 
 @router.post("/applications/{application_id}/notes")
-async def add_note(
+def add_note(
     application_id: str,
     payload: NoteCreate,
     user: dict = Depends(require_recruiter),
@@ -161,7 +161,7 @@ async def add_note(
 
 
 @router.get("/applications/{application_id}/resume-url")
-async def application_resume_url(
+def application_resume_url(
     application_id: str,
     user: dict = Depends(require_recruiter),
 ) -> dict:
@@ -169,10 +169,10 @@ async def application_resume_url(
 
 
 @router.get("/complaints")
-async def complaints(limit: int = 100, user: dict = Depends(require_recruiter)) -> dict:
+def complaints(limit: int = 100, user: dict = Depends(require_recruiter)) -> dict:
     return list_candidate_complaints(limit=max(1, min(limit, 200)))
 
 
 @router.get("/stats")
-async def stats(user: dict = Depends(require_recruiter)) -> dict:
+def stats(user: dict = Depends(require_recruiter)) -> dict:
     return recruiter_stats()

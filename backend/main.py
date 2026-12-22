@@ -44,10 +44,9 @@ async def lifespan(app: FastAPI):
     worker = None
     if getattr(settings, "round3_embedded_worker", True):
         try:
-            from backend.services.round3_worker import Round3Worker
+            from backend.services.round3_worker import start_embedded_worker, stop_embedded_worker
 
-            worker = Round3Worker()
-            worker.start()
+            worker = start_embedded_worker()
             app.state.round3_worker = worker
         except Exception as exc:
             logger.warning("Could not start the embedded Round 3 worker: %s", exc)
@@ -57,7 +56,9 @@ async def lifespan(app: FastAPI):
     finally:
         if worker is not None:
             try:
-                worker.stop()
+                from backend.services.round3_worker import stop_embedded_worker
+
+                stop_embedded_worker()
             except Exception as exc:
                 logger.warning("Could not stop the embedded Round 3 worker cleanly: %s", exc)
         logger.info("Stopping resume screener API")
@@ -78,26 +79,95 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def security_and_size_headers(request: Request, call_next):
-    if request.method == "POST" and request.url.path.rstrip("/") == "/applications":
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                too_large = int(content_length) > (settings.max_upload_mb + 1) * 1024 * 1024
-            except ValueError:
-                too_large = False
-            if too_large:
-                return JSONResponse(
-                    status_code=413,
-                    content={"detail": f"File is too large. Maximum size is {settings.max_upload_mb} MB."},
-                )
+class _PayloadTooLargeError(Exception):
+    pass
 
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    return response
+
+class _SecurityAndUploadLimitMiddleware:
+    """ASGI middleware enforcing POST /applications upload caps (R1-14) and security headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        exceeded = False
+        response_started = False
+        current_settings = get_settings()
+
+        async def _send_with_headers(message):
+            nonlocal response_started
+            if exceeded:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+                headers = list(message.get("headers") or [])
+                existing = {name.lower() for name, _ in headers}
+                for hdr_name, hdr_val in (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                ):
+                    if hdr_name not in existing:
+                        headers.append((hdr_name, hdr_val))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        async def _send_413():
+            resp = JSONResponse(
+                status_code=413,
+                content={"detail": f"File is too large. Maximum size is {current_settings.max_upload_mb} MB."},
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+            await resp(scope, receive, send)
+
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "").rstrip("/")
+        app_receive = receive
+        if method == "POST" and path == "/applications":
+            max_bytes = (current_settings.max_upload_mb + 1) * 1024 * 1024
+            raw_headers = dict(scope.get("headers") or [])
+            content_length_raw = raw_headers.get(b"content-length")
+            if content_length_raw is not None:
+                try:
+                    too_large = int(content_length_raw.decode("latin-1")) > max_bytes
+                except (ValueError, UnicodeDecodeError):
+                    too_large = False
+                if too_large:
+                    await _send_413()
+                    return
+            else:
+                received_bytes = 0
+
+                async def _bounded_receive():
+                    nonlocal received_bytes, exceeded
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        received_bytes += len(message.get("body") or b"")
+                        if received_bytes > max_bytes:
+                            exceeded = True
+                            raise _PayloadTooLargeError()
+                    return message
+
+                app_receive = _bounded_receive
+
+        try:
+            await self.app(scope, app_receive, _send_with_headers)
+        except _PayloadTooLargeError:
+            exceeded = True
+
+        if exceeded and not response_started:
+            await _send_413()
+
+
+app.add_middleware(_SecurityAndUploadLimitMiddleware)
 
 
 @app.exception_handler(Exception)

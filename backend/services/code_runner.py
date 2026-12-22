@@ -33,12 +33,36 @@ from backend.services.code_executor import (  # noqa: F401 - re-exported for cal
     PYTHON_PATH,
     SUPPORTED_LANGUAGES,
     TIMEOUT_SECONDS,
+    _expected_value,
     _failed_results,
     _finalize_results,
     _signature_parts,
+    _test_payload,
+    _value_type_name,
 )
 
 logger = logging.getLogger(__name__)
+_DOCKER_SEMAPHORE_LOCK = threading.Lock()
+_DOCKER_SEMAPHORE: threading.BoundedSemaphore | None = None
+_DOCKER_SEMAPHORE_SIZE: int | None = None
+
+
+def _get_docker_semaphore(settings) -> threading.BoundedSemaphore:
+    """Returns the process-wide semaphore bounding simultaneous Docker runs."""
+    global _DOCKER_SEMAPHORE, _DOCKER_SEMAPHORE_SIZE
+    limit = max(1, int(getattr(settings, "sandbox_max_concurrency", 4) or 4))
+    with _DOCKER_SEMAPHORE_LOCK:
+        if _DOCKER_SEMAPHORE is None or _DOCKER_SEMAPHORE_SIZE != limit:
+            _DOCKER_SEMAPHORE = threading.BoundedSemaphore(limit)
+            _DOCKER_SEMAPHORE_SIZE = limit
+        return _DOCKER_SEMAPHORE
+
+
+def _reset_docker_semaphore_for_tests() -> None:
+    global _DOCKER_SEMAPHORE, _DOCKER_SEMAPHORE_SIZE
+    with _DOCKER_SEMAPHORE_LOCK:
+        _DOCKER_SEMAPHORE = None
+        _DOCKER_SEMAPHORE_SIZE = None
 
 
 class CodeExecutionDisabled(RuntimeError):
@@ -269,65 +293,91 @@ def _run_container(payload: dict, settings) -> dict:
         image,
     ]
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-    except OSError as exc:
+    semaphore = _get_docker_semaphore(settings)
+    wait_budget = min(30.0, max(5.0, timeout))
+    if not semaphore.acquire(timeout=wait_budget):
         raise CodeExecutionDisabled(
-            f"Could not start the sandbox runtime: {exc}"
-        ) from exc
-    stdout_state: dict = {"data": b"", "overflow": False}
-    stderr_state: dict = {"data": b"", "overflow": False}
-    stdout_thread = threading.Thread(
-        target=_read_limited, args=(proc.stdout, output_limit, stdout_state), daemon=True
-    )
-    stderr_thread = threading.Thread(
-        target=_read_limited, args=(proc.stderr, output_limit, stderr_state), daemon=True
-    )
-    stdout_thread.start()
-    stderr_thread.start()
+            "Code execution queue is busy. Please retry in a few seconds."
+        )
 
-    timed_out = False
     try:
         try:
-            proc.stdin.write(
-                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
             )
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
+        except OSError as exc:
+            raise CodeExecutionDisabled(
+                f"Could not start the sandbox runtime: {exc}"
+            ) from exc
+        stdout_state: dict = {"data": b"", "overflow": False}
+        stderr_state: dict = {"data": b"", "overflow": False}
+        stdout_thread = threading.Thread(
+            target=_read_limited, args=(proc.stdout, output_limit, stdout_state), daemon=True
+        )
+        stderr_thread = threading.Thread(
+            target=_read_limited, args=(proc.stderr, output_limit, stderr_state), daemon=True
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        timed_out = False
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _remove_container(prefix, name)
             try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
+                proc.stdin.write(
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                )
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
                 pass
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _remove_container(prefix, name)
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                proc.wait(timeout=5)
+        finally:
+            stdout_thread.join(timeout=5)
+            stderr_thread.join(timeout=5)
+            if proc.poll() is None:
+                _remove_container(prefix, name)
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            _remove_container(prefix, name)
     finally:
-        stdout_thread.join(timeout=5)
-        stderr_thread.join(timeout=5)
-        if proc.poll() is None:
-            _remove_container(prefix, name)
-            try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
-        _remove_container(prefix, name)
+        semaphore.release()
 
     stdout = stdout_state["data"].decode("utf-8", errors="replace")
     stderr = stderr_state["data"].decode("utf-8", errors="replace")
 
     if timed_out:
-        raise CodeExecutionDisabled(
-            f"Sandbox execution timed out after {int(timeout)}s."
+        combined = f"{stderr}\n{stdout}".lower()
+        infra_markers = (
+            "cannot connect to the docker daemon",
+            "error during connect",
+            "is the docker daemon running",
+            "no such image",
+            "pull access denied",
+            "permission denied while trying to connect",
+            "docker: command not found",
+            "system cannot find the file",
+            "wslregisterdistribution failed",
+        )
+        if any(marker in combined for marker in infra_markers):
+            raise CodeExecutionDisabled(
+                f"Sandbox runtime is unavailable (timed out after {int(timeout)}s)."
+            )
+        raise _SandboxExecutionError(
+            f"Time Limit Exceeded (sandbox execution timed out after {int(timeout)}s)."
         )
     if stdout_state["overflow"] or stderr_state["overflow"]:
         raise _SandboxExecutionError(
@@ -393,13 +443,44 @@ def _sandbox_failure_result(
     }
 
 
+def _sandbox_signature_for_execution(
+    signature: dict | None, test_cases: list[dict]
+) -> dict | None:
+    """Forwards parameter/return types to the container without leaking expected values."""
+    if signature and signature.get("return_type"):
+        return signature
+    inferred_return = ""
+    saw_list = False
+    for tc in test_cases:
+        if not isinstance(tc, dict):
+            continue
+        expected = _expected_value(tc)
+        if isinstance(expected, (list, tuple)):
+            saw_list = True
+        inferred = _value_type_name(expected)
+        if inferred:
+            inferred_return = inferred
+            break
+    if not inferred_return and saw_list:
+        inferred_return = "list[int]"
+    if not inferred_return:
+        return signature
+    merged = dict(signature or {})
+    merged["return_type"] = inferred_return
+    return merged
+
+
 def execute_code_submission(
     language: str,
     code: str,
     test_cases: list[dict],
     signature: dict | None = None,
 ) -> dict:
-    """Executes candidate code inside the isolated sandbox only."""
+    """Executes candidate code inside the isolated sandbox only.
+
+    Expected outputs stay completely outside the sandbox; the container returns
+    raw per-case actual outputs and host code compares them against expectations.
+    """
     settings = get_settings()
     lang = (language or "javascript").lower().strip()
     if lang not in SUPPORTED_LANGUAGES:
@@ -411,12 +492,14 @@ def execute_code_submission(
     timeout = max(
         0.5, float(getattr(settings, "code_execution_timeout_seconds", 10.0) or 10.0)
     )
+    sanitized_cases = _test_payload(test_cases)
+    sandbox_signature = _sandbox_signature_for_execution(signature, test_cases)
     payload = {
         "mode": "submission",
         "language": lang,
         "code": code,
-        "test_cases": test_cases,
-        "signature": signature,
+        "test_cases": sanitized_cases,
+        "signature": sandbox_signature,
         "timeout": timeout,
     }
     try:
@@ -425,11 +508,37 @@ def execute_code_submission(
         logger.warning("Sandbox submission failed for language %s: %s", lang, exc)
         return _sandbox_failure_result(lang, test_cases, signature, str(exc))
 
-    if "results" not in result:
+    raw_results = result.get("results") if isinstance(result, dict) else None
+    if not isinstance(raw_results, list):
         return _sandbox_failure_result(
             lang, test_cases, signature, "Sandbox returned no test results."
         )
-    return result
+
+    # Strip any verdict/expected fields an untrusted runner response might try
+    # to inject and perform all grading in the backend process.
+    untrusted_stripped = [
+        {
+            "id": item.get("id"),
+            "actual": item.get("actual"),
+            "error": item.get("error"),
+            "execution_time_ms": item.get("execution_time_ms"),
+        }
+        for item in raw_results
+        if isinstance(item, dict)
+    ]
+    _, _, _, order_matters = _signature_parts(signature)
+    final_results = _finalize_results(untrusted_stripped, test_cases, order_matters)
+    passed_count = sum(1 for item in final_results if item.get("passed"))
+    total_count = len(test_cases)
+    return {
+        "language": lang,
+        "passed_count": passed_count,
+        "tests_passed": passed_count,
+        "total_count": total_count,
+        "total_tests": total_count,
+        "all_passed": passed_count == total_count and total_count > 0,
+        "results": final_results,
+    }
 
 
 def run_reference_solution(

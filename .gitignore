@@ -51,6 +51,7 @@ resumes/
 backend/data/
 backend/backend/data/
 backend/storage/
+backend/backend/storage/
 
 # Generated evaluation results
 backend/tests/evals/results/
@@ -71,6 +72,7 @@ build/
 backend/data/
 backend/backend/data/
 backend/storage/
+backend/backend/storage/
 backend/tests/evals/results/
 resumes/
 seed_credentials.local.txt

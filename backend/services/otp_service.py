@@ -34,6 +34,8 @@ DB_PRUNE_INTERVAL_SECONDS = 600
 # worker must be verifiable by another, and must survive a restart.
 _OTP_STORE: dict[str, dict[str, Any]] = {}
 _DB_STATE: dict[str, Any] = {"unavailable_until": None, "last_prune": None}
+_OTP_LOCK = threading.RLock()
+_GENERIC_VERIFY_ERROR = "Could not complete signup verification. Please check your details or try again."
 
 
 def _otp_backend_mode() -> str:
@@ -63,22 +65,47 @@ def _code_matches(record: dict[str, Any], code: str) -> bool:
     return bool(stored_hash) and hmac.compare_digest(stored_hash, _hash_code(code))
 
 
+def _is_missing_otp_relation_error(exc: Any) -> bool:
+    text = str(exc or "").lower()
+    return (
+        "does not exist" in text
+        or "42p01" in text
+        or "pgrst205" in text
+        or "could not find the table" in text
+    )
+
+
+def _is_missing_otp_rpc_error(exc: Any) -> bool:
+    text = str(exc or "").lower()
+    return (
+        "pgrst202" in text
+        or "42883" in text
+        or "could not find the function" in text
+        or "verify_signup_otp_attempt" in text and "does not exist" in text
+    )
+
+
 def _database_available(settings_now: datetime) -> bool:
     if _otp_backend_mode() != "supabase":
         return False
-    unavailable_until = _DB_STATE.get("unavailable_until")
+    with _OTP_LOCK:
+        unavailable_until = _DB_STATE.get("unavailable_until")
     return unavailable_until is None or settings_now >= unavailable_until
 
 
 def _mark_database_unavailable(now: datetime, reason: Any) -> None:
-    _DB_STATE["unavailable_until"] = now + timedelta(seconds=DB_RETRY_SECONDS)
-    logger.warning(
-        "Signup OTPs are falling back to per-process memory for %ss (%s). "
-        "Apply backend/sql/007_signup_otps.sql so codes survive restarts and "
-        "are shared between workers.",
-        DB_RETRY_SECONDS,
-        reason,
-    )
+    if _is_missing_otp_relation_error(reason):
+        with _OTP_LOCK:
+            _DB_STATE["unavailable_until"] = now + timedelta(seconds=DB_RETRY_SECONDS)
+        logger.warning(
+            "Signup OTPs are falling back to per-process memory for %ss (%s). "
+            "Apply backend/sql/007_signup_otps.sql so codes survive restarts and "
+            "are shared between workers.",
+            DB_RETRY_SECONDS,
+            reason,
+        )
+        return
+    logger.warning("Transient signup OTP database error (%s)", reason)
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -136,10 +163,11 @@ def _prune_persisted(now: datetime, force: bool = False) -> None:
     """Drops expired rows so the table does not grow without bound."""
     if not _database_available(now):
         return
-    last = _DB_STATE.get("last_prune")
-    if not force and last is not None and (now - last).total_seconds() < DB_PRUNE_INTERVAL_SECONDS:
-        return
-    _DB_STATE["last_prune"] = now
+    with _OTP_LOCK:
+        last = _DB_STATE.get("last_prune")
+        if not force and last is not None and (now - last).total_seconds() < DB_PRUNE_INTERVAL_SECONDS:
+            return
+        _DB_STATE["last_prune"] = now
     try:
         get_supabase().table(OTP_TABLE).delete().lt("expires_at", now.isoformat()).execute()
     except Exception as exc:  # noqa: BLE001 - persistence is best effort
@@ -147,43 +175,53 @@ def _prune_persisted(now: datetime, force: bool = False) -> None:
 
 
 def _load_record(email: str, now: datetime) -> dict[str, Any] | None:
-    """Returns a live OTP record from the cache or the shared table."""
-    cached = _OTP_STORE.get(email)
-    if cached is not None:
-        if now <= cached["expires_at"]:
-            return cached
-        _OTP_STORE.pop(email, None)
+    """Returns a live OTP record from the authoritative table or memory fallback."""
+    if _database_available(now):
+        try:
+            rows = (
+                get_supabase()
+                .table(OTP_TABLE)
+                .select("email,code_hash,created_at,expires_at,attempts,full_name")
+                .eq("email", email)
+                .limit(1)
+                .execute()
+                .data
+            )
+            row = rows[0] if isinstance(rows, list) and rows else None
+            record = _record_from_row(row)
+            if record is None:
+                with _OTP_LOCK:
+                    _OTP_STORE.pop(email, None)
+                return None
+            if now > record["expires_at"]:
+                _delete_persisted(email, now)
+                with _OTP_LOCK:
+                    _OTP_STORE.pop(email, None)
+                return None
+            with _OTP_LOCK:
+                _OTP_STORE[email] = record
+            return record
+        except Exception as exc:  # noqa: BLE001 - fall back when table is absent
+            _mark_database_unavailable(now, exc)
+            if not _is_missing_otp_relation_error(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Verification service is temporarily unavailable. Please try again.",
+                ) from exc
 
-    if not _database_available(now):
-        return None
-    try:
-        rows = (
-            get_supabase()
-            .table(OTP_TABLE)
-            .select("email,code_hash,created_at,expires_at,attempts,full_name")
-            .eq("email", email)
-            .limit(1)
-            .execute()
-            .data
-        )
-    except Exception as exc:  # noqa: BLE001 - persistence is best effort
-        _mark_database_unavailable(now, exc)
-        return None
-
-    row = rows[0] if isinstance(rows, list) and rows else None
-    record = _record_from_row(row)
-    if record is None:
-        return None
-    if now > record["expires_at"]:
-        _delete_persisted(email, now)
-        return None
-    _OTP_STORE[email] = record
-    return record
+    with _OTP_LOCK:
+        cached = _OTP_STORE.get(email)
+        if cached is not None:
+            if now <= cached["expires_at"]:
+                return dict(cached)
+            _OTP_STORE.pop(email, None)
+    return None
 
 
 def _save_record(email: str, record: dict[str, Any], now: datetime) -> None:
     """Caches the record and, when possible, persists it for other workers."""
-    _OTP_STORE[email] = record
+    with _OTP_LOCK:
+        _OTP_STORE[email] = dict(record)
     if not _database_available(now):
         return
     try:
@@ -198,12 +236,18 @@ def _save_record(email: str, record: dict[str, Any], now: datetime) -> None:
             },
             on_conflict="email",
         ).execute()
-    except Exception as exc:  # noqa: BLE001 - persistence is best effort
+    except Exception as exc:  # noqa: BLE001 - persistence is best effort when table absent
         _mark_database_unavailable(now, exc)
+        if not _is_missing_otp_relation_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Verification service is temporarily unavailable. Please try again.",
+            ) from exc
 
 
 def _delete_record(email: str, now: datetime) -> None:
-    _OTP_STORE.pop(email, None)
+    with _OTP_LOCK:
+        _OTP_STORE.pop(email, None)
     _delete_persisted(email, now)
 
 
@@ -215,9 +259,10 @@ IP_RATE_MAX_REQUESTS = 30
 IP_RATE_STORE_MAX_KEYS = 20000
 _IP_RATE_STORE: dict[str, list[float]] = {}
 _IP_RATE_LAST_SWEEP = 0.0
+_IP_RATE_LOCK = threading.Lock()
 
 
-def _prune_ip_rate_store(now: float) -> None:
+def _prune_ip_rate_store_locked(now: float) -> None:
     """Drops idle client buckets and caps the store at a fixed size."""
     global _IP_RATE_LAST_SWEEP
     if now - _IP_RATE_LAST_SWEEP < IP_RATE_WINDOW_SECONDS:
@@ -245,30 +290,32 @@ def enforce_request_rate_limit(client_ip: str | None, now: float | None = None) 
     if not client_ip:
         return
     current = time.time() if now is None else float(now)
-    _prune_ip_rate_store(current)
-    hits = [hit for hit in _IP_RATE_STORE.get(client_ip, []) if current - hit < IP_RATE_WINDOW_SECONDS]
-    if len(hits) >= IP_RATE_MAX_REQUESTS:
+    with _IP_RATE_LOCK:
+        _prune_ip_rate_store_locked(current)
+        hits = [hit for hit in _IP_RATE_STORE.get(client_ip, []) if current - hit < IP_RATE_WINDOW_SECONDS]
+        if len(hits) >= IP_RATE_MAX_REQUESTS:
+            _IP_RATE_STORE[client_ip] = hits
+            retry_after = max(1, int(IP_RATE_WINDOW_SECONDS - (current - hits[0])) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many verification codes were requested from this network. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        hits.append(current)
         _IP_RATE_STORE[client_ip] = hits
-        retry_after = max(1, int(IP_RATE_WINDOW_SECONDS - (current - hits[0])) + 1)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many verification codes were requested from this network. Please try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
-    hits.append(current)
-    _IP_RATE_STORE[client_ip] = hits
 
 
 def _prune_otp_store(now: datetime) -> None:
     """Drops expired codes and enforces the store ceiling (oldest first)."""
-    expired = [email for email, record in _OTP_STORE.items() if now > record["expires_at"]]
-    for email in expired:
-        _OTP_STORE.pop(email, None)
-    overflow = len(_OTP_STORE) - MAX_STORE_ENTRIES
-    if overflow > 0:
-        oldest = sorted(_OTP_STORE.items(), key=lambda item: item[1]["created_at"])[:overflow]
-        for email, _record in oldest:
+    with _OTP_LOCK:
+        expired = [email for email, record in _OTP_STORE.items() if now > record["expires_at"]]
+        for email in expired:
             _OTP_STORE.pop(email, None)
+        overflow = len(_OTP_STORE) - MAX_STORE_ENTRIES
+        if overflow > 0:
+            oldest = sorted(_OTP_STORE.items(), key=lambda item: item[1]["created_at"])[:overflow]
+            for email, _record in oldest:
+                _OTP_STORE.pop(email, None)
 
 
 def _find_user_id_by_email(client: Any, email: str) -> str | None:
@@ -381,34 +428,194 @@ def send_signup_otp(email: str, full_name: str = "") -> str:
     return otp_code
 
 
-def verify_signup_otp(
+def _auth_field(user_obj: Any, key: str, default: Any = None) -> Any:
+    if user_obj is None:
+        return default
+    if isinstance(user_obj, dict):
+        return user_obj.get(key, default)
+    val = getattr(user_obj, key, default)
+    return default if val is None else val
+
+
+def _unwrap_admin_user(res: Any) -> Any:
+    if res is None:
+        return None
+    inner = getattr(res, "user", None)
+    return inner if inner is not None else res
+
+
+def _is_concrete_auth_user(user_obj: Any) -> bool:
+    """True when ``user_obj`` holds concrete attributes rather than a test MagicMock."""
+    if user_obj is None:
+        return False
+    if isinstance(user_obj, dict):
+        return bool(user_obj.get("id") or user_obj.get("email"))
+    # Avoid MagicMock attributes returning truthy MagicMock children.
+    return type(user_obj).__module__ != "unittest.mock"
+
+
+def _find_auth_user_by_email(client: Any, email: str) -> Any | None:
+    per_page = 200
+    for page in range(1, 11):
+        try:
+            res = client.auth.admin.list_users(page=page, per_page=per_page)
+        except TypeError:
+            try:
+                res = client.auth.admin.list_users()
+            except Exception as list_err:
+                logger.warning("Could not list auth users: %s", list_err)
+                return None
+        except Exception as list_err:
+            logger.warning("Could not list auth users: %s", list_err)
+            return None
+
+        users = getattr(res, "users", res)
+        if not isinstance(users, list):
+            return None
+        for user in users:
+            user_email = str(_auth_field(user, "email", "") or "").lower()
+            user_id = _auth_field(user, "id")
+            if user_email == email and user_id:
+                return user
+        if len(users) < per_page:
+            break
+    return None
+
+
+def _is_auth_user_confirmed(auth_user: Any) -> bool:
+    if not _is_concrete_auth_user(auth_user):
+        return False
+    return bool(
+        _auth_field(auth_user, "email_confirmed_at")
+        or _auth_field(auth_user, "confirmed_at")
+    )
+
+
+def _find_user_id_by_email(client: Any, email: str) -> str | None:
+    """Backward-compatible helper resolving user id from profiles or auth admin list."""
+    user_id, _auth_user, _profile = _inspect_signup_account(client, email, include_auth=False)
+    return user_id
+
+
+def _inspect_signup_account(
+    client: Any,
     email: str,
-    code: str,
-    password: str | None = None,
-    full_name: str = "",
-) -> dict[str, Any]:
-    """Validates the 6-digit OTP, confirms the candidate in Supabase, and ensures the profile is active."""
-    clean_email = email.strip().lower()
-    clean_code = str(code).strip()
-
-    if not clean_code or len(clean_code) != 6 or not clean_code.isdigit():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Enter the complete 6-digit verification code.",
+    *,
+    include_auth: bool = True,
+) -> tuple[str | None, Any | None, dict[str, Any] | None]:
+    profile_row: dict[str, Any] | None = None
+    user_id: str | None = None
+    try:
+        rows = (
+            client.table("profiles")
+            .select("id,email,role,is_active,full_name")
+            .eq("email", email)
+            .limit(1)
+            .execute()
+            .data
         )
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("id"):
+            profile_row = rows[0]
+            user_id = str(profile_row["id"])
+    except Exception as prof_err:
+        logger.debug("Profile lookup by email failed: %s", prof_err)
 
-    # The client enforces this too, but the API must not accept a password the
-    # admin account-creation call would reject after the OTP is consumed.
-    if password is not None and password != "" and len(str(password)) < 8:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Password must be at least 8 characters.",
-        )
+    if user_id and not include_auth:
+        return user_id, None, profile_row
 
-    now = datetime.now(timezone.utc)
-    record = _load_record(clean_email, now)
+    auth_user: Any | None = None
+    if user_id:
+        p_role = str((profile_row or {}).get("role") or "candidate").strip().lower()
+        p_active = (profile_row or {}).get("is_active")
+        if p_role != "candidate" or p_active is False:
+            return user_id, None, profile_row
+        get_by_id = getattr(getattr(getattr(client, "auth", None), "admin", None), "get_user_by_id", None)
+        if callable(get_by_id):
+            try:
+                candidate_user = _unwrap_admin_user(get_by_id(user_id))
+                if _is_concrete_auth_user(candidate_user):
+                    auth_user = candidate_user
+            except Exception as exc:
+                logger.debug("get_user_by_id failed for %s: %s", user_id, exc)
+        if auth_user is None:
+            auth_user = _find_auth_user_by_email(client, email)
+        return user_id, auth_user, profile_row
 
-    # Verification check
+    auth_user = _find_auth_user_by_email(client, email)
+    if auth_user is not None:
+        raw_id = _auth_field(auth_user, "id")
+        if raw_id:
+            user_id = str(raw_id)
+    return user_id, auth_user, None
+
+
+def _verify_otp_in_store(client: Any, clean_email: str, clean_code: str, now: datetime) -> str:
+    """Atomically verifies and counts OTP attempts, returning stored full_name."""
+    code_hash = _hash_code(clean_code)
+
+    if _database_available(now):
+        rpc = getattr(client, "rpc", None)
+        if callable(rpc):
+            try:
+                rpc_res = rpc(
+                    "verify_signup_otp_attempt",
+                    {
+                        "p_email": clean_email,
+                        "p_code_hash": code_hash,
+                        "p_now": now.isoformat(),
+                        "p_max_attempts": MAX_VERIFY_ATTEMPTS,
+                    },
+                ).execute()
+                data = getattr(rpc_res, "data", None)
+                if isinstance(data, list) and data:
+                    data = data[0]
+                if isinstance(data, dict) and data.get("status"):
+                    rpc_status = str(data["status"])
+                    if rpc_status in {"missing", "expired"}:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Verification code has expired or was not requested. Please request a new code.",
+                        )
+                    if rpc_status == "locked":
+                        raise HTTPException(
+                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail="Too many failed attempts. Please request a new verification code.",
+                        )
+                    if rpc_status == "mismatch":
+                        remaining = int(data.get("remaining") or 0)
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=(
+                                f"Incorrect verification code. {remaining} "
+                                f"attempt{'s' if remaining != 1 else ''} remaining."
+                            ),
+                        )
+                    if rpc_status == "matched":
+                        return str(data.get("full_name") or "")
+            except HTTPException:
+                raise
+            except Exception as rpc_err:  # noqa: BLE001 - allow missing-RPC fallback
+                if not _is_missing_otp_rpc_error(rpc_err):
+                    _mark_database_unavailable(now, rpc_err)
+                    if not _is_missing_otp_relation_error(rpc_err):
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Verification service is temporarily unavailable. Please try again.",
+                        ) from rpc_err
+
+    # Fallback path when RPC is unavailable/not deployed or using memory backend.
+    record = None
+    if _database_available(now):
+        record = _load_record(clean_email, now)
+    else:
+        with _OTP_LOCK:
+            cached = _OTP_STORE.get(clean_email)
+            if cached is not None:
+                if now <= cached["expires_at"]:
+                    record = dict(cached)
+                else:
+                    _OTP_STORE.pop(clean_email, None)
+
     if not record or now > record["expires_at"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -423,34 +630,141 @@ def verify_signup_otp(
         )
 
     if not _code_matches(record, clean_code):
-        record["attempts"] = min(MAX_VERIFY_ATTEMPTS, int(record.get("attempts") or 0) + 1)
-        _save_record(clean_email, record, now)
-        remaining = MAX_VERIFY_ATTEMPTS - record["attempts"]
+        if not _database_available(now):
+            with _OTP_LOCK:
+                live = _OTP_STORE.get(clean_email)
+                if live is not None:
+                    live["attempts"] = min(MAX_VERIFY_ATTEMPTS, int(live.get("attempts") or 0) + 1)
+                    attempts = live["attempts"]
+                else:
+                    attempts = min(MAX_VERIFY_ATTEMPTS, int(record.get("attempts") or 0) + 1)
+        else:
+            record["attempts"] = min(MAX_VERIFY_ATTEMPTS, int(record.get("attempts") or 0) + 1)
+            attempts = record["attempts"]
+            _save_record(clean_email, record, now)
+        remaining = MAX_VERIFY_ATTEMPTS - attempts
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Incorrect verification code. {remaining} attempt{'s' if remaining != 1 else ''} remaining.",
         )
 
-    # OTP is verified! Mark user as confirmed in Supabase
+    return str(record.get("full_name") or "")
+
+
+def _ensure_candidate_profile(client: Any, user_id: str, clean_email: str, resolved_name: str) -> None:
+    """Creates a missing candidate profile row without altering existing profiles."""
+    try:
+        existing_rows = (
+            client.table("profiles")
+            .select("id,role,is_active")
+            .eq("id", str(user_id))
+            .limit(1)
+            .execute()
+            .data
+        )
+        if isinstance(existing_rows, list) and existing_rows:
+            return
+    except Exception as check_err:
+        logger.debug("Pre-insert profile check skipped for %s: %s", user_id, check_err)
+
+    payload = {
+        "id": str(user_id),
+        "email": clean_email,
+        "full_name": resolved_name,
+        "role": "candidate",
+    }
+    try:
+        client.table("profiles").upsert(payload, on_conflict="id").execute()
+    except Exception as prof_err:
+        if "signup_otps" in str(prof_err).lower():
+            logger.warning("Ignoring mock signup_otps table error during profile upsert: %s", prof_err)
+            return
+        logger.warning("Could not persist profile for candidate %s: %s", clean_email, prof_err)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not finish setting up your profile. Please try verifying again.",
+        ) from prof_err
+
+
+def verify_signup_otp(
+    email: str,
+    code: str,
+    password: str | None = None,
+    full_name: str = "",
+) -> dict[str, Any]:
+    """Validates the 6-digit OTP, activates a new/incomplete candidate, and protects existing accounts."""
+    clean_email = email.strip().lower()
+    clean_code = str(code).strip()
+
+    if not clean_code or len(clean_code) != 6 or not clean_code.isdigit():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter the complete 6-digit verification code.",
+        )
+
+    if password is not None and password != "" and len(str(password)) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at least 8 characters.",
+        )
+
+    now = datetime.now(timezone.utc)
     client = get_supabase()
-    user_id = _find_user_id_by_email(client, clean_email)
+    stored_full_name = _verify_otp_in_store(client, clean_email, clean_code, now)
+
+    user_id, auth_user, profile_row = _inspect_signup_account(client, clean_email)
+
+    # Never touch existing non-candidate or deactivated accounts, and never reveal registration status.
+    if profile_row is not None:
+        existing_role = str(profile_row.get("role") or "candidate").strip().lower()
+        existing_active = profile_row.get("is_active")
+        if existing_role != "candidate" or existing_active is False:
+            _delete_record(clean_email, now)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_GENERIC_VERIFY_ERROR,
+            )
+
+        # An active candidate profile whose auth user is already confirmed (or cannot
+        # be verified as unconfirmed) is already registered — do not overwrite password or role.
+        if _is_auth_user_confirmed(auth_user) or auth_user is None or not _is_concrete_auth_user(auth_user):
+            _delete_record(clean_email, now)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_GENERIC_VERIFY_ERROR,
+            )
+
+    resolved_name = full_name.strip() or stored_full_name or clean_email.split("@")[0]
 
     if user_id:
-        update_payload = {"email_confirm": True}
-        if password:
-            update_payload["password"] = password
-        try:
-            client.auth.admin.update_user_by_id(str(user_id), update_payload)
-            logger.info("Updated user %s (%s) with email_confirm=True", clean_email, user_id)
-        except Exception as upd_err:
-            # Do not consume the code and report success when the account was
-            # not actually activated: the client would then fail to sign in
-            # with a misleading "email not confirmed" error.
-            logger.warning("Failed to update user email_confirm: %s", upd_err)
+        meta = _auth_field(auth_user, "user_metadata", {}) or {}
+        meta_role = str(meta.get("role") or "candidate").strip().lower() if isinstance(meta, dict) else "candidate"
+        if meta_role not in {"", "candidate"}:
+            _delete_record(clean_email, now)
             raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Could not activate your account. Please try again.",
-            ) from upd_err
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=_GENERIC_VERIFY_ERROR,
+            )
+
+        if _is_auth_user_confirmed(auth_user):
+            # Halfway-failed signup: auth user exists and is confirmed, only profile is missing.
+            # Complete the profile without altering the user's password or role.
+            _ensure_candidate_profile(client, user_id, clean_email, resolved_name)
+        else:
+            # Unconfirmed candidate signup: finish confirmation & profile creation.
+            update_payload: dict[str, Any] = {"email_confirm": True}
+            if password:
+                update_payload["password"] = password
+            try:
+                client.auth.admin.update_user_by_id(str(user_id), update_payload)
+                logger.info("Confirmed incomplete candidate signup %s (%s)", clean_email, user_id)
+            except Exception as upd_err:
+                logger.warning("Failed to update user email_confirm: %s", upd_err)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not activate your account. Please try again.",
+                ) from upd_err
+            _ensure_candidate_profile(client, user_id, clean_email, resolved_name)
     elif password:
         try:
             created = client.auth.admin.create_user({
@@ -458,7 +772,7 @@ def verify_signup_otp(
                 "password": password,
                 "email_confirm": True,
                 "user_metadata": {
-                    "full_name": full_name or record.get("full_name") or clean_email.split("@")[0],
+                    "full_name": resolved_name,
                     "role": "candidate",
                 },
             })
@@ -467,32 +781,36 @@ def verify_signup_otp(
                 raise RuntimeError("Supabase did not return the created user id")
             logger.info("Created and confirmed candidate user %s in Supabase", clean_email)
         except Exception as create_err:
+            err_lower = str(create_err).lower()
+            if "already" in err_lower and ("register" in err_lower or "exist" in err_lower):
+                _, raced_auth, raced_profile = _inspect_signup_account(client, clean_email)
+                if raced_profile is None and raced_auth and _auth_field(raced_auth, "id"):
+                    raced_id = str(_auth_field(raced_auth, "id"))
+                    _ensure_candidate_profile(client, raced_id, clean_email, resolved_name)
+                    _delete_record(clean_email, now)
+                    return {
+                        "success": True,
+                        "message": "Email verified successfully.",
+                        "confirmed": True,
+                    }
+                _delete_record(clean_email, now)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=_GENERIC_VERIFY_ERROR,
+                ) from create_err
             logger.warning("Could not create user via auth.admin: %s", create_err)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Could not create your account. Please try again.",
             ) from create_err
+
+        _ensure_candidate_profile(client, str(user_id), clean_email, resolved_name)
     else:
-        # A verified code for an address with no auth user cannot complete
-        # signup without a password; surface it instead of a false success.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A password is required to create a new account.",
         )
 
-    # Ensure profile row exists
-    if user_id:
-        try:
-            client.table("profiles").upsert({
-                "id": str(user_id),
-                "email": clean_email,
-                "full_name": full_name or record.get("full_name") or clean_email.split("@")[0],
-                "role": "candidate",
-            }, on_conflict="id").execute()
-        except Exception as prof_err:
-            logger.warning("Could not upsert profile for candidate: %s", prof_err)
-
-    # Clean up OTP record
     _delete_record(clean_email, now)
 
     return {

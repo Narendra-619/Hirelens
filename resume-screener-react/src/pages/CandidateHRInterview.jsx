@@ -16,6 +16,7 @@ import {
     resolveRecordedDuration,
     shouldAutoAdvanceOnTimer,
     shouldAutoRecordQuestion,
+    syncMediaRecorderPause,
 } from '../lib/round3Interview';
 import {
     PRACTICE_CHECK_WAIT_MS,
@@ -163,6 +164,7 @@ export default function CandidateHRInterview() {
         setActive: setProctorActive,
         proctorDegraded,
         proctorDegradedReason,
+        emitDirectEvent,
         simulateEvent,
         debugInfo,
         flushEvents,
@@ -218,6 +220,19 @@ export default function CandidateHRInterview() {
 
                 const resolvedAttemptId = result.attemptId;
                 const answeredIds = new Set(result.answeredQuestionIds || []);
+                // Purge temporary IndexedDB captures from prior/abandoned attempts
+                // or pre-reconduct fallback timestamps before reconciling.
+                try {
+                    if (typeof captureQueue.clearStaleForInterview === 'function') {
+                        await captureQueue.clearStaleForInterview({
+                            applicationId,
+                            activeAttemptId: resolvedAttemptId,
+                            reconductedAt: result.reconductedAt || null,
+                        });
+                    }
+                } catch (purgeErr) {
+                    console.warn('Could not purge stale Round 3 captures:', purgeErr);
+                }
                 // Reconcile any clips persisted in IndexedDB before a reload.
                 // Accepted clips are dropped from the queue, silent clips ask
                 // for a re-record, and unsent clips resume uploading.
@@ -310,6 +325,51 @@ export default function CandidateHRInterview() {
     // 2. Request user media for precheck
     const activeStreamRef = useRef(null);
 
+    const attachAudioAnalyser = useCallback((stream, generation) => {
+        if (!stream || typeof stream.getAudioTracks !== 'function') return;
+        const liveAudioTracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+        if (liveAudioTracks.length === 0) return;
+
+        if (audioCtxRef.current) {
+            try {
+                audioCtxRef.current.close().catch(() => {});
+            } catch {
+                /* audio context already closed */
+            }
+            audioCtxRef.current = null;
+        }
+
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextCtor) return;
+        const audioCtx = new AudioContextCtor();
+        audioCtxRef.current = audioCtx;
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        const source = audioCtx.createMediaStreamSource(stream);
+        source.connect(analyser);
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        const checkVolume = () => {
+            if (mediaGenerationRef.current !== generation) return;
+            if (!activeStreamRef.current) return;
+            if (audioCtxRef.current !== audioCtx) return;
+            if (audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => {});
+            }
+            analyser.getByteFrequencyData(dataArray);
+            let sum = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+                sum += dataArray[i];
+            }
+            const avg = sum / dataArray.length;
+            const level = Math.min(100, Math.round((avg / 128) * 100));
+            setMicVolume(level);
+            micVolumeRef.current = level;
+            requestAnimationFrame(checkVolume);
+        };
+        checkVolume();
+    }, []);
+
     const initMedia = useCallback(async () => {
         setPermissionError('');
         // Generation token: concurrent calls (React StrictMode double-mount,
@@ -399,33 +459,7 @@ export default function CandidateHRInterview() {
 
             if (mediaGenerationRef.current !== generation) return;
 
-            // Audio level analyzer
-            const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-            audioCtxRef.current = audioCtx;
-            const analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 256;
-            const source = audioCtx.createMediaStreamSource(stream);
-            source.connect(analyser);
-
-            const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            const checkVolume = () => {
-                if (mediaGenerationRef.current !== generation) return;
-                if (!activeStreamRef.current) return;
-                if (audioCtx.state === 'suspended') {
-                    audioCtx.resume().catch(() => {});
-                }
-                analyser.getByteFrequencyData(dataArray);
-                let sum = 0;
-                for (let i = 0; i < dataArray.length; i++) {
-                    sum += dataArray[i];
-                }
-                const avg = sum / dataArray.length;
-                const level = Math.min(100, Math.round((avg / 128) * 100));
-                setMicVolume(level);
-                micVolumeRef.current = level;
-                requestAnimationFrame(checkVolume);
-            };
-            checkVolume();
+            attachAudioAnalyser(stream, generation);
         } catch (err) {
             if (stream) {
                 try {
@@ -454,7 +488,7 @@ export default function CandidateHRInterview() {
                 );
             }
         }
-    }, []);
+    }, [attachAudioAnalyser]);
 
     // Switches the active microphone by re-acquiring media with the chosen device.
     const switchMicrophone = useCallback(async (deviceId) => {
@@ -484,19 +518,32 @@ export default function CandidateHRInterview() {
         };
     }, [initMedia]);
 
-    // 2b. React to microphone mute, disconnect, and device changes.
+    // 2b. React to camera & microphone mute, disconnect, and device changes (R3-06).
     useEffect(() => {
         if (!mediaStream) return;
         const audioTracks = mediaStream.getAudioTracks();
-        const onEnded = () => {
+        const videoTracks = mediaStream.getVideoTracks();
+        const onAudioEnded = () => {
             setPermissionError('Your microphone disconnected. Please reconnect it and click Retry Connection.');
+            if (stepRef.current === 'interview') {
+                emitDirectEvent('PERMISSION_LOST', { device: 'microphone', reason: 'audio_track_ended' });
+            }
+        };
+        const onVideoEnded = () => {
+            setPermissionError('Your camera disconnected. Please reconnect it and click Retry Connection.');
+            if (stepRef.current === 'interview') {
+                emitDirectEvent('PERMISSION_LOST', { device: 'camera', reason: 'video_track_ended' });
+            }
         };
         const onMute = () => setMicWarning(true);
         const onUnmute = () => setMicWarning(false);
         audioTracks.forEach((t) => {
-            t.onended = onEnded;
+            t.onended = onAudioEnded;
             t.onmute = onMute;
             t.onunmute = onUnmute;
+        });
+        videoTracks.forEach((t) => {
+            t.onended = onVideoEnded;
         });
         const onDeviceChange = () => {
             navigator.mediaDevices.enumerateDevices()
@@ -508,11 +555,12 @@ export default function CandidateHRInterview() {
         }
         return () => {
             audioTracks.forEach((t) => { t.onended = null; t.onmute = null; t.onunmute = null; });
+            videoTracks.forEach((t) => { t.onended = null; });
             if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
                 navigator.mediaDevices.removeEventListener('devicechange', onDeviceChange);
             }
         };
-    }, [mediaStream]);
+    }, [mediaStream, emitDirectEvent]);
 
     // 3. Keep video elements connected to media stream across re-renders and step changes
     useEffect(() => {
@@ -765,6 +813,15 @@ export default function CandidateHRInterview() {
         };
     }, [timerPaused, currentQuestionIndex]);
 
+    // Synchronize MediaRecorder pause/resume whenever mic/permission interruptions pause the timer (R3-06).
+    useEffect(() => {
+        if (step !== 'interview' || !isRecording) return;
+        syncMediaRecorderPause(
+            mediaRecorderRef.current,
+            Boolean(micWarning || permissionError || submittingAnswer || finalSubmitting)
+        );
+    }, [step, isRecording, micWarning, permissionError, submittingAnswer, finalSubmitting]);
+
     // Automatically advance to next question when timer expires
     useEffect(() => {
         if (
@@ -873,6 +930,7 @@ export default function CandidateHRInterview() {
                             activeStreamRef.current = stream;
                             setMediaStream(stream);
                         }
+                        attachAudioAnalyser(stream, mediaGenerationRef.current);
                         audioTracks = newAudioTracks;
                     } catch (micErr) {
                         console.warn('Could not re-acquire mic stream:', micErr);
@@ -1423,6 +1481,7 @@ export default function CandidateHRInterview() {
         }
         const duration = recordedDurationRef.current;
         const capture = {
+            applicationId,
             attemptId: currentAttemptId,
             questionId: qId,
             qId,
@@ -2399,6 +2458,25 @@ export default function CandidateHRInterview() {
             {/* LIVE INTERVIEW QUESTIONS STEP */}
             {step === 'interview' && (
                 <>
+                    {permissionError && (
+                        <div
+                            role="alert"
+                            className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-sm mb-4 flex items-center justify-between gap-3"
+                        >
+                            <div className="flex items-center gap-3">
+                                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                                <span>{permissionError}</span>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={initMedia}
+                                className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shrink-0 cursor-pointer transition shadow-2xs"
+                            >
+                                Retry Connection
+                            </button>
+                        </div>
+                    )}
+
                     {submitError && (
                         <div
                             role="alert"

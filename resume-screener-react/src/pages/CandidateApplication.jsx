@@ -304,10 +304,25 @@ export default function CandidateApplication() {
 
     const openResume = async () => {
         setActionError('');
+        // Pre-open synchronously on user gesture so mobile/Safari browsers do not block the post-await tab.
+        const popup = window.open('', '_blank', 'noopener,noreferrer');
         try {
             const result = await applicationResumeUrl(id);
-            window.open(result.url, '_blank', 'noopener,noreferrer');
+            if (popup && !popup.closed) {
+                popup.location.href = result.url;
+            } else {
+                const anchor = document.createElement('a');
+                anchor.href = result.url;
+                anchor.target = '_blank';
+                anchor.rel = 'noopener noreferrer';
+                document.body.appendChild(anchor);
+                anchor.click();
+                anchor.remove();
+            }
         } catch (err) {
+            if (popup && !popup.closed) {
+                popup.close();
+            }
             setActionError(err.message);
             toast.error(err.message, 'Failed to open resume');
         }
@@ -395,9 +410,9 @@ export default function CandidateApplication() {
                         <span>Applied {formatDate(application.created_at)}</span>
                     </div>
                 </div>
-                <div className="flex items-center gap-6">
+                <div className="flex flex-wrap items-center justify-between sm:justify-end gap-4 sm:gap-6">
                     <ScoreCircle value={application.overall_score} />
-                    <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap sm:flex-col gap-2">
                         <button
                             type="button"
                             onClick={openResume}
@@ -450,6 +465,18 @@ export default function CandidateApplication() {
                 <Alert tone="warning">
                     No readable text was found in this file. Withdraw and apply
                     again with a standard text-based PDF or DOCX file.
+                </Alert>
+            ) : null}
+
+            {analysis?.candidate_feedback?.language_warning ? (
+                <Alert tone="warning">
+                    {analysis.candidate_feedback.language_warning}
+                </Alert>
+            ) : null}
+
+            {analysis && analysis.ai_succeeded === false ? (
+                <Alert tone="warning">
+                    AI narrative extraction was temporarily unavailable for this resume, so this report uses deterministic ATS scoring only.
                 </Alert>
             ) : null}
 

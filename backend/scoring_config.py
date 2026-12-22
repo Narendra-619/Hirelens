@@ -6,6 +6,8 @@ bands are the only place where ATS scoring policy should live.
 
 from __future__ import annotations
 
+import math
+
 from backend.config import ATS_HOLD_MIN, ATS_SHORTLIST_MIN, ATS_STRONG_MATCH_MIN
 
 SCORING_CONFIG_VERSION = "round1-rules-v4"
@@ -259,14 +261,37 @@ def round3_answers_have_unscored(answers: dict | None) -> bool:
     return False
 
 
+def round3_has_injection_attempt(answers: dict | None) -> bool:
+    """True when any non-practice answer has a spoken prompt-injection flag."""
+    if not isinstance(answers, dict):
+        return False
+    for answer in answers.values():
+        if not isinstance(answer, dict):
+            continue
+        if answer.get("is_practice"):
+            continue
+        if str(answer.get("question_category") or "").lower() == "practice":
+            continue
+        if bool(answer.get("injection_attempt")):
+            return True
+        reasons = answer.get("review_reasons")
+        if isinstance(reasons, list) and any(
+            str(reason or "").strip().lower() == "injection_attempt"
+            for reason in reasons
+        ):
+            return True
+    return False
+
+
 def derive_round3_recommendation(score: float | None, answers: dict | None = None) -> str:
     """Derives the deterministic Round 3 recommendation from the current policy.
 
     Scores inside the review margin of either decision threshold (55 and 65)
-    are always a Hold. The band deliberately overrides the normal pass/fail
-    cutoff so a borderline score is decided by a recruiter, not by arithmetic.
+    are always a Hold, as is any session flagged for spoken prompt injection.
     """
-    if score is None or round3_answers_have_unscored(answers):
+    if score is None or round3_answers_have_unscored(answers) or round3_has_injection_attempt(answers):
+        return "Hold"
+    if not math.isfinite(float(score)):
         return "Hold"
     if is_round3_score_near_threshold(score):
         return "Hold"
@@ -300,15 +325,24 @@ def normalize_round3_status(
 
 def compute_round3_overall_score(dimension_scores: dict[str, float]) -> float:
     """Computes a deterministic fixed weighted average of Round 3 dimension scores in Python."""
-    relevance = float(dimension_scores.get("relevance", 0.0))
-    clarity = float(dimension_scores.get("clarity", 0.0))
-    behavioral = float(dimension_scores.get("behavioral", 0.0))
+    def _finite_dim(key: str) -> float:
+        try:
+            val = float(dimension_scores.get(key, 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+        return val if math.isfinite(val) else 0.0
+
+    relevance = _finite_dim("relevance")
+    clarity = _finite_dim("clarity")
+    behavioral = _finite_dim("behavioral")
 
     overall = (
         relevance * ROUND3_DIMENSION_WEIGHTS["relevance"]
         + clarity * ROUND3_DIMENSION_WEIGHTS["clarity"]
         + behavioral * ROUND3_DIMENSION_WEIGHTS["behavioral"]
     )
+    if not math.isfinite(overall):
+        return 0.0
     return round(max(0.0, min(100.0, overall)), 1)
 
 

@@ -19,6 +19,7 @@ import {
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { getRound2CardState } from '../lib/round2Status';
 import { isRound3Evaluating } from '../lib/round3Interview';
+import { validateResumeFile } from '../lib/resumeUpload';
 
 const RefreshIcon = ({ spinning = false }) => (
     <svg
@@ -39,6 +40,9 @@ export default function CandidateDashboard() {
     const toast = useToast();
     const [applications, setApplications] = useState([]);
     const [jobs, setJobs] = useState([]);
+    const [jobsError, setJobsError] = useState('');
+    const [loadingJobs, setLoadingJobs] = useState(true);
+    const [dragActive, setDragActive] = useState(false);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState('');
@@ -123,23 +127,35 @@ export default function CandidateDashboard() {
         loadRef.current();
     }, []);
 
+    const loadJobs = async (cancelledRef) => {
+        setLoadingJobs(true);
+        setJobsError('');
+        try {
+            const result = await fetchJobs();
+            if (cancelledRef?.current) return;
+            const items = result.items || [];
+            setJobs(items);
+            setRoleId((current) =>
+                items.some((job) => job.id === current)
+                    ? current
+                    : items[0]?.id || ''
+            );
+        } catch (err) {
+            if (cancelledRef?.current) return;
+            setJobsError(err.message || 'Could not load open roles.');
+        } finally {
+            if (!cancelledRef?.current) {
+                setLoadingJobs(false);
+            }
+        }
+    };
+
     // Job roles change rarely, so fetch them once instead of on every poll.
     useEffect(() => {
-        let cancelled = false;
-        fetchJobs()
-            .then((result) => {
-                if (cancelled) return;
-                const items = result.items || [];
-                setJobs(items);
-                setRoleId((current) =>
-                    items.some((job) => job.id === current)
-                        ? current
-                        : items[0]?.id || ''
-                );
-            })
-            .catch(() => {});
+        const cancelledRef = { current: false };
+        loadJobs(cancelledRef);
         return () => {
-            cancelled = true;
+            cancelledRef.current = true;
         };
     }, []);
 
@@ -257,11 +273,31 @@ export default function CandidateDashboard() {
         };
     }, [applications]);
 
+    const handleFileSelection = (selected) => {
+        setApplyError('');
+        if (!selected) {
+            setFile(null);
+            return;
+        }
+        const validation = validateResumeFile(selected);
+        if (!validation.ok) {
+            setFile(null);
+            setApplyError(validation.error);
+            return;
+        }
+        setFile(selected);
+    };
+
     const handleSubmit = async (event) => {
         event.preventDefault();
         setApplyError('');
         if (!roleId || !file) {
             setApplyError('Choose a role and attach a resume first.');
+            return;
+        }
+        const validation = validateResumeFile(file);
+        if (!validation.ok) {
+            setApplyError(validation.error);
             return;
         }
         setSubmitting(true);
@@ -344,6 +380,23 @@ export default function CandidateDashboard() {
                         </h2>
                     </div>
                     {applyError ? <div className="mb-4"><Alert>{applyError}</Alert></div> : null}
+                    {jobsError ? (
+                        <div className="mb-4">
+                            <Alert tone="warning">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span>Could not load open roles: {jobsError}</span>
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        onClick={() => loadJobs()}
+                                        disabled={loadingJobs}
+                                    >
+                                        {loadingJobs ? 'Retrying...' : 'Retry roles'}
+                                    </Button>
+                                </div>
+                            </Alert>
+                        </div>
+                    ) : null}
                     <form onSubmit={handleSubmit} className="grid gap-4 md:grid-cols-5 md:items-start">
                         <div className="md:col-span-2">
                             <label htmlFor="role" className="label mb-1.5">
@@ -354,9 +407,12 @@ export default function CandidateDashboard() {
                                 value={roleId}
                                 onChange={(event) => setRoleId(event.target.value)}
                                 required
+                                disabled={loadingJobs && jobs.length === 0}
                                 className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 transition-colors focus:border-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
                             >
-                                <option value="" disabled>Select a role...</option>
+                                <option value="" disabled>
+                                    {loadingJobs ? 'Loading roles...' : jobs.length === 0 ? 'No open roles available' : 'Select a role...'}
+                                </option>
                                 {jobs.map((job) => (
                                     <option key={job.id} value={job.id}>{job.title}</option>
                                 ))}
@@ -369,7 +425,35 @@ export default function CandidateDashboard() {
                             <span className="label mb-1.5">Resume</span>
                             <label
                                 htmlFor="resume"
-                                className="group block cursor-pointer rounded-lg border border-dashed border-slate-300 bg-slate-50/60 p-6 text-center transition-colors hover:border-slate-400 hover:bg-slate-50"
+                                onDragOver={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    if (!dragActive) setDragActive(true);
+                                }}
+                                onDragEnter={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setDragActive(true);
+                                }}
+                                onDragLeave={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setDragActive(false);
+                                }}
+                                onDrop={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setDragActive(false);
+                                    const dropped = event.dataTransfer?.files?.[0] || null;
+                                    if (dropped) {
+                                        handleFileSelection(dropped);
+                                    }
+                                }}
+                                className={`group block cursor-pointer rounded-lg border border-dashed p-6 text-center transition-colors ${
+                                    dragActive
+                                        ? 'border-slate-500 bg-slate-100'
+                                        : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 hover:bg-slate-50'
+                                }`}
                             >
                                 <svg className="mx-auto mb-2 h-7 w-7 text-slate-500 transition-colors group-hover:text-slate-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -386,7 +470,7 @@ export default function CandidateDashboard() {
                                 className="sr-only"
                                 type="file"
                                 accept=".pdf,.docx,.txt"
-                                onChange={(event) => setFile(event.target.files?.[0] || null)}
+                                onChange={(event) => handleFileSelection(event.target.files?.[0] || null)}
                             />
                         </div>
                         <div className="md:col-span-5">
@@ -488,6 +572,10 @@ export default function CandidateDashboard() {
                             const canWithdraw =
                                 !['Withdrawn', 'Rejected'].includes(status) &&
                                 app.current_stage !== 'Offer';
+                            const canDelete =
+                                status === 'Submitted' &&
+                                app.current_stage === 'ATS' &&
+                                Number(app.current_round_number ?? 1) <= 1;
 
                             return (
                                 <div key={app.id} className="flex flex-col justify-between rounded-[10px] border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300 sm:p-5">
@@ -684,14 +772,16 @@ export default function CandidateDashboard() {
                                                     Withdraw
                                                 </button>
                                             )}
-                                            <button
-                                                type="button"
-                                                className="rounded-md px-2.5 py-1 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 hover:text-rose-800"
-                                                onClick={() => setDeleteAppId(app.id)}
-                                                disabled={actionBusy}
-                                            >
-                                                Delete
-                                            </button>
+                                            {canDelete && (
+                                                <button
+                                                    type="button"
+                                                    className="rounded-md px-2.5 py-1 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 hover:text-rose-800"
+                                                    onClick={() => setDeleteAppId(app.id)}
+                                                    disabled={actionBusy}
+                                                >
+                                                    Delete
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
                                 </div>

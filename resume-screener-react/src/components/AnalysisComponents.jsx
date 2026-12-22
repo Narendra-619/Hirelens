@@ -450,7 +450,11 @@ export const ProgressTimeline = ({ rounds, events }) => (
                                 {round.score !== null && round.score !== undefined
                                     ? `Score ${formatScore(round.score)} / ${formatScore(round.pass_mark)} \u00B7 `
                                     : ''}
-                                {round.completed_at ? `Completed ${formatDateTime(round.completed_at)}` : 'Not started'}
+                                {round.completed_at
+                                    ? `Completed ${formatDateTime(round.completed_at)}`
+                                    : round.score !== null && round.score !== undefined
+                                    ? 'Evaluated'
+                                    : 'Not started'}
                             </div>
                             {round.details?.note ? <p className="text-xs text-slate-600 mt-1">{round.details.note}</p> : null}
                         </div>

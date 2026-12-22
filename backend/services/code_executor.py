@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -94,12 +95,22 @@ def _require_sandbox_container() -> None:
         )
 
 
-def _run_process(cmd: list[str], cwd: str, timeout: float) -> tuple[int, str, str]:
+def _compile_timeout(timeout: float) -> float:
+    """Keeps compiler waits strictly below the host container timeout."""
+    return min(10.0, max(4.0, timeout * 1.2))
+
+
+def _run_process(
+    cmd: list[str],
+    cwd: str,
+    timeout: float,
+    stdin_data: str | None = None,
+) -> tuple[int, str, str]:
     """Runs a command in a child process group so timeouts kill the whole tree."""
     _require_sandbox_container()
     popen_kwargs: dict = {
         "cwd": cwd,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -115,7 +126,7 @@ def _run_process(cmd: list[str], cwd: str, timeout: float) -> tuple[int, str, st
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout)
         return proc.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
@@ -124,6 +135,112 @@ def _run_process(cmd: list[str], cwd: str, timeout: float) -> tuple[int, str, st
         except Exception:
             pass
         raise
+
+
+def _run_single_case_processes(
+    test_cases: list[dict],
+    build_invocation,
+    cwd: str,
+    timeout: float,
+    lang_label: str,
+) -> list[dict]:
+    """Executes each test case in its own child process with a private result file.
+
+    Stdout is ignored completely so print/console.log/printf/exit(0) cannot forge
+    a result or skip remaining test cases.
+    """
+    overall_budget = max(timeout + 2.0, min(22.0, timeout * 2.0))
+    deadline = time.monotonic() + overall_budget
+    collected: list[dict] = []
+
+    for index, tc in enumerate(test_cases):
+        tc_id = tc.get("id", index + 1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            collected.extend(
+                _failed_results(
+                    test_cases[index:],
+                    f"Time Limit Exceeded (>{int(timeout * 1000)}ms)",
+                )
+            )
+            break
+
+        result_path = os.path.join(cwd, f"hl_res_{index}_{uuid.uuid4().hex}.json")
+        if os.path.exists(result_path):
+            try:
+                os.unlink(result_path)
+            except Exception:
+                pass
+
+        try:
+            cmd, stdin_data = build_invocation(index, tc, result_path)
+            returncode, _stdout, stderr = _run_process(
+                cmd,
+                cwd=cwd,
+                timeout=min(timeout, remaining),
+                stdin_data=stdin_data,
+            )
+        except subprocess.TimeoutExpired:
+            collected.extend(
+                _failed_results(
+                    test_cases[index:],
+                    f"Time Limit Exceeded (>{int(timeout * 1000)}ms)",
+                )
+            )
+            break
+        except Exception as exc:
+            collected.append(
+                {
+                    "id": tc_id,
+                    "actual": None,
+                    "error": str(exc)[:300],
+                    "execution_time_ms": 0.0,
+                }
+            )
+            continue
+        finally:
+            result_data = None
+            read_err = None
+            if os.path.isfile(result_path):
+                try:
+                    with open(result_path, "r", encoding="utf-8", errors="replace") as rf:
+                        raw_text = rf.read().strip()
+                    if raw_text:
+                        parsed = json.loads(raw_text)
+                        if isinstance(parsed, dict) and parsed.get("id") == tc_id:
+                            result_data = parsed
+                        else:
+                            read_err = f"{lang_label} harness returned invalid result payload"
+                except Exception as exc:
+                    read_err = f"{lang_label} harness result parse error: {str(exc)[:120]}"
+                try:
+                    os.unlink(result_path)
+                except Exception:
+                    pass
+
+        if returncode != 0:
+            err_msg = stderr.strip() or f"{lang_label} runtime execution error (exit {returncode})"
+            collected.append(
+                {
+                    "id": tc_id,
+                    "actual": None,
+                    "error": err_msg[:300],
+                    "execution_time_ms": 0.0,
+                }
+            )
+        elif result_data is None:
+            collected.append(
+                {
+                    "id": tc_id,
+                    "actual": None,
+                    "error": read_err or f"{lang_label} exited early without returning a result",
+                    "execution_time_ms": 0.0,
+                }
+            )
+        else:
+            collected.append(result_data)
+
+    return collected
 
 
 def _failed_results(test_cases: list[dict], error: str) -> list[dict]:
@@ -264,61 +381,67 @@ def _json_string_literal(value: str) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-_JS_HARNESS = """
-__USER_CODE__
+_JS_RUNNER = """const fs = require('fs');
+const vm = require('vm');
 
-const __hl_tests = __TESTS__;
-const __hl_paramCount = __PARAM_COUNT__;
-const __hl_results = [];
+const __hl_cfg = JSON.parse(fs.readFileSync(0, 'utf8'));
+const __hl_userSrc = fs.readFileSync(__hl_cfg.solution_path, 'utf8');
+const __hl_tc = __hl_cfg.case;
+const __hl_paramCount = __hl_cfg.param_count;
+const __hl_missingMessage = __hl_cfg.missing_message;
 
-__FN_DISCOVERY__
+const __hl_fn = vm.runInThisContext(
+    __hl_userSrc + '\\n;(() => {\\n' + __hl_cfg.discovery + '\\nreturn __hl_fn;\\n})()',
+    { filename: 'solution.js' }
+);
 
-for (const __hl_tc of __hl_tests) {
-    const __hl_start = Date.now();
-    let __hl_actual = null;
-    let __hl_error = null;
-    try {
-        if (typeof __hl_fn !== 'function') {
-            throw new Error(__MISSING_MESSAGE__);
+const __hl_start = Date.now();
+let __hl_actual = null;
+let __hl_error = null;
+try {
+    if (typeof __hl_fn !== 'function') {
+        throw new Error(__hl_missingMessage);
+    }
+    const __hl_rawInput = __hl_tc.input;
+    if (__hl_paramCount > 0) {
+        if (!Array.isArray(__hl_rawInput)) {
+            throw new Error('Test case input must be a list of arguments');
         }
-        const __hl_rawInput = __hl_tc.input;
-        if (__hl_paramCount > 0) {
-            if (!Array.isArray(__hl_rawInput)) {
-                throw new Error('Test case input must be a list of arguments');
-            }
+        __hl_actual = __hl_fn(...__hl_rawInput);
+    } else if (Array.isArray(__hl_rawInput)) {
+        try {
             __hl_actual = __hl_fn(...__hl_rawInput);
-        } else if (Array.isArray(__hl_rawInput)) {
-            try {
-                __hl_actual = __hl_fn(...__hl_rawInput);
-            } catch (__hl_err1) {
-                __hl_actual = __hl_fn(__hl_rawInput);
-            }
-        } else if (typeof __hl_rawInput === 'object' && __hl_rawInput !== null) {
-            try {
-                __hl_actual = __hl_fn(...Object.values(__hl_rawInput));
-            } catch (__hl_err2) {
-                __hl_actual = __hl_fn(__hl_rawInput);
-            }
-        } else {
+        } catch (__hl_err1) {
             __hl_actual = __hl_fn(__hl_rawInput);
         }
-        if (__hl_actual === undefined) {
-            __hl_actual = null;
+    } else if (typeof __hl_rawInput === 'object' && __hl_rawInput !== null) {
+        try {
+            __hl_actual = __hl_fn(...Object.values(__hl_rawInput));
+        } catch (__hl_err2) {
+            __hl_actual = __hl_fn(__hl_rawInput);
         }
-        JSON.stringify(__hl_actual);
-    } catch (__hl_err) {
-        __hl_error = (__hl_err && __hl_err.message) ? __hl_err.message : String(__hl_err);
+    } else {
+        __hl_actual = __hl_fn(__hl_rawInput);
+    }
+    if (__hl_actual === undefined) {
         __hl_actual = null;
     }
-    __hl_results.push({
+    JSON.stringify(__hl_actual);
+} catch (__hl_err) {
+    __hl_error = (__hl_err && __hl_err.message) ? __hl_err.message : String(__hl_err);
+    __hl_actual = null;
+}
+
+fs.writeFileSync(
+    __hl_cfg.result_path,
+    JSON.stringify({
         id: __hl_tc.id,
         actual: __hl_actual,
         error: __hl_error,
         execution_time_ms: Date.now() - __hl_start,
-    });
-}
-
-console.log(JSON.stringify(__hl_results));
+    }),
+    'utf8'
+);
 """
 
 _JS_LEGACY_DISCOVERY = """
@@ -349,35 +472,47 @@ def _run_node_tests(
             f"try {{ __hl_fn = typeof {fn_name} === 'function' ? {fn_name} : null; }} "
             f"catch (__hl_lookupError) {{ __hl_fn = null; }}\n"
         )
-        missing_message = json.dumps(f"function {fn_name}(...) is not defined")
+        missing_message = f"function {fn_name}(...) is not defined"
     else:
         discovery = _JS_LEGACY_DISCOVERY
-        missing_message = json.dumps("function solution(...) is not defined")
+        missing_message = "function solution(...) is not defined"
 
-    harness = (
-        _JS_HARNESS.replace("__TESTS__", json.dumps(_test_payload(test_cases)))
-        .replace("__PARAM_COUNT__", str(len(params)))
-        .replace("__FN_DISCOVERY__", discovery)
-        .replace("__MISSING_MESSAGE__", missing_message)
-        .replace("__USER_CODE__", user_code)
-    )
-    temp_path = None
+    temp_dir = tempfile.mkdtemp()
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
-            tf.write(harness)
-            temp_path = tf.name
+        solution_path = os.path.join(temp_dir, "solution.js")
+        runner_path = os.path.join(temp_dir, "runner.js")
+        with open(solution_path, "w", encoding="utf-8") as f:
+            f.write(user_code or "")
+        with open(runner_path, "w", encoding="utf-8") as f:
+            f.write(_JS_RUNNER)
 
-        returncode, stdout, stderr = _run_process(
-            [NODE_PATH, temp_path],
-            cwd=os.path.dirname(temp_path),
-            timeout=timeout,
+        syntax_proc = subprocess.run(
+            [NODE_PATH, "--check", solution_path],
+            cwd=temp_dir,
+            capture_output=True,
+            text=True,
+            timeout=_compile_timeout(timeout),
         )
-        if returncode == 0:
-            stdout_lines = stdout.strip().splitlines()
-            if stdout_lines:
-                return json.loads(stdout_lines[-1])
-        err_msg = stderr.strip() or "Node runtime execution failed"
-        return _failed_results(test_cases, err_msg[:300])
+        if syntax_proc.returncode != 0:
+            err_msg = syntax_proc.stderr.strip() or "JavaScript syntax error"
+            return _failed_results(test_cases, err_msg[:300])
+
+        safe_cases = _test_payload(test_cases)
+
+        def _build(idx: int, tc: dict, result_path: str) -> tuple[list[str], str]:
+            cfg = {
+                "solution_path": solution_path,
+                "result_path": result_path,
+                "case": safe_cases[idx],
+                "param_count": len(params),
+                "missing_message": missing_message,
+                "discovery": discovery,
+            }
+            return [NODE_PATH, runner_path], json.dumps(cfg)
+
+        return _run_single_case_processes(
+            safe_cases, _build, temp_dir, timeout, "Node"
+        )
     except subprocess.TimeoutExpired:
         return _failed_results(
             test_cases, f"Time Limit Exceeded (>{int(timeout * 1000)}ms)"
@@ -385,29 +520,33 @@ def _run_node_tests(
     except Exception as exc:
         return _failed_results(test_cases, str(exc))
     finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-_PYTHON_HARNESS = '''import inspect
+_PYTHON_RUNNER = '''import inspect
+import io
 import json
+import sys
 import time
 
-# Candidate Submitted Code
-__USER_CODE__
+__hl_cfg = json.loads(sys.stdin.read())
+sys.stdin = io.StringIO("")
 
-__hl_tests = __TESTS__
-__hl_results = []
-__hl_fn_name = __FN_NAME__
-__hl_param_count = __PARAM_COUNT__
+with open(__hl_cfg["solution_path"], "r", encoding="utf-8", errors="replace") as __hl_sf:
+    __hl_src = __hl_sf.read()
+
+__hl_ns = {"__name__": "__candidate__"}
+exec(compile(__hl_src, "solution.py", "exec"), __hl_ns)
+
+__hl_tc = __hl_cfg["case"]
+__hl_fn_name = __hl_cfg["fn_name"]
+__hl_param_count = __hl_cfg["param_count"]
+__hl_missing_message = __hl_cfg["missing_message"]
 
 if __hl_fn_name:
-    __hl_fn = globals().get(__hl_fn_name)
+    __hl_fn = __hl_ns.get(__hl_fn_name)
     if not callable(__hl_fn):
-        __hl_sol_cls = globals().get("Solution")
+        __hl_sol_cls = __hl_ns.get("Solution")
         __hl_fn = None
         if isinstance(__hl_sol_cls, type):
             try:
@@ -415,9 +554,9 @@ if __hl_fn_name:
             except Exception:
                 __hl_fn = None
 else:
-    __hl_fn = globals().get("solution")
+    __hl_fn = __hl_ns.get("solution")
     if __hl_fn is None:
-        __hl_sol_cls = globals().get("Solution")
+        __hl_sol_cls = __hl_ns.get("Solution")
         if isinstance(__hl_sol_cls, type):
             try:
                 __hl_inst = __hl_sol_cls()
@@ -436,18 +575,10 @@ else:
             except Exception:
                 __hl_fn = None
     if __hl_fn is None:
-        __hl_excluded = {
-            "inspect", "json", "time", "__hl_tests", "__hl_results",
-            "__hl_fn_name", "__hl_param_count", "__hl_fn", "__hl_sol_cls",
-            "__hl_inst", "__hl_meth", "__hl_methods", "__hl_name",
-            "__hl_excluded", "__hl_candidates", "__hl_candidate",
-            "__hl_tc", "__hl_start", "__hl_actual", "__hl_error",
-            "__hl_raw", "__hl_sig", "__hl_call_args", "__hl_duration_ms",
-        }
         __hl_candidates = [
             value
-            for key, value in list(globals().items())
-            if callable(value) and not key.startswith("_") and key not in __hl_excluded
+            for key, value in list(__hl_ns.items())
+            if callable(value) and not key.startswith("_")
         ]
         if __hl_candidates:
             __hl_candidate = __hl_candidates[-1]
@@ -466,70 +597,74 @@ else:
             else:
                 __hl_fn = __hl_candidate
 
-for __hl_tc in __hl_tests:
-    __hl_start = time.perf_counter()
-    __hl_actual = None
-    __hl_error = None
-    try:
-        if not callable(__hl_fn):
-            raise NameError(__MISSING_MESSAGE__)
-        __hl_raw = __hl_tc.get("input")
-        if __hl_param_count > 0:
-            if isinstance(__hl_raw, dict):
-                __hl_actual = __hl_fn(**__hl_raw)
-            elif isinstance(__hl_raw, (list, tuple)):
-                __hl_actual = __hl_fn(*__hl_raw)
-            else:
-                __hl_actual = __hl_fn(__hl_raw)
+__hl_start = time.perf_counter()
+__hl_actual = None
+__hl_error = None
+try:
+    if not callable(__hl_fn):
+        raise NameError(__hl_missing_message)
+    __hl_raw = __hl_tc.get("input")
+    if __hl_param_count > 0:
+        if isinstance(__hl_raw, dict):
+            __hl_actual = __hl_fn(**__hl_raw)
+        elif isinstance(__hl_raw, (list, tuple)):
+            __hl_actual = __hl_fn(*__hl_raw)
         else:
+            __hl_actual = __hl_fn(__hl_raw)
+    else:
+        __hl_sig = None
+        try:
+            __hl_sig = inspect.signature(__hl_fn)
+        except (TypeError, ValueError):
             __hl_sig = None
-            try:
-                __hl_sig = inspect.signature(__hl_fn)
-            except (TypeError, ValueError):
-                __hl_sig = None
-            if isinstance(__hl_raw, dict):
-                if __hl_sig is not None:
+        if isinstance(__hl_raw, dict):
+            if __hl_sig is not None:
+                try:
+                    __hl_sig.bind(**__hl_raw)
+                except TypeError:
                     try:
-                        __hl_sig.bind(**__hl_raw)
+                        __hl_sig.bind(*__hl_raw.values())
                     except TypeError:
-                        try:
-                            __hl_sig.bind(*__hl_raw.values())
-                        except TypeError:
-                            __hl_actual = __hl_fn(__hl_raw)
-                        else:
-                            __hl_actual = __hl_fn(*__hl_raw.values())
+                        __hl_actual = __hl_fn(__hl_raw)
                     else:
-                        __hl_actual = __hl_fn(**__hl_raw)
+                        __hl_actual = __hl_fn(*__hl_raw.values())
                 else:
                     __hl_actual = __hl_fn(**__hl_raw)
-            elif isinstance(__hl_raw, (list, tuple)):
-                __hl_call_args = tuple(__hl_raw)
-                if __hl_sig is not None:
-                    try:
-                        __hl_sig.bind(*__hl_call_args)
-                    except TypeError:
-                        try:
-                            __hl_sig.bind(__hl_raw)
-                        except TypeError:
-                            pass
-                        else:
-                            __hl_call_args = (__hl_raw,)
-                __hl_actual = __hl_fn(*__hl_call_args)
             else:
-                __hl_actual = __hl_fn(__hl_raw)
-        json.dumps(__hl_actual)
-    except BaseException as __hl_err:
-        __hl_error = "%s: %s" % (type(__hl_err).__name__, __hl_err)
-        __hl_actual = None
-    __hl_duration_ms = round((time.perf_counter() - __hl_start) * 1000, 2)
-    __hl_results.append({
-        "id": __hl_tc.get("id"),
-        "actual": __hl_actual,
-        "error": __hl_error,
-        "execution_time_ms": __hl_duration_ms,
-    })
+                __hl_actual = __hl_fn(**__hl_raw)
+        elif isinstance(__hl_raw, (list, tuple)):
+            __hl_call_args = tuple(__hl_raw)
+            if __hl_sig is not None:
+                try:
+                    __hl_sig.bind(*__hl_call_args)
+                except TypeError:
+                    try:
+                        __hl_sig.bind(__hl_raw)
+                    except TypeError:
+                        pass
+                    else:
+                        __hl_call_args = (__hl_raw,)
+            __hl_actual = __hl_fn(*__hl_call_args)
+        else:
+            __hl_actual = __hl_fn(__hl_raw)
+    json.dumps(__hl_actual)
+except SystemExit:
+    sys.exit(0)
+except Exception as __hl_err:
+    __hl_error = "%s: %s" % (type(__hl_err).__name__, __hl_err)
+    __hl_actual = None
 
-print(json.dumps(__hl_results))
+__hl_duration_ms = round((time.perf_counter() - __hl_start) * 1000, 2)
+with open(__hl_cfg["result_path"], "w", encoding="utf-8") as __hl_rf:
+    json.dump(
+        {
+            "id": __hl_tc.get("id"),
+            "actual": __hl_actual,
+            "error": __hl_error,
+            "execution_time_ms": __hl_duration_ms,
+        },
+        __hl_rf,
+    )
 '''
 
 
@@ -541,48 +676,47 @@ def _run_python_tests(
 ) -> list[dict]:
     fn_name, params, _, _ = _signature_parts(signature)
     if fn_name:
-        missing_message = json.dumps(f"function {fn_name}(...) is not defined")
+        missing_message = f"function {fn_name}(...) is not defined"
     else:
-        missing_message = json.dumps(
+        missing_message = (
             "No callable solution function found. Please define 'def solution(...)'"
         )
 
-    harness = (
-        _PYTHON_HARNESS.replace("__TESTS__", repr(_test_payload(test_cases)))
-        .replace("__FN_NAME__", json.dumps(fn_name))
-        .replace("__PARAM_COUNT__", str(len(params)))
-        .replace("__MISSING_MESSAGE__", missing_message)
-        .replace("__USER_CODE__", (user_code or "").replace("\t", "    "))
-    )
-    temp_path = None
+    clean_code = (user_code or "").replace("\t", "    ")
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
-            tf.write(harness)
-            temp_path = tf.name
+        compile(clean_code, "solution.py", "exec")
+    except SyntaxError as exc:
+        return _failed_results(test_cases, f"SyntaxError: {exc}"[:300])
 
-        returncode, stdout, stderr = _run_process(
-            [PYTHON_PATH, temp_path],
-            cwd=os.path.dirname(temp_path),
-            timeout=timeout,
-        )
-        if returncode == 0:
-            stdout_lines = stdout.strip().splitlines()
-            if stdout_lines:
-                return json.loads(stdout_lines[-1])
-        err_msg = stderr.strip() or "Python runtime execution error"
-        return _failed_results(test_cases, err_msg[:300])
-    except subprocess.TimeoutExpired:
-        return _failed_results(
-            test_cases, f"Time Limit Exceeded (>{int(timeout * 1000)}ms)"
+    temp_dir = tempfile.mkdtemp()
+    try:
+        solution_path = os.path.join(temp_dir, "solution.py")
+        runner_path = os.path.join(temp_dir, "runner.py")
+        with open(solution_path, "w", encoding="utf-8") as f:
+            f.write(clean_code)
+        with open(runner_path, "w", encoding="utf-8") as f:
+            f.write(_PYTHON_RUNNER)
+
+        safe_cases = _test_payload(test_cases)
+
+        def _build(idx: int, tc: dict, result_path: str) -> tuple[list[str], str]:
+            cfg = {
+                "solution_path": solution_path,
+                "result_path": result_path,
+                "case": safe_cases[idx],
+                "fn_name": fn_name,
+                "param_count": len(params),
+                "missing_message": missing_message,
+            }
+            return [PYTHON_PATH, runner_path], json.dumps(cfg)
+
+        return _run_single_case_processes(
+            safe_cases, _build, temp_dir, timeout, "Python"
         )
     except Exception as exc:
         return _failed_results(test_cases, str(exc))
     finally:
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _java_quote(value: str) -> str:
@@ -744,7 +878,7 @@ def _run_cpp_tests(
         )
 
         block = f"""
-        {{
+        case {index}: {{
             {arg_decls_str}
             auto __hl_t0 = std::chrono::high_resolution_clock::now();
             std::string __hl_actual = "null";
@@ -761,16 +895,20 @@ def _run_cpp_tests(
             }}
             auto __hl_t1 = std::chrono::high_resolution_clock::now();
             double __hl_ms = std::chrono::duration<double, std::milli>(__hl_t1 - __hl_t0).count();
-            if (first) first = false; else std::cout << ", ";
-            std::cout << "{{\\"id\\": {tc_id}, \\"actual\\": " << __hl_actual
-                      << ", \\"execution_time_ms\\": " << __hl_ms
-                      << ", \\"error\\": " << __hl_error << "}}";
+            std::ofstream __hl_rf(__hl_result_path, std::ios::binary | std::ios::trunc);
+            if (!__hl_rf) return 2;
+            __hl_rf << "{{\\"id\\": {tc_id}, \\"actual\\": " << __hl_actual
+                    << ", \\"execution_time_ms\\": " << __hl_ms
+                    << ", \\"error\\": " << __hl_error << "}}";
+            __hl_rf.flush();
+            break;
         }}"""
         case_blocks.append(block)
 
     cases_code = "\n".join(case_blocks)
 
     harness_code = f"""#include <iostream>
+#include <fstream>
 #include <sstream>
 #include <cstdio>
 #include <vector>
@@ -794,6 +932,10 @@ def _run_cpp_tests(
 using namespace std;
 
 {user_code}
+
+#ifdef main
+#undef main
+#endif
 
 inline std::string jsonQuote(const std::string& s) {{
     std::ostringstream out;
@@ -859,21 +1001,26 @@ auto __hl_invoke(S& sol, Args&&... args) -> decltype(__hl_call_member(0, sol, st
     return __hl_call_member(0, sol, std::forward<Args>(args)...);
 }}
 
-int main() {{
+int main(int argc, char** argv) {{
+    if (argc < 2) return 2;
+    std::string __hl_result_path;
+    if (!std::getline(std::cin, __hl_result_path) || __hl_result_path.empty()) return 2;
+    std::fclose(stdin);
+    int __hl_case_idx = std::atoi(argv[1]);
     struct DummySolution {{}};
 #ifdef HAS_CLASS_SOLUTION
     Solution sol;
 #else
     DummySolution sol;
 #endif
-    std::cout << "[";
-    bool first = true;
+    switch (__hl_case_idx) {{
 {cases_code}
-    std::cout << "]" << std::endl;
+        default: return 2;
+    }}
     return 0;
 }}
 """
-    if "class Solution" in user_code or "struct Solution" in user_code:
+    if "class Solution" in (user_code or "") or "struct Solution" in (user_code or ""):
         harness_code = "#define HAS_CLASS_SOLUTION 1\n" + harness_code
 
     temp_dir = tempfile.mkdtemp()
@@ -888,23 +1035,20 @@ int main() {{
             cwd=temp_dir,
             capture_output=True,
             text=True,
-            timeout=max(30.0, timeout * 3),
+            timeout=_compile_timeout(timeout),
         )
         if comp_proc.returncode != 0:
             err_msg = comp_proc.stderr.strip() or "C++ compilation error"
             return _failed_results(test_cases, err_msg[:300])
 
-        run_rc, stdout, stderr = _run_process(
-            [exe_path],
-            cwd=temp_dir,
-            timeout=timeout,
+        safe_cases = _test_payload(test_cases)
+        return _run_single_case_processes(
+            safe_cases,
+            lambda idx, _tc, result_path: ([exe_path, str(idx)], f"{result_path}\n"),
+            temp_dir,
+            timeout,
+            "C++",
         )
-        if run_rc == 0:
-            lines = stdout.strip().splitlines()
-            if lines:
-                return json.loads(lines[-1])
-        err_msg = stderr.strip() or "C++ runtime execution error"
-        return _failed_results(test_cases, err_msg[:300])
     except subprocess.TimeoutExpired:
         return _failed_results(
             test_cases, f"Time Limit Exceeded (>{int(timeout * 1000)}ms)"
@@ -1087,50 +1231,75 @@ def _run_c_tests(
 
         if ret_kind == "int":
             call_block = f"int __hl_value = {call_expr};"
-            emit_block = 'printf("%d", __hl_value);'
+            emit_block = 'fprintf(__hl_rf, "%d", __hl_value);'
         elif ret_kind == "bool":
             call_block = f"bool __hl_value = {call_expr};"
-            emit_block = 'printf("%s", __hl_value ? "true" : "false");'
+            emit_block = 'fprintf(__hl_rf, "%s", __hl_value ? "true" : "false");'
         elif ret_kind == "str":
             call_block = f"char* __hl_value = {call_expr};"
             emit_block = (
-                'if (__hl_value == NULL) { printf("null"); '
+                'if (__hl_value == NULL) { fputs("null", __hl_rf); '
                 '__hl_error = "returned NULL for a string result"; } '
-                'else { __hl_print_json_string(__hl_value); }'
+                'else { __hl_print_json_string(__hl_rf, __hl_value); }'
             )
         elif ret_kind == "int_list":
             call_block = f"int* __hl_value = {call_expr};"
             emit_block = (
-                'if (__hl_value == NULL && __hl_returnSize > 0) { printf("null"); '
+                'if (__hl_value == NULL && __hl_returnSize > 0) { fputs("null", __hl_rf); '
                 '__hl_error = "returned NULL with a non-zero returnSize"; } '
-                'else { __hl_print_int_array(__hl_value, __hl_returnSize); }'
+                'else { __hl_print_int_array(__hl_rf, __hl_value, __hl_returnSize); }'
             )
         else:
             call_block = f"char** __hl_value = {call_expr};"
             emit_block = (
-                'if (__hl_value == NULL && __hl_returnSize > 0) { printf("null"); '
+                'if (__hl_value == NULL && __hl_returnSize > 0) { fputs("null", __hl_rf); '
                 '__hl_error = "returned NULL with a non-zero returnSize"; } '
-                'else { __hl_print_str_array(__hl_value, __hl_returnSize); }'
+                'else { __hl_print_str_array(__hl_rf, __hl_value, __hl_returnSize); }'
             )
 
         block = f"""
-        {{
+        case {index}: {{
             {decl_block}
             {return_size_decl}
             const char* __hl_error = NULL;
             clock_t __hl_t0 = clock();
             {call_block}
             double __hl_ms = 1000.0 * (double)(clock() - __hl_t0) / (double)CLOCKS_PER_SEC;
-            if (__hl_first) __hl_first = 0; else printf(", ");
-            printf("{{\\"id\\": {tc_id}, \\"actual\\": ");
+            FILE* __hl_rf = fopen(__hl_result_path, "w");
+            if (!__hl_rf) return 2;
+            fprintf(__hl_rf, "{{\\"id\\": {tc_id}, \\"actual\\": ");
             {emit_block}
-            printf(", \\"execution_time_ms\\": %.3f, \\"error\\": ", __hl_ms);
-            if (__hl_error == NULL) printf("null"); else __hl_print_json_string(__hl_error);
-            printf("}}");
+            fprintf(__hl_rf, ", \\"execution_time_ms\\": %.3f, \\"error\\": ", __hl_ms);
+            if (__hl_error == NULL) fputs("null", __hl_rf); else __hl_print_json_string(__hl_rf, __hl_error);
+            fputs("}}", __hl_rf);
+            fclose(__hl_rf);
+            break;
         }}"""
         case_blocks.append(block)
 
     cases_code = "\n".join(case_blocks)
+
+    c_param_map = {
+        "int": ["int"],
+        "bool": ["bool"],
+        "str": ["char*"],
+        "int_list": ["int*", "int"],
+        "str_list": ["char**", "int"],
+    }
+    proto_params: list[str] = []
+    for k in param_kinds:
+        proto_params.extend(c_param_map[k])
+    if ret_kind in {"int_list", "str_list"}:
+        proto_params.append("int*")
+    proto_sig = ", ".join(proto_params) if proto_params else "void"
+    c_ret_map = {
+        "int": "int",
+        "bool": "bool",
+        "str": "char*",
+        "int_list": "int*",
+        "str_list": "char**",
+    }
+    forward_decl = f"{c_ret_map[ret_kind]} {call_name}({proto_sig});"
 
     harness_code = f"""#include <stdio.h>
 #include <stdlib.h>
@@ -1142,90 +1311,137 @@ def _run_c_tests(
 #include <limits.h>
 #include <stdint.h>
 
-/* Candidate solution */
-#include "solution.c"
+{forward_decl}
 
-static int __hl_first = 1;
-
-static void __hl_print_json_string(const char* value) {{
+static void __hl_print_json_string(FILE* out, const char* value) {{
     const unsigned char* cursor = (const unsigned char*)(value ? value : "");
-    putchar('"');
+    fputc('"', out);
     while (*cursor) {{
         unsigned char c = *cursor++;
         switch (c) {{
-            case '"': fputs("\\\\\\"", stdout); break;
-            case '\\\\': fputs("\\\\\\\\", stdout); break;
-            case '\\n': fputs("\\\\n", stdout); break;
-            case '\\r': fputs("\\\\r", stdout); break;
-            case '\\t': fputs("\\\\t", stdout); break;
-            case '\\b': fputs("\\\\b", stdout); break;
-            case '\\f': fputs("\\\\f", stdout); break;
+            case '"': fputs("\\\\\\"", out); break;
+            case '\\\\': fputs("\\\\\\\\", out); break;
+            case '\\n': fputs("\\\\n", out); break;
+            case '\\r': fputs("\\\\r", out); break;
+            case '\\t': fputs("\\\\t", out); break;
+            case '\\b': fputs("\\\\b", out); break;
+            case '\\f': fputs("\\\\f", out); break;
             default:
-                if (c < 0x20) printf("\\\\u%04x", c);
-                else putchar(c);
+                if (c < 0x20) fprintf(out, "\\\\u%04x", c);
+                else fputc(c, out);
         }}
     }}
-    putchar('"');
+    fputc('"', out);
 }}
 
-static void __hl_print_int_array(const int* values, int size) {{
-    printf("[");
+static void __hl_print_int_array(FILE* out, const int* values, int size) {{
+    fputc('[', out);
     for (int i = 0; i < size; ++i) {{
-        if (i > 0) printf(", ");
-        printf("%d", values[i]);
+        if (i > 0) fputs(", ", out);
+        fprintf(out, "%d", values[i]);
     }}
-    printf("]");
+    fputc(']', out);
 }}
 
-static void __hl_print_str_array(char** values, int size) {{
-    printf("[");
+static void __hl_print_str_array(FILE* out, char** values, int size) {{
+    fputc('[', out);
     for (int i = 0; i < size; ++i) {{
-        if (i > 0) printf(", ");
-        if (values[i] == NULL) printf("null");
-        else __hl_print_json_string(values[i]);
+        if (i > 0) fputs(", ", out);
+        if (values[i] == NULL) fputs("null", out);
+        else __hl_print_json_string(out, values[i]);
     }}
-    printf("]");
+    fputc(']', out);
 }}
 
-int main(void) {{
-    printf("[");
+int main(int argc, char** argv) {{
+    if (argc < 2) return 2;
+    char __hl_result_path[512];
+    if (!fgets(__hl_result_path, sizeof(__hl_result_path), stdin)) return 2;
+    size_t __hl_rlen = strlen(__hl_result_path);
+    while (__hl_rlen > 0 && (__hl_result_path[__hl_rlen - 1] == '\\n' || __hl_result_path[__hl_rlen - 1] == '\\r')) {{
+        __hl_result_path[--__hl_rlen] = '\\0';
+    }}
+    if (__hl_rlen == 0) return 2;
+    fclose(stdin);
+    int __hl_case_idx = atoi(argv[1]);
+    switch (__hl_case_idx) {{
 {cases_code}
-    printf("]\\n");
+        default: return 2;
+    }}
     return 0;
 }}
 """
     temp_dir = tempfile.mkdtemp()
     try:
         solution_path = os.path.join(temp_dir, "solution.c")
+        solution_obj = os.path.join(temp_dir, "solution.o")
         harness_path = os.path.join(temp_dir, "harness.c")
+        harness_obj = os.path.join(temp_dir, "harness.o")
         exe_path = os.path.join(temp_dir, "harness.exe" if os.name == "nt" else "harness")
         with open(solution_path, "w", encoding="utf-8") as f:
             f.write(user_code or "")
         with open(harness_path, "w", encoding="utf-8") as f:
             f.write(harness_code)
 
-        comp_proc = subprocess.run(
-            [compiler, "-std=c11", "-O2", harness_path, "-o", exe_path],
+        c_budget = _compile_timeout(timeout)
+        sol_comp = subprocess.run(
+            [
+                compiler,
+                "-std=c11",
+                "-O2",
+                "-include", "stdio.h",
+                "-include", "stdlib.h",
+                "-include", "string.h",
+                "-include", "stdbool.h",
+                "-include", "stddef.h",
+                "-include", "limits.h",
+                "-include", "stdint.h",
+                "-include", "math.h",
+                "-include", "ctype.h",
+                "-c",
+                solution_path,
+                "-o",
+                solution_obj,
+            ],
             cwd=temp_dir,
             capture_output=True,
             text=True,
-            timeout=max(30.0, timeout * 3),
+            timeout=c_budget,
         )
-        if comp_proc.returncode != 0:
-            err_msg = comp_proc.stderr.strip() or "C compilation error"
+        if sol_comp.returncode != 0:
+            err_msg = sol_comp.stderr.strip() or "C compilation error"
             return _failed_results(test_cases, err_msg[:300])
 
-        run_rc, stdout, stderr = _run_process(
-            [exe_path],
+        har_comp = subprocess.run(
+            [compiler, "-std=c11", "-O2", "-c", harness_path, "-o", harness_obj],
             cwd=temp_dir,
-            timeout=timeout,
+            capture_output=True,
+            text=True,
+            timeout=c_budget,
         )
-        if run_rc == 0:
-            lines = stdout.strip().splitlines()
-            if lines:
-                return json.loads(lines[-1])
-        err_msg = stderr.strip() or "C runtime execution error"
-        return _failed_results(test_cases, err_msg[:300])
+        if har_comp.returncode != 0:
+            err_msg = har_comp.stderr.strip() or "C harness compilation error"
+            return _failed_results(test_cases, err_msg[:300])
+
+        link_proc = subprocess.run(
+            [compiler, harness_obj, solution_obj, "-o", exe_path, "-lm"],
+            cwd=temp_dir,
+            capture_output=True,
+            text=True,
+            timeout=c_budget,
+        )
+        if link_proc.returncode != 0:
+            err_msg = link_proc.stderr.strip() or "C link error"
+            return _failed_results(test_cases, err_msg[:300])
+
+        safe_cases = _test_payload(test_cases)
+        return _run_single_case_processes(
+            safe_cases,
+            lambda idx, _tc, result_path: ([exe_path, str(idx)], f"{result_path}\n"),
+            temp_dir,
+            timeout,
+            "C",
+        )
     except subprocess.TimeoutExpired:
         return _failed_results(
             test_cases, f"Time Limit Exceeded (>{int(timeout * 1000)}ms)"
@@ -1293,7 +1509,7 @@ def _run_java_tests(
         args_str = ", ".join(args_exprs)
 
         block = r"""
-        {
+        case __CASE_IDX__: {
             long __hl_start = System.nanoTime();
             String __hl_actual = "null";
             String __hl_error = "null";
@@ -1305,10 +1521,15 @@ def _run_java_tests(
                 __hl_error = quote("Error: " + __hl_cause);
             }
             long __hl_ms = (System.nanoTime() - __hl_start) / 1000000L;
-            results.add("{\"id\": __TC_ID__, \"actual\": " + __hl_actual + ", \"execution_time_ms\": " + __hl_ms + ", \"error\": " + __hl_error + "}");
+            String __hl_json = "{\"id\": __TC_ID__, \"actual\": " + __hl_actual + ", \"execution_time_ms\": " + __hl_ms + ", \"error\": " + __hl_error + "}";
+            try (java.io.Writer __hl_w = new java.io.OutputStreamWriter(new java.io.FileOutputStream(__hl_resultPath), java.nio.charset.StandardCharsets.UTF_8)) {
+                __hl_w.write(__hl_json);
+            }
+            break;
         }"""
         block = (
-            block.replace("__CALL_NAME__", call_name)
+            block.replace("__CASE_IDX__", str(index))
+            .replace("__CALL_NAME__", call_name)
             .replace("__ARGS__", args_str)
             .replace("__TC_ID__", str(tc_id))
         )
@@ -1318,9 +1539,7 @@ def _run_java_tests(
 
     harness_code = r"""import java.util.*;
 
-__USER_CODE__
-
-public class Harness {
+public class __HLHarness {
     static String quote(String value) {
         if (value == null) return "null";
         StringBuilder sb = new StringBuilder("\"");
@@ -1373,57 +1592,66 @@ public class Harness {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length < 1) System.exit(2);
+        java.io.BufferedReader __hl_br = new java.io.BufferedReader(
+            new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8)
+        );
+        String __hl_resultPath = __hl_br.readLine();
+        System.setIn(new java.io.ByteArrayInputStream(new byte[0]));
+        if (__hl_resultPath == null || __hl_resultPath.trim().isEmpty()) System.exit(2);
+        __hl_resultPath = __hl_resultPath.trim();
+        int __hl_caseIdx = Integer.parseInt(args[0]);
         Solution sol = new Solution();
-        List<String> results = new ArrayList<>();
+        switch (__hl_caseIdx) {
 __CASES__
-        System.out.println("[" + String.join(", ", results) + "]");
+            default: System.exit(2);
+        }
     }
 }
 """
-    harness_code = harness_code.replace("__CASES__", cases_code).replace(
-        "__USER_CODE__", clean_code
-    )
+    harness_code = harness_code.replace("__CASES__", cases_code)
 
     temp_dir = tempfile.mkdtemp()
     try:
-        harness_path = os.path.join(temp_dir, "Harness.java")
+        solution_path = os.path.join(temp_dir, "Solution.java")
+        harness_path = os.path.join(temp_dir, "__HLHarness.java")
+        with open(solution_path, "w", encoding="utf-8") as f:
+            f.write(clean_code)
         with open(harness_path, "w", encoding="utf-8") as f:
             f.write(harness_code)
 
         comp_proc = subprocess.run(
-            [JAVAC_PATH, "-encoding", "UTF-8", harness_path],
+            [JAVAC_PATH, "-encoding", "UTF-8", solution_path, harness_path],
             cwd=temp_dir,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(30.0, timeout * 3),
+            timeout=_compile_timeout(timeout),
         )
         if comp_proc.returncode != 0:
             err_msg = comp_proc.stderr.strip() or "Java compilation error"
             return _failed_results(test_cases, err_msg[:300])
 
-        run_rc, stdout, stderr = _run_process(
-            [
-                JAVA_PATH,
-                "-Dfile.encoding=UTF-8",
-                "-Dstdout.encoding=UTF-8",
-                "-Dstderr.encoding=UTF-8",
-                "-Dsun.stdout.encoding=UTF-8",
-                "-Dsun.stderr.encoding=UTF-8",
-                "-cp",
-                temp_dir,
-                "Harness",
-            ],
-            cwd=temp_dir,
-            timeout=timeout,
+        safe_cases = _test_payload(test_cases)
+        java_base_cmd = [
+            JAVA_PATH,
+            "-Dfile.encoding=UTF-8",
+            "-Dstdout.encoding=UTF-8",
+            "-Dstderr.encoding=UTF-8",
+            "-Dsun.stdout.encoding=UTF-8",
+            "-Dsun.stderr.encoding=UTF-8",
+            "-cp",
+            temp_dir,
+            "__HLHarness",
+        ]
+        return _run_single_case_processes(
+            safe_cases,
+            lambda idx, _tc, result_path: (java_base_cmd + [str(idx)], f"{result_path}\n"),
+            temp_dir,
+            timeout,
+            "Java",
         )
-        if run_rc == 0:
-            lines = stdout.strip().splitlines()
-            if lines:
-                return json.loads(lines[-1])
-        err_msg = stderr.strip() or "Java runtime execution error"
-        return _failed_results(test_cases, err_msg[:300])
     except subprocess.TimeoutExpired:
         return _failed_results(
             test_cases, f"Time Limit Exceeded (>{int(timeout * 1000)}ms)"
@@ -1689,16 +1917,25 @@ def execute_code_submission_local(
             f"{lang or 'unknown'} execution is not available.",
         )
 
-    results = _finalize_results(results, test_cases, order_matters)
-    passed_count = sum(1 for r in results if r.get("passed"))
-    total_count = len(test_cases)
+    has_expected = any(
+        isinstance(tc, dict) and ("expected" in tc or "expected_output" in tc)
+        for tc in test_cases
+    )
+    if has_expected:
+        results = _finalize_results(results, test_cases, order_matters)
+        passed_count = sum(1 for r in results if r.get("passed"))
+        total_count = len(test_cases)
+        return {
+            "language": lang,
+            "passed_count": passed_count,
+            "tests_passed": passed_count,
+            "total_count": total_count,
+            "total_tests": total_count,
+            "all_passed": passed_count == total_count and total_count > 0,
+            "results": results,
+        }
 
     return {
         "language": lang,
-        "passed_count": passed_count,
-        "tests_passed": passed_count,
-        "total_count": total_count,
-        "total_tests": total_count,
-        "all_passed": passed_count == total_count and total_count > 0,
         "results": results,
     }

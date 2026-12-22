@@ -169,12 +169,25 @@ function isPendingPracticeAnswer(answer) {
     return isDurableAudioPath(answer.audio_storage_path);
 }
 
+function isSavedNoSpeechScoredAnswer(answer) {
+    if (!answer || typeof answer !== 'object') return false;
+    if (answer.is_practice === true) return false;
+    if (String(answer.question_category || '').toLowerCase() === 'practice') {
+        return false;
+    }
+    const status = String(answer.evaluation_status || '').trim().toLowerCase();
+    const reason = String(answer.reason_code || '').trim().toLowerCase();
+    if (status !== 'no_speech' && reason !== 'no_speech') return false;
+    return isDurableAudioPath(answer.audio_storage_path);
+}
+
 export function isAnsweredAnswer(answer) {
     return (
         isFinalAnswer(answer) ||
         isManualReviewAnswer(answer) ||
         isProcessingAnswer(answer) ||
-        isPendingPracticeAnswer(answer)
+        isPendingPracticeAnswer(answer) ||
+        isSavedNoSpeechScoredAnswer(answer)
     );
 }
 
@@ -405,6 +418,7 @@ export async function loadRound3Interview({
         completed: false,
         application,
         attemptId: attempt.id,
+        reconductedAt: round3?.details?.reconducted_at || null,
         questions,
         answers: rawAnswers,
         answeredQuestionIds: rawAnswers
@@ -412,4 +426,57 @@ export async function loadRound3Interview({
             .map((answer) => String(answer.question_id)),
         currentIndex: findFirstUnansweredIndex(questions, rawAnswers),
     };
+}
+
+function parseFiniteRoundedScore(raw) {
+    if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
+        return null;
+    }
+    const num = Number(raw);
+    return Number.isFinite(num) ? Math.round(num) : null;
+}
+
+/**
+ * Formats per-answer Round 3 dimensions without fabricating defaults (R3-09).
+ */
+export function formatRound3AnswerScores(scores) {
+    const src = scores && typeof scores === 'object' ? scores : {};
+    const overall = parseFiniteRoundedScore(src.overall);
+    const relevance = parseFiniteRoundedScore(src.relevance);
+    const clarity = parseFiniteRoundedScore(src.clarity);
+    const behavioral = parseFiniteRoundedScore(src.behavioral);
+    return {
+        overall,
+        relevance,
+        clarity,
+        behavioral,
+        overallLabel: overall !== null ? `AI Score: ${overall}/100` : 'Pending',
+    };
+}
+
+/**
+ * Formats Round 3 overall score without masking missing scores as 0% (R3-09).
+ */
+export function formatRound3OverallScore(score) {
+    if (score === null || score === undefined || score === '' || typeof score === 'boolean') {
+        return 'Pending';
+    }
+    const num = Number(score);
+    return Number.isFinite(num) ? `${num}%` : 'Pending';
+}
+
+/**
+ * Keeps MediaRecorder pause/resume synchronized with mic-warning / device-loss pauses (R3-06).
+ */
+export function syncMediaRecorderPause(recorder, shouldPause) {
+    if (!recorder || typeof recorder !== 'object') return;
+    try {
+        if (shouldPause && recorder.state === 'recording' && typeof recorder.pause === 'function') {
+            recorder.pause();
+        } else if (!shouldPause && recorder.state === 'paused' && typeof recorder.resume === 'function') {
+            recorder.resume();
+        }
+    } catch {
+        // Ignore browser-specific pause/resume errors on inactive recorders.
+    }
 }

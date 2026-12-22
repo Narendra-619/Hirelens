@@ -1,5 +1,6 @@
 """Router for Round 3 AI-evaluated HR Interview and Proctoring."""
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -47,6 +48,7 @@ from backend.scoring_config import (
     is_round3_score_near_threshold,
     normalize_round3_status,
     round3_answers_have_unscored,
+    round3_has_injection_attempt,
 )
 from backend.services.applications import invalidate_application_list_cache
 from backend.services.risk_scorer import calculate_proctoring_risk
@@ -574,8 +576,13 @@ def select_round3_questions(
 # Simple in-memory rate limiter: attempt_id -> list of unix timestamps
 _RATE_LIMIT_STORE: Dict[str, List[float]] = {}
 _ANSWER_RATE_LIMIT_STORE: Dict[str, List[float]] = {}
+_CALIBRATION_RATE_LIMIT_STORE: Dict[str, List[float]] = {}
+_SNAPSHOT_RATE_LIMIT_STORE: Dict[str, List[float]] = {}
+_RATE_LIMIT_LOCK = threading.Lock()
 MAX_BATCHES_PER_MINUTE = 60  # At most 1 batch/sec on average
 MAX_ANSWER_UPLOADS_PER_MINUTE = 15  # Allows 6 questions + retries; blocks quota abuse
+MAX_CALIBRATION_UPLOADS_PER_MINUTE = 12
+MAX_SNAPSHOT_UPLOADS_PER_MINUTE = 40
 MAX_STORED_PROCTOR_EVENTS = 500
 MAX_RATE_LIMIT_KEYS = 5000
 # Same idea for the optional proctoring table; a missing table otherwise costs
@@ -732,6 +739,80 @@ def _attempt_lookup_unavailable(exc: _AttemptLookupUnavailable) -> HTTPException
     )
 
 
+def _snapshot_prefixes_for_attempt(
+    real_attempt_id: str,
+    requested_attempt_id: str,
+    application_id: Optional[str],
+    *,
+    is_technical_attempt: bool = False,
+    round3_started: bool = True,
+) -> List[str]:
+    """Builds hr-snapshots storage prefixes isolated to a single attempt.
+
+    When a dedicated ``hr_attempts`` UUID exists (``real_attempt_id != application_id``),
+    the legacy ``{application_id}/snapshots`` prefix is NOT scanned so prior
+    reconducted/legacy evidence never leaks into the active attempt's report.
+    """
+    if not round3_started:
+        return []
+    prefixes = [f"{real_attempt_id}/snapshots"]
+    if is_technical_attempt:
+        return prefixes
+    if requested_attempt_id and requested_attempt_id != real_attempt_id and requested_attempt_id != application_id:
+        prefixes.append(f"{requested_attempt_id}/snapshots")
+    elif not real_attempt_id and application_id:
+        prefixes.append(f"{application_id}/snapshots")
+    return list(dict.fromkeys(prefixes))
+
+
+def _snapshot_file_at_or_after(file_meta: Any, cutoff_iso: Optional[str]) -> bool:
+    if not cutoff_iso or not isinstance(file_meta, dict):
+        return True
+    cutoff_dt = _parse_iso_utc(cutoff_iso)
+    if cutoff_dt is None:
+        return True
+    file_dt = _parse_iso_utc(file_meta.get("created_at") or file_meta.get("updated_at"))
+    if file_dt is None:
+        return True
+    return file_dt >= cutoff_dt
+
+
+def _cap_stored_proctor_events(
+    stored: List[Dict[str, Any]],
+    max_total: int = MAX_STORED_PROCTOR_EVENTS,
+) -> List[Dict[str, Any]]:
+    """Caps stored fallback proctor events without ever evicting violations.
+
+    Routine ``interval`` heartbeats are dropped oldest-first once total length
+    exceeds ``max_total``. Non-interval events (violations, direct evidence,
+    system notices, or medium+ severity signals) are always preserved.
+    """
+    if len(stored) <= max_total:
+        return list(stored)
+
+    non_interval_indices: set[int] = set()
+    interval_indices: List[int] = []
+    for idx, ev in enumerate(stored):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "violation").strip().lower()
+        sev = str(ev.get("severity") or "").strip().upper()
+        if kind != "interval" or sev in {"MEDIUM", "HIGH", "CRITICAL"}:
+            non_interval_indices.add(idx)
+        else:
+            interval_indices.append(idx)
+
+    interval_budget = max(0, max_total - len(non_interval_indices))
+    kept_intervals = (
+        set(interval_indices[-interval_budget:]) if interval_budget > 0 else set()
+    )
+    return [
+        ev
+        for idx, ev in enumerate(stored)
+        if idx in non_interval_indices or idx in kept_intervals
+    ]
+
+
 def _store_proctor_events_in_round(
     application_id: str,
     rows: List[Dict[str, Any]],
@@ -772,7 +853,9 @@ def _store_proctor_events_in_round(
     # Tag the round so a legacy/unattended Round 3 report can tell these
     # events apart from its own telemetry.
     stored.extend({**row, "round_number": round_number} for row in rows)
-    details["proctoring_events"] = stored[-MAX_STORED_PROCTOR_EVENTS:]
+    details["proctoring_events"] = _cap_stored_proctor_events(
+        stored, MAX_STORED_PROCTOR_EVENTS
+    )
 
     try:
         supabase.table("application_rounds").update({"details": details}).eq(
@@ -833,13 +916,24 @@ def _load_proctor_events(
 
     embedded = details.get("proctoring_events")
     if isinstance(embedded, list) and embedded:
-        # Rows written before the round tag existed have no marker and are
-        # kept; tagged rows from the other round are ignored.
-        return [
-            ev
-            for ev in embedded
-            if isinstance(ev, dict) and ev.get("round_number") in (None, round_number)
-        ]
+        reconducted_dt = _parse_iso_utc(details.get("reconducted_at"))
+        dedicated_attempt = bool(attempt_id and application_id and attempt_id != application_id)
+        kept = []
+        for ev in embedded:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("round_number") not in (None, round_number):
+                continue
+            if round_number == 3 and dedicated_attempt:
+                ev_att = str(ev.get("attempt_id") or "").strip()
+                if ev_att and ev_att != attempt_id:
+                    continue
+            if round_number == 3 and not dedicated_attempt and reconducted_dt is not None:
+                ev_dt = _parse_iso_utc(ev.get("timestamp") or ev.get("created_at"))
+                if ev_dt is not None and ev_dt < reconducted_dt:
+                    continue
+            kept.append(ev)
+        return kept
     proc = details.get("proctoring") or {}
     legacy = proc.get("events") or proc.get("webcam_events") or []
     return legacy if isinstance(legacy, list) else []
@@ -864,13 +958,18 @@ def _prune_rate_limit_buckets(store: Dict[str, List[float]], now: float) -> None
 
 
 def _prune_rate_limit_store(now: float) -> None:
-    """Drops idle buckets so the limiter cannot grow one entry per attempt."""
+    """Drops idle buckets so the limiter cannot grow one entry per attempt.
+
+    Must only be called while holding ``_RATE_LIMIT_LOCK``.
+    """
     global _RATE_LIMIT_LAST_SWEEP
     if now - _RATE_LIMIT_LAST_SWEEP < RATE_LIMIT_WINDOW_SECONDS:
         return
     _RATE_LIMIT_LAST_SWEEP = now
     _prune_rate_limit_buckets(_RATE_LIMIT_STORE, now)
     _prune_rate_limit_buckets(_ANSWER_RATE_LIMIT_STORE, now)
+    _prune_rate_limit_buckets(_CALIBRATION_RATE_LIMIT_STORE, now)
+    _prune_rate_limit_buckets(_SNAPSHOT_RATE_LIMIT_STORE, now)
 
 
 def _check_sliding_rate_limit(
@@ -881,23 +980,26 @@ def _check_sliding_rate_limit(
     detail: str,
 ) -> None:
     now = time.time()
-    _prune_rate_limit_store(now)
-    history = store.get(attempt_id, [])
-    # Keep only timestamps within the last 60 seconds
-    valid_history = [t for t in history if now - t < 60.0]
-    if len(valid_history) >= limit:
+    with _RATE_LIMIT_LOCK:
+        _prune_rate_limit_store(now)
+        history = store.get(attempt_id, [])
+        # Keep only timestamps within the last 60 seconds
+        valid_history = [t for t in history if now - t < 60.0]
+        if len(valid_history) >= limit:
+            store[attempt_id] = valid_history
+            logger.warning(json.dumps({
+                "event": event_name,
+                "attempt_id": attempt_id,
+                "requests_in_window": len(valid_history),
+            }))
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - valid_history[0])) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=detail,
+                headers={"Retry-After": str(retry_after)},
+            )
+        valid_history.append(now)
         store[attempt_id] = valid_history
-        logger.warning(json.dumps({
-            "event": event_name,
-            "attempt_id": attempt_id,
-            "requests_in_window": len(valid_history),
-        }))
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=detail,
-        )
-    valid_history.append(now)
-    store[attempt_id] = valid_history
 
 
 def _check_rate_limit(attempt_id: str) -> None:
@@ -917,6 +1019,26 @@ def _check_answer_rate_limit(attempt_id: str) -> None:
         MAX_ANSWER_UPLOADS_PER_MINUTE,
         "answer_upload_rate_limited",
         "Too many answer uploads in a short period. Please wait a moment and try again.",
+    )
+
+
+def _check_calibration_rate_limit(user_key: str) -> None:
+    _check_sliding_rate_limit(
+        _CALIBRATION_RATE_LIMIT_STORE,
+        user_key,
+        MAX_CALIBRATION_UPLOADS_PER_MINUTE,
+        "calibration_rate_limited",
+        "Too many microphone calibration requests. Please wait a moment and try again.",
+    )
+
+
+def _check_snapshot_rate_limit(key: str) -> None:
+    _check_sliding_rate_limit(
+        _SNAPSHOT_RATE_LIMIT_STORE,
+        key,
+        MAX_SNAPSHOT_UPLOADS_PER_MINUTE,
+        "snapshot_rate_limited",
+        "Too many snapshot uploads in a short period. Please wait a moment and try again.",
     )
 
 
@@ -1952,55 +2074,12 @@ def _count_matched_words(expected_sentence: str, transcript: str) -> int:
     return sum(min(count, said_counts.get(word, 0)) for word, count in Counter(expected).items())
 
 
-@router.post("/verify-audio-calibration", response_model=AudioCalibrationVerificationResponse)
-async def verify_audio_calibration(
-    audio_file: UploadFile = File(...),
-    expected_sentence: str = Form("I am ready to begin my interview and my voice is clear and audible."),
-    user: Dict[str, Any] = Depends(get_current_user),
+def _verify_audio_calibration_sync(
+    audio_bytes: bytes,
+    content_type: str,
+    expected_sentence: str,
+    total_words: int,
 ) -> AudioCalibrationVerificationResponse:
-    """Verifies the candidate's microphone through the same speech engine that grades Round 3.
-
-    The clip is transcribed verbatim by the production STT path and matched
-    against the expected sentence in Python, so a candidate only enters the
-    interview when the engine that scores them can actually hear them.
-    """
-    expected_words = re.findall(r"[a-z0-9']+", str(expected_sentence or "").lower())
-    total_words = max(1, len(expected_words))
-
-    # Bounded read: never buffer an arbitrarily large request body in memory
-    # just to reject it afterwards.
-    audio_bytes = await audio_file.read(MAX_CALIBRATION_AUDIO_BYTES + 1)
-    content_type = str(audio_file.content_type or "audio/webm")
-
-    if len(audio_bytes) > MAX_CALIBRATION_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Microphone sample exceeds the 10MB limit.")
-    if not content_type.lower().startswith("audio/"):
-        raise HTTPException(status_code=415, detail="Microphone sample must be an audio file.")
-
-    if not audio_bytes or len(audio_bytes) < 1200:
-        return AudioCalibrationVerificationResponse(
-            is_clear=False,
-            volume_level="silent",
-            transcript="",
-            clarity_score=0,
-            words_matched_count=0,
-            total_expected_words=total_words,
-            message="Microphone audio sample was empty or too short. Please speak the sentence clearly and try again.",
-        )
-
-    # Basic byte entropy check before spending an STT call on a dead stream.
-    non_zero = sum(1 for b in audio_bytes if b != 0)
-    if non_zero < 400:
-        return AudioCalibrationVerificationResponse(
-            is_clear=False,
-            volume_level="silent",
-            transcript="",
-            clarity_score=0,
-            words_matched_count=0,
-            total_expected_words=total_words,
-            message="No audio signal detected from your microphone. Please check your mic connection and unmute.",
-        )
-
     stt_timeout, stt_attempts = _round3_stt_budget()
     stt = transcribe_spoken_audio(
         audio_bytes,
@@ -2057,6 +2136,67 @@ async def verify_audio_calibration(
         words_matched_count=matched,
         total_expected_words=total_words,
         message=message,
+    )
+
+
+@router.post("/verify-audio-calibration", response_model=AudioCalibrationVerificationResponse)
+async def verify_audio_calibration(
+    audio_file: UploadFile = File(...),
+    expected_sentence: str = Form("I am ready to begin my interview and my voice is clear and audible."),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> AudioCalibrationVerificationResponse:
+    """Verifies the candidate's microphone through the same speech engine that grades Round 3.
+
+    The clip is transcribed verbatim by the production STT path and matched
+    against the expected sentence in Python, so a candidate only enters the
+    interview when the engine that scores them can actually hear them.
+    """
+    user_key = str(user.get("user_id") or user.get("id") or "anonymous")
+    _check_calibration_rate_limit(user_key)
+
+    expected_words = re.findall(r"[a-z0-9']+", str(expected_sentence or "").lower())
+    total_words = max(1, len(expected_words))
+
+    # Bounded read: never buffer an arbitrarily large request body in memory
+    # just to reject it afterwards.
+    audio_bytes = await audio_file.read(MAX_CALIBRATION_AUDIO_BYTES + 1)
+    content_type = str(audio_file.content_type or "audio/webm")
+
+    if len(audio_bytes) > MAX_CALIBRATION_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Microphone sample exceeds the 10MB limit.")
+    if not content_type.lower().startswith("audio/"):
+        raise HTTPException(status_code=415, detail="Microphone sample must be an audio file.")
+
+    if not audio_bytes or len(audio_bytes) < 1200:
+        return AudioCalibrationVerificationResponse(
+            is_clear=False,
+            volume_level="silent",
+            transcript="",
+            clarity_score=0,
+            words_matched_count=0,
+            total_expected_words=total_words,
+            message="Microphone audio sample was empty or too short. Please speak the sentence clearly and try again.",
+        )
+
+    # Basic byte entropy check before spending an STT call on a dead stream.
+    non_zero = sum(1 for b in audio_bytes if b != 0)
+    if non_zero < 400:
+        return AudioCalibrationVerificationResponse(
+            is_clear=False,
+            volume_level="silent",
+            transcript="",
+            clarity_score=0,
+            words_matched_count=0,
+            total_expected_words=total_words,
+            message="No audio signal detected from your microphone. Please check your mic connection and unmute.",
+        )
+
+    return await asyncio.to_thread(
+        _verify_audio_calibration_sync,
+        audio_bytes,
+        content_type,
+        expected_sentence,
+        total_words,
     )
 
 
@@ -2299,8 +2439,11 @@ def ingest_proctoring_events(
             "snapshot_storage_path": item.snapshot_path,
         })
 
+    app_id = str(attempt.get("application_id") or attempt_id)
+    is_tech_attempt = str(attempt.get("id") or attempt_id).startswith("tech_")
+
     persisted = False
-    if rows_to_insert:
+    if rows_to_insert and not is_tech_attempt:
         try:
             supabase.table("proctor_events").insert(rows_to_insert).execute()
             persisted = True
@@ -2308,10 +2451,9 @@ def ingest_proctoring_events(
             logger.warning("Could not persist to proctor_events table: %s", exc)
 
     if rows_to_insert and not persisted:
-        app_id = str(attempt.get("application_id") or attempt_id)
         # Round 2 technical attempts are addressed as `tech_<application_id>`;
         # their telemetry belongs in the Round 2 row, never in Round 3's.
-        event_round = 2 if str(attempt.get("id") or attempt_id).startswith("tech_") else 3
+        event_round = 2 if is_tech_attempt else 3
         if _store_proctor_events_in_round(app_id, rows_to_insert, round_number=event_round):
             logger.info(
                 "Stored %d proctor event(s) in Round %s details for %s",
@@ -2342,13 +2484,12 @@ def ingest_proctoring_events(
     }
 
 
-@router.post("/attempts/{attempt_id}/snapshot-url")
-async def get_snapshot_upload_url(
+def _get_snapshot_upload_url_sync(
     attempt_id: str,
-    event_type: str = "violation",
-    user: Dict[str, Any] = Depends(get_current_user),
+    event_type: str,
+    user: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Generates a secure upload location for a proctoring evidence frame."""
+    _check_snapshot_rate_limit(f"{attempt_id}:{user.get('user_id') or user.get('id') or ''}")
     try:
         try:
             attempt = _require_attempt_access(
@@ -2374,14 +2515,25 @@ async def get_snapshot_upload_url(
     }
 
 
-@router.post("/attempts/{attempt_id}/snapshots")
-async def direct_upload_snapshot(
+@router.post("/attempts/{attempt_id}/snapshot-url")
+async def get_snapshot_upload_url(
     attempt_id: str,
-    file: UploadFile = File(...),
     event_type: str = "violation",
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Fallback endpoint: directly stores a webcam evidence snapshot if direct client upload is unavailable."""
+    """Generates a secure upload location for a proctoring evidence frame."""
+    return await asyncio.to_thread(
+        _get_snapshot_upload_url_sync, attempt_id, event_type, user
+    )
+
+
+def _direct_upload_snapshot_sync(
+    attempt_id: str,
+    content: bytes,
+    content_type: str,
+    event_type: str,
+    user: Dict[str, Any],
+) -> Dict[str, Any]:
     try:
         try:
             attempt = _require_attempt_access(
@@ -2396,20 +2548,13 @@ async def direct_upload_snapshot(
     if attempt.get("status") != "in_progress":
         raise HTTPException(status_code=409, detail="This interview attempt is no longer active.")
     real_attempt_id = str(attempt["id"])
-    content = await file.read(MAX_SNAPSHOT_BYTES + 1)
-    if not content:
-        raise HTTPException(status_code=400, detail="Snapshot file is empty.")
-    if len(content) > MAX_SNAPSHOT_BYTES:
-        raise HTTPException(status_code=413, detail="Snapshot file exceeds 5MB limit.")
-    if not str(file.content_type or "").lower().startswith("image/"):
-        raise HTTPException(status_code=415, detail="Snapshot must be an image file.")
 
     timestamp = int(time.time() * 1000)
     clean_event = "".join(c for c in event_type if c.isalnum() or c in ("_", "-"))
     storage_path = f"{real_attempt_id}/snapshots/{clean_event}_{timestamp}.jpg"
 
     try:
-        actual_path = upload_snapshot(storage_path, content, content_type=file.content_type or "image/jpeg")
+        actual_path = upload_snapshot(storage_path, content, content_type=content_type or "image/jpeg")
     except Exception as exc:
         _mark_proctoring_evidence_incomplete(
             real_attempt_id, f"snapshot upload failed: {type(exc).__name__}"
@@ -2422,7 +2567,7 @@ async def direct_upload_snapshot(
             "attempt_id": real_attempt_id,
             "media_type": "snapshot",
             "storage_path": actual_path,
-            "mime_type": file.content_type or "image/jpeg",
+            "mime_type": content_type or "image/jpeg",
             "size_bytes": len(content),
         }).execute()
     except Exception as exc:
@@ -2434,12 +2579,43 @@ async def direct_upload_snapshot(
     }
 
 
-@router.get("/attempts/{attempt_id}/proctoring")
-async def get_attempt_proctoring_report(
+@router.post("/attempts/{attempt_id}/snapshots")
+async def direct_upload_snapshot(
     attempt_id: str,
+    file: UploadFile = File(...),
+    event_type: str = "violation",
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Retrieves full proctoring audit log and recomputes the risk score server-side."""
+    """Fallback endpoint: directly stores a webcam evidence snapshot if direct client upload is unavailable."""
+    _check_snapshot_rate_limit(f"{attempt_id}:{user.get('user_id') or user.get('id') or ''}")
+    content = await file.read(MAX_SNAPSHOT_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="Snapshot file is empty.")
+    if len(content) > MAX_SNAPSHOT_BYTES:
+        raise HTTPException(status_code=413, detail="Snapshot file exceeds 5MB limit.")
+    content_type = str(file.content_type or "")
+    if not content_type.lower().startswith("image/"):
+        raise HTTPException(status_code=415, detail="Snapshot must be an image file.")
+    return await asyncio.to_thread(
+        _direct_upload_snapshot_sync,
+        attempt_id,
+        content,
+        content_type or "image/jpeg",
+        event_type,
+        user,
+    )
+
+
+def _get_attempt_proctoring_report_sync(
+    attempt_id: str,
+    user: Dict[str, Any],
+) -> Dict[str, Any]:
+    role = str((user or {}).get("role") or "").strip().lower()
+    if role not in {"recruiter", "admin"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a recruiter can view proctoring audit evidence.",
+        )
     attempt = _require_attempt_access(attempt_id, user, recruiter_ok=True)
     real_attempt_id = str(attempt["id"])
     supabase = get_supabase()
@@ -2521,25 +2697,22 @@ async def get_attempt_proctoring_report(
         except Exception:
             pass
 
-    # Retrieve all stored webcam snapshot files from storage bucket
+    # Retrieve all stored webcam snapshot files from storage bucket, strictly
+    # isolated by attempt id so reconducted evidence never leaks across runs.
     stored_snapshots = []
     snapshot_path_map = {}
-    search_prefixes = [f"{real_attempt_id}/snapshots"]
-    if attempt_id != real_attempt_id:
-        search_prefixes.append(f"{attempt_id}/snapshots")
-    # Round 3 attempts are sometimes stored under the parent application id
-    # (the application_rounds fallback when hr_attempts is unavailable), so
-    # look there too instead of returning an empty snapshot list.
-    # Round 3 fallback attempts live under the parent application id. Round 2
-    # snapshots are stored under `tech_<application_id>` and must not also
-    # pull the Round 3 frames (that leaked R3 evidence into the R2 audit).
-    if is_technical_attempt:
-        search_prefixes = [f"{real_attempt_id}/snapshots"]
-    elif target_app_id:
-        search_prefixes.append(f"{target_app_id}/snapshots")
-
-    if not round3_started:
-        search_prefixes = []
+    search_prefixes = _snapshot_prefixes_for_attempt(
+        real_attempt_id,
+        attempt_id,
+        target_app_id,
+        is_technical_attempt=is_technical_attempt,
+        round3_started=round3_started,
+    )
+    fallback_cutoff = (
+        round_details.get("reconducted_at")
+        if not is_technical_attempt and real_attempt_id == target_app_id
+        else None
+    )
 
     collected_files = []
     seen_paths = set()
@@ -2547,6 +2720,8 @@ async def get_attempt_proctoring_report(
         try:
             files = supabase.storage.from_("hr-snapshots").list(prefix, {"limit": 1000}) or []
             for f in files:
+                if fallback_cutoff and not _snapshot_file_at_or_after(f, fallback_cutoff):
+                    continue
                 name = f.get("name")
                 if not name or not name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                     continue
@@ -2748,6 +2923,15 @@ async def get_attempt_proctoring_report(
     return _strip_candidate_identity(report)
 
 
+@router.get("/attempts/{attempt_id}/proctoring")
+async def get_attempt_proctoring_report(
+    attempt_id: str,
+    user: Dict[str, Any] = Depends(require_recruiter),
+) -> Dict[str, Any]:
+    """Retrieves full proctoring audit log and recomputes the risk score server-side."""
+    return await asyncio.to_thread(_get_attempt_proctoring_report_sync, attempt_id, user)
+
+
 CATEGORY_RUBRICS: Dict[str, str] = {
     "intro": (
         "Level 1: Fails to introduce background, skills, or career identity; rambling or completely off-topic.\n"
@@ -2905,6 +3089,8 @@ def _process_hr_evaluation_output(
         try:
             val = float(raw_scores.get(key, 0.0))
         except (TypeError, ValueError):
+            val = 0.0
+        if not math.isfinite(val):
             val = 0.0
         scores[key] = round(max(0.0, min(100.0, val)), 1)
 
@@ -3149,7 +3335,9 @@ def _evaluate_answer_with_ai(
             "saved for recruiter review.",
             duration_sec=duration_sec,
         )
-    if len(audio_bytes) < 500 or duration_sec < ROUND3_MIN_DURATION_SEC:
+    if len(audio_bytes) < 500 or (
+        0.0 < duration_sec < ROUND3_MIN_DURATION_SEC and len(audio_bytes) < 4096
+    ):
         return _make_hr_unavailable(
             f"The audio recording was too short or silent to evaluate (duration: {duration_sec:.1f}s, min: {ROUND3_MIN_DURATION_SEC}s). "
             "The recording was saved for recruiter review.",
@@ -3196,6 +3384,17 @@ def _evaluate_answer_with_ai(
             duration_sec=effective_duration,
             status="unavailable",
             reason_code="stt_unavailable",
+        )
+    elif (
+        (measured_stt_dur := _optional_float(stt.get("duration_sec"))) is not None
+        and 0.0 < measured_stt_dur < ROUND3_MIN_DURATION_SEC
+    ):
+        result = _make_hr_unavailable(
+            f"The audio recording was too short or silent to evaluate (duration: {measured_stt_dur:.1f}s, min: {ROUND3_MIN_DURATION_SEC}s). "
+            "The recording was saved for recruiter review.",
+            duration_sec=measured_stt_dur,
+            status="unavailable",
+            reason_code="too_short",
         )
     elif not stt["audible"] or not stt["transcript"]:
         result = _make_hr_unavailable(
@@ -4043,11 +4242,23 @@ def _merge_answer_into_details(
 
 def _compute_running_score(
     answers_map: Dict[str, Any],
+    served_questions: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Optional[float], str]:
-    """Computes the running average and recommendation from full answers."""
+    """Computes the running average and recommendation from served answers."""
+    served_ids = (
+        {
+            str(q.get("id") or "").strip()
+            for q in served_questions
+            if isinstance(q, dict) and q.get("id")
+        }
+        if isinstance(served_questions, list) and served_questions
+        else None
+    )
     scored_vals = []
     has_unscored_required = False
-    for answer in answers_map.values():
+    for qid, answer in answers_map.items():
+        if served_ids is not None and str(qid).strip() not in served_ids:
+            continue
         if not isinstance(answer, dict) or answer.get("is_practice"):
             continue
         if str(answer.get("question_category") or "").lower() == "practice":
@@ -4108,7 +4319,9 @@ def _legacy_sync_answer_to_details(
         existing_details["answers"] = answers_map
         existing_details.setdefault("started_at", now_str)
 
-        avg_score, rec = _compute_running_score(answers_map)
+        avg_score, rec = _compute_running_score(
+            answers_map, served_questions=existing_details.get("served_questions")
+        )
         if avg_score is not None:
             existing_details["overall_score"] = avg_score
             existing_details["ai_recommendation"] = rec
@@ -4245,6 +4458,9 @@ _CANDIDATE_HIDDEN_EVAL_KEYS = frozenset(
         "evidence_quotes",
         "evidence_quotes_dropped",
     }
+)
+_CANDIDATE_HIDDEN_READ_ANSWER_KEYS = _CANDIDATE_HIDDEN_EVAL_KEYS | frozenset(
+    {"transcript_meta", "rescore_history", "transcript"}
 )
 
 
@@ -4493,7 +4709,9 @@ def _reconcile_processing_answers(
     if updated_any:
         answers_map = current_details.get("answers")
         if isinstance(answers_map, dict):
-            avg_score, _rec = _compute_running_score(answers_map)
+            avg_score, _rec = _compute_running_score(
+                answers_map, served_questions=current_details.get("served_questions")
+            )
             if avg_score is not None:
                 try:
                     (
@@ -4825,8 +5043,28 @@ def submit_hr_answer(
         raise HTTPException(status_code=422, detail="The answer duration is invalid.")
     duration_sec = min(float(duration_sec), MAX_ANSWER_DURATION_SEC)
 
-    # 1. Match the question before storing anything. Live DB edits and
-    # deactivation flags take precedence over the built-in fallback bank.
+    # 1. Validate that question_id was served for this attempt (when served
+    # questions are recorded) before resolving/uploading audio, and prefer live
+    # DB hr_questions edits/deactivation over the static bank.
+    served_round_row = _round3_round_row(supabase, target_app_id)
+    served_details = (
+        served_round_row.get("details") if isinstance(served_round_row, dict) else {}
+    )
+    served_questions = (
+        served_details.get("served_questions") if isinstance(served_details, dict) else None
+    )
+    if isinstance(served_questions, list) and served_questions:
+        served_ids = {
+            str(q.get("id") or "").strip()
+            for q in served_questions
+            if isinstance(q, dict) and q.get("id")
+        }
+        if served_ids and question_id not in served_ids:
+            raise HTTPException(
+                status_code=422,
+                detail="Question was not served for this interview attempt.",
+            )
+
     prompt_text, category_text, is_practice = _resolve_round3_question_for_answer(
         supabase, question_id
     )
@@ -5068,6 +5306,17 @@ def get_attempt_answers(
             item["question_category"] = matched_q["category"] if matched_q else "behavioral"
         decorated.append(item)
 
+    role = str((user or {}).get("role") or "").strip().lower()
+    if role not in {"recruiter", "admin"}:
+        decorated = [
+            {
+                key: value
+                for key, value in row.items()
+                if key not in (_CANDIDATE_HIDDEN_EVAL_KEYS | {"transcript_meta", "rescore_history"})
+            }
+            for row in decorated
+        ]
+
     return decorated
 
 
@@ -5136,7 +5385,9 @@ def _persist_recruiter_scored_answer(
         merged_answers = merged_details.get("answers")
         if not isinstance(merged_answers, dict):
             merged_answers = {}
-        avg_score, rec = _compute_running_score(merged_answers)
+        avg_score, rec = _compute_running_score(
+            merged_answers, served_questions=merged_details.get("served_questions")
+        )
         has_unscored = round3_answers_have_unscored(merged_answers)
         review_required = bool(
             is_round3_score_near_threshold(avg_score) or has_unscored
@@ -5788,12 +6039,16 @@ def _finalize_round3_attempt(
 
     review_reasons = set()
     practice_no_speech = False
+    injection_flagged = False
     for qid, answer in list(answers_map.items()):
         if not isinstance(answer, dict):
             continue
         is_practice = qid in practice_ids or bool(answer.get("is_practice")) or str(
             answer.get("question_category") or ""
         ).lower() == "practice"
+        if not is_practice and bool(answer.get("injection_attempt")):
+            injection_flagged = True
+            review_reasons.add("injection_attempt")
         status = str(answer.get("evaluation_status") or "").strip().lower()
         if is_practice and status == "no_speech":
             practice_no_speech = True
@@ -5843,6 +6098,7 @@ def _finalize_round3_attempt(
             or bool(unscored_required)
             or bool(manual_review_questions)
             or practice_no_speech
+            or injection_flagged
         )
         if left_early or unanswered_zero_count > 0:
             ai_summary = (
@@ -5986,11 +6242,10 @@ def _finalize_round3_attempt(
     }
 
 
-@router.post("/attempts/{attempt_id}/submit")
-async def submit_hr_attempt(
+def _submit_hr_attempt_sync(
     attempt_id: str,
     payload: AttemptSubmitPayload,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Locks the candidate's HR interview attempt and finalizes it in background.
 
@@ -6285,6 +6540,15 @@ async def submit_hr_attempt(
     )
 
 
+@router.post("/attempts/{attempt_id}/submit")
+async def submit_hr_attempt(
+    attempt_id: str,
+    payload: AttemptSubmitPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return await asyncio.to_thread(_submit_hr_attempt_sync, attempt_id, payload, user)
+
+
 IDENTITY_FIELD_NAMES = {
     "candidate_name",
     "candidate_email",
@@ -6360,9 +6624,25 @@ def get_hr_application_report(
 
     att_id = None
     try:
-        att_res = supabase.table("hr_attempts").select("id").eq("application_id", application_id).order("created_at", desc=True).limit(1).execute()
-        if att_res.data:
-            att_id = att_res.data[0]["id"]
+        att_rows = (
+            supabase.table("hr_attempts")
+            .select("id, status, started_at, created_at")
+            .eq("application_id", application_id)
+            .order("created_at", desc=True)
+            .limit(10)
+            .execute()
+            .data
+            or []
+        )
+        non_abandoned = [
+            row
+            for row in att_rows
+            if isinstance(row, dict)
+            and str(row.get("status") or "").strip().lower() != "abandoned"
+            and row.get("id")
+        ]
+        if non_abandoned:
+            att_id = non_abandoned[0]["id"]
     except Exception:
         att_id = None
 
@@ -6416,34 +6696,48 @@ def get_hr_application_report(
         _path = _a.get("audio_storage_path")
         _a["audio_url"] = _audio_urls.get(_path) if _path else None
 
-    # Load proctoring events from the dedicated table, falling back to the
-    # events already fetched from this round row.
+    # Load proctoring events strictly for the active attempt id; when all
+    # attempts were abandoned on reconduct and no restart occurred yet, return empty.
+    round3_started = bool(
+        att_id
+        or details.get("started_at")
+        or details.get("answers")
+        or r3_data.get("completed_at")
+    )
     attempt_ref = att_id or application_id
-    raw_events = _load_proctor_events(
-        supabase, attempt_ref, application_id, round_number=3, details=details
+    raw_events = (
+        _load_proctor_events(
+            supabase, attempt_ref, application_id, round_number=3, details=details
+        )
+        if round3_started
+        else []
     )
     for ev in raw_events:
         if not ev.get("event_type") and ev.get("type"):
             ev["event_type"] = ev.get("type")
-    raw_events.sort(key=lambda ev: str(ev.get("timestamp") or ev.get("created_at") or ""))
 
     # Server-side recomputation of the risk score (never trust a client score)
     risk_score, severity, risk_summary = calculate_proctoring_risk(raw_events)
     stored_proctoring = details.get("proctoring")
     if not isinstance(stored_proctoring, dict):
         stored_proctoring = {}
-    if not raw_events and stored_proctoring.get("risk_score") is not None:
+    if round3_started and not raw_events and stored_proctoring.get("risk_score") is not None:
         risk_score = stored_proctoring.get("risk_score") or risk_score
         severity = stored_proctoring.get("severity") or severity
 
-    # Retrieve stored webcam snapshots from bucket
+    # Retrieve stored webcam snapshots from bucket, isolated to the active attempt
     stored_snapshots = []
     snapshot_path_map = {}
-    target_prefixes = []
-    if att_id:
-        target_prefixes.append(f"{att_id}/snapshots")
-    if application_id:
-        target_prefixes.append(f"{application_id}/snapshots")
+    target_prefixes = _snapshot_prefixes_for_attempt(
+        att_id or application_id,
+        att_id or application_id,
+        application_id,
+        is_technical_attempt=False,
+        round3_started=round3_started,
+    )
+    fallback_cutoff = (
+        details.get("reconducted_at") if round3_started and not att_id else None
+    )
 
     collected_r3_files = []
     seen_r3_paths = set()
@@ -6451,6 +6745,8 @@ def get_hr_application_report(
         try:
             s_files = supabase.storage.from_("hr-snapshots").list(pfx, {"limit": 1000}) or []
             for f in s_files:
+                if fallback_cutoff and not _snapshot_file_at_or_after(f, fallback_cutoff):
+                    continue
                 name = f.get("name")
                 if not name or not name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                     continue
@@ -6573,9 +6869,28 @@ def get_hr_application_report(
             pass
 
     answer_aggregate = _round3_answer_aggregate(answers_list)
+    existing_reasons = details.get("review_reasons") if isinstance(details.get("review_reasons"), list) else []
+    has_injection = round3_has_injection_attempt(answers_map) or any(
+        str(r or "").strip().lower() == "injection_attempt" for r in existing_reasons
+    )
     review_required = (not evaluating) and completed and (
         is_round3_score_near_threshold(overall_score)
         or round3_answers_have_unscored(answers_map)
+        or has_injection
+    )
+
+    is_recruiter = str((user or {}).get("role") or "").strip().lower() in {"recruiter", "admin"}
+    safe_answers = (
+        answers_list
+        if is_recruiter
+        else [
+            {
+                key: value
+                for key, value in ans.items()
+                if key not in _CANDIDATE_HIDDEN_READ_ANSWER_KEYS
+            }
+            for ans in answers_list
+        ]
     )
 
     report = {
@@ -6592,8 +6907,6 @@ def get_hr_application_report(
         "review_required": review_required,
         "ai_recommendation": ai_rec,
         "final_decision": details.get("final_decision"),
-        "finalized_by": details.get("finalized_by"),
-        "finalized_at": details.get("finalized_at"),
         "proctoring_risk_score": risk_score,
         "proctoring_severity": severity,
         "proctoring_evidence_incomplete": evidence_incomplete,
@@ -6608,9 +6921,7 @@ def get_hr_application_report(
             )
         ),
         "completed_at": r3_data.get("completed_at") or details.get("completed_at"),
-        "proctoring": proctoring,
-        "precheck_data": details.get("precheck_data") or {},
-        "answers": answers_list,
+        "answers": safe_answers,
         # Aggregate decision view: scores and integrity counts only, so a
         # recruiter or auditor can review the outcome without candidate PII.
         "review_summary": {
@@ -6630,4 +6941,18 @@ def get_hr_application_report(
             },
         },
     }
+    if is_recruiter:
+        report["finalized_by"] = details.get("finalized_by")
+        report["finalized_at"] = details.get("finalized_at")
+        report["proctoring"] = proctoring
+        report["precheck_data"] = details.get("precheck_data") or {}
     return _strip_candidate_identity(report)
+
+
+@router.get("/attempts/{attempt_id}/proctoring")
+async def get_attempt_proctoring_report(
+    attempt_id: str,
+    user: Dict[str, Any] = Depends(require_recruiter),
+) -> Dict[str, Any]:
+    """Retrieves full proctoring audit log and recomputes the risk score server-side."""
+    return await asyncio.to_thread(_get_attempt_proctoring_report_sync, attempt_id, user)

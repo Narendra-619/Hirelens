@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { fetchAttemptProctoring } from '../api';
 import AudioTrackPlayer from './AudioTrackPlayer';
+import { formatRound3AnswerScores, formatRound3OverallScore } from '../lib/round3Interview';
 
 const SEVERITY_CLASSES = {
     SAFE: { bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200' },
@@ -200,19 +201,15 @@ export function ProctoringReportPanel({ attemptId, precheckData: propPrecheck = 
                             <span className={`text-xs font-bold ${
                                 report.overall_score >= passMark ? 'text-emerald-600' : report.overall_score >= reviewThreshold ? 'text-amber-600' : 'text-rose-600'
                             }`}>
-                                Overall Score: {report.overall_score}% ({report.ai_recommendation || 'Evaluated'})
+                                Overall Score: {formatRound3OverallScore(report.overall_score)} ({report.ai_recommendation || 'Evaluated'})
                             </span>
                         )}
                     </div>
 
                     <div className="space-y-4">
                         {answers.map((ans, idx) => {
-                            const scores = ans.scores || {};
                             const metrics = ans.delivery_metrics || {};
-                            const overall = Math.round(scores.overall ?? 80);
-                            const relevance = Math.round(scores.relevance ?? 80);
-                            const clarity = Math.round(scores.clarity ?? 80);
-                            const behavioral = Math.round(scores.behavioral ?? 80);
+                            const { overall, relevance, clarity, behavioral, overallLabel } = formatRound3AnswerScores(ans.scores);
 
                             return (
                                 <div
@@ -232,13 +229,15 @@ export function ProctoringReportPanel({ attemptId, precheckData: propPrecheck = 
 
                                         <div className="text-right">
                                             <span className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold border ${
-                                                overall >= passMark
+                                                overall === null
+                                                    ? 'bg-slate-50 text-slate-600 border-slate-200'
+                                                    : overall >= passMark
                                                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                                     : overall >= reviewThreshold
                                                       ? 'bg-amber-50 text-amber-700 border-amber-200'
                                                       : 'bg-rose-50 text-rose-700 border-rose-200'
                                             }`}>
-                                                AI Score: {overall}/100
+                                                {overallLabel}
                                             </span>
                                         </div>
                                     </div>
@@ -270,15 +269,15 @@ export function ProctoringReportPanel({ attemptId, precheckData: propPrecheck = 
                                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 my-2.5">
                                         <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100 text-xs">
                                             <div className="text-2xs text-slate-500">Relevance &amp; Depth</div>
-                                            <div className={`text-sm font-bold mt-0.5 ${relevance >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{relevance}%</div>
+                                            <div className={`text-sm font-bold mt-0.5 ${relevance === null ? 'text-slate-500' : relevance >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{relevance !== null ? `${relevance}%` : '—'}</div>
                                         </div>
                                         <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100 text-xs">
                                             <div className="text-2xs text-slate-500">Clarity &amp; Structure</div>
-                                            <div className={`text-sm font-bold mt-0.5 ${clarity >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{clarity}%</div>
+                                            <div className={`text-sm font-bold mt-0.5 ${clarity === null ? 'text-slate-500' : clarity >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{clarity !== null ? `${clarity}%` : '—'}</div>
                                         </div>
                                         <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100 text-xs">
                                             <div className="text-2xs text-slate-500">Behavioral / Fit</div>
-                                            <div className={`text-sm font-bold mt-0.5 ${behavioral >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{behavioral}%</div>
+                                            <div className={`text-sm font-bold mt-0.5 ${behavioral === null ? 'text-slate-500' : behavioral >= passMark ? 'text-emerald-600' : 'text-amber-600'}`}>{behavioral !== null ? `${behavioral}%` : '—'}</div>
                                         </div>
                                         <div className="p-2.5 bg-slate-50 rounded-lg border border-slate-100 text-xs">
                                             <div className="text-2xs text-slate-500">Delivery Pace</div>
