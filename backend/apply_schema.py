@@ -19,15 +19,32 @@ import psycopg2
 from backend.core.config import get_settings
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
+LEGACY_REPAIR_MIGRATION = "009_round3_phase2_hardening.sql"
+REPAIR_SCRIPT = Path(__file__).resolve().parent / "repairs" / "round3_phase2_data_repair.sql"
 
 
 def select_migrations(argv: list[str]) -> list[Path]:
-    available = sorted(SQL_DIR.glob("*.sql"))
+    available = sorted(
+        path for path in SQL_DIR.glob("*.sql")
+        if path.name != LEGACY_REPAIR_MIGRATION
+    )
     if not argv:
         return available
     selected: list[Path] = []
     for name in argv:
-        path = SQL_DIR / Path(name).name
+        requested = Path(name).name
+        if requested == LEGACY_REPAIR_MIGRATION:
+            print(
+                f"{LEGACY_REPAIR_MIGRATION} is a historical migration and is "
+                "excluded from automated runs."
+            )
+            print(
+                "Its one-off data repair lives in "
+                f"{REPAIR_SCRIPT.relative_to(REPAIR_SCRIPT.parents[2])} "
+                "and must be reviewed and run manually."
+            )
+            raise SystemExit(2)
+        path = SQL_DIR / requested
         if not path.is_file():
             print(f"Unknown migration '{name}'.")
             print("Available:")

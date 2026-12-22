@@ -20,7 +20,7 @@ async def live() -> dict:
 
 @router.get("/ready")
 async def ready() -> JSONResponse:
-    checks = {"database": False, "auth": False, "storage": False}
+    checks = {"database": False, "auth": False, "storage": False, "migrations": False}
     try:
         get_supabase().table("profiles").select("id").limit(1).execute()
         checks["database"] = True
@@ -33,6 +33,19 @@ async def ready() -> JSONResponse:
         checks["storage"] = True
     except Exception:
         checks["storage"] = False
+
+    try:
+        rpc = getattr(get_supabase(), "rpc", None)
+        if callable(rpc):
+            probe = rpc("schema_readiness_probe", {}).execute()
+            data = getattr(probe, "data", None)
+            if isinstance(data, list) and data:
+                data = data[0]
+            checks["migrations"] = bool(
+                isinstance(data, dict) and data.get("ready") is True
+            )
+    except Exception:
+        checks["migrations"] = False
 
     healthy = all(checks.values())
     return JSONResponse(

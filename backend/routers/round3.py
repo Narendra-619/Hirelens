@@ -3901,8 +3901,86 @@ def _is_missing_rpc_error(exc: BaseException) -> bool:
     return (
         "pgrst202" in text
         or "could not find the function" in text
-        or "round3_merge_answer" in text and "not found" in text
+        or ("round3_merge_answer" in text and "not found" in text)
+        or (
+            ("round3_apply_state" in text or "round2_submit_atomic" in text)
+            and ("not found" in text or "does not exist" in text)
+        )
     )
+
+
+def _apply_round3_state(
+    supabase: Any,
+    application_id: str,
+    attempt_id: str,
+    *,
+    answer_updates: Optional[Dict[str, Any]] = None,
+    details_patch: Optional[Dict[str, Any]] = None,
+    remove_keys: Optional[List[str]] = None,
+    round_status: str = "Under Review",
+    score: Optional[float] = None,
+    completed_at: Optional[str] = None,
+    attempt_patch: Optional[Dict[str, Any]] = None,
+    keep_interview_stage: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Atomically applies Round 3 state through the transactional RPC.
+
+    Returns the updated details dict on success, or ``None`` when the RPC is
+    unavailable so the caller can use the legacy table-write fallback. Only
+    supplied answer patches are transmitted; a stale full answers map is never
+    sent.
+    """
+    rpc = getattr(supabase, "rpc", None)
+    if not callable(rpc):
+        return None
+    safe_details_patch = {
+        key: value
+        for key, value in (details_patch or {}).items()
+        if key != "answers"
+    }
+    params = {
+        "p_application_id": application_id,
+        "p_attempt_id": attempt_id,
+        "p_answer_updates": answer_updates or {},
+        "p_details_patch": safe_details_patch,
+        "p_remove_keys": list(remove_keys or []),
+        "p_round_patch": {
+            "round_status": round_status,
+            "score": score,
+            "completed_at": completed_at,
+        },
+        "p_attempt_patch": attempt_patch or {},
+        "p_keep_interview_stage": bool(keep_interview_stage),
+    }
+    try:
+        result = rpc("round3_apply_state", params).execute()
+        data = getattr(result, "data", None)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        if isinstance(data, dict):
+            return data
+        return {}
+    except Exception as exc:
+        # Deployments that have not applied 012 yet (and small legacy test
+        # doubles whose rpc only knows round3_merge_answer) fall back to the
+        # legacy table writes.
+        if isinstance(exc, AssertionError) or _is_missing_rpc_error(exc):
+            logger.warning(
+                "Atomic Round 3 state RPC is not deployed; using legacy writes "
+                "for application %s: %s",
+                application_id,
+                exc,
+            )
+            return None
+        logger.exception(
+            "Atomic Round 3 state update failed for application %s: %s",
+            application_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not save the interview state. Please retry.",
+        ) from exc
 
 
 def _merge_answer_into_details(
@@ -5608,6 +5686,8 @@ def _finalize_round3_attempt(
     consent_at: Optional[str] = None,
     consent_version: Optional[str] = None,
     now_str: Optional[str] = None,
+    pending_answer_updates: Optional[Dict[str, Any]] = None,
+    pending_details_patch: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Computes and persists the final Round 3 score once every answer is terminal.
 
@@ -5620,6 +5700,10 @@ def _finalize_round3_attempt(
     existing_details = r3_row.get("details") or {}
     if not isinstance(existing_details, dict):
         existing_details = {}
+    else:
+        existing_details = copy.deepcopy(existing_details)
+    if pending_details_patch:
+        existing_details.update(copy.deepcopy(pending_details_patch))
 
     raw_events = _load_proctor_events(supabase, attempt_id, application_id)
     risk_score, severity, _ = calculate_proctoring_risk(raw_events)
@@ -5630,6 +5714,12 @@ def _finalize_round3_attempt(
     existing_details, answers_map = _load_attempt_answers(
         supabase, attempt_id, application_id, details=existing_details
     )
+    answer_updates: Dict[str, Any] = {}
+    if pending_answer_updates:
+        for qid, record in pending_answer_updates.items():
+            if isinstance(record, dict):
+                answers_map[str(qid)] = copy.deepcopy(record)
+                answer_updates[str(qid)] = copy.deepcopy(record)
 
     saved_questions = existing_details.get("served_questions")
     if isinstance(saved_questions, list) and saved_questions:
@@ -5714,6 +5804,7 @@ def _finalize_round3_attempt(
                 reasons.append("practice_no_speech")
             flagged["review_reasons"] = reasons
             answers_map[qid] = flagged
+            answer_updates[str(qid)] = copy.deepcopy(flagged)
             answer = flagged
         if not is_practice and status == "no_speech":
             review_reasons.add("no_speech")
@@ -5724,6 +5815,7 @@ def _finalize_round3_attempt(
                 reasons.append("no_speech")
             flagged["review_reasons"] = reasons
             answers_map[qid] = flagged
+            answer_updates[str(qid)] = copy.deepcopy(flagged)
             answer = flagged
         for reason in answer.get("review_reasons") or []:
             if reason:
@@ -5810,55 +5902,77 @@ def _finalize_round3_attempt(
     if effective_consent_at:
         update_data["consent_at"] = effective_consent_at
 
-    try:
-        supabase.table("hr_attempts").update(update_data).eq(
-            "id", attempt_id
-        ).execute()
-    except Exception as att_up_err:
-        logger.warning("Could not update hr_attempts: %s", att_up_err)
+    details_patch = {
+        "completed_at": completed_at,
+        "evaluated_at": now_value,
+        "evaluation_status": "completed",
+        "overall_score": final_score,
+        "proctoring": {
+            "risk_score": risk_score,
+            "severity": severity,
+            "events_count": len(raw_events),
+        },
+        "precheck_data": effective_precheck,
+        "consent_at": effective_consent_at,
+        "consent_version": effective_consent_version,
+        "ai_recommendation": ai_rec,
+        "ai_summary": ai_summary,
+        "review_status": "Under Review",
+        "review_required": review_required,
+        "review_reasons": sorted(review_reasons),
+        "needs_human_review": bool(review_required or review_reasons),
+        "proctoring_risk_score": risk_score,
+        "proctoring_severity": severity,
+    }
+    if pending_details_patch:
+        details_patch.update(copy.deepcopy(pending_details_patch))
+    details_patch.pop("answers", None)
+    remove_keys = [
+        "pending_evaluation_questions",
+        "final_decision",
+        "finalized_by",
+        "finalized_at",
+    ]
 
-    existing_details.update(
-        {
-            "completed_at": completed_at,
-            "evaluated_at": now_value,
-            "evaluation_status": "completed",
-            "answers": answers_map,
-            "overall_score": final_score,
-            "proctoring": {
-                "risk_score": risk_score,
-                "severity": severity,
-                "events_count": len(raw_events),
-            },
-            "precheck_data": effective_precheck,
-            "consent_at": effective_consent_at,
-            "consent_version": effective_consent_version,
-            "ai_recommendation": ai_rec,
-            "ai_summary": ai_summary,
-            "review_status": "Under Review",
-            "review_required": review_required,
-            "review_reasons": sorted(review_reasons),
-            "needs_human_review": bool(review_required or review_reasons),
-            "proctoring_risk_score": risk_score,
-            "proctoring_severity": severity,
-        }
-    )
-    existing_details.pop("pending_evaluation_questions", None)
-
-    # A completed round always lands in human review. Never auto-pass or
-    # auto-fail, and never persist a score-derived final decision.
-    existing_details.pop("final_decision", None)
-    existing_details.pop("finalized_by", None)
-    existing_details.pop("finalized_at", None)
-    _upsert_round3_row(
+    applied = _apply_round3_state(
         supabase,
         application_id,
-        round_status_candidates=("Under Review", "In Progress"),
+        attempt_id,
+        answer_updates=answer_updates,
+        details_patch=details_patch,
+        remove_keys=remove_keys,
+        round_status="Under Review",
         score=final_score,
         completed_at=completed_at,
-        details=existing_details,
+        attempt_patch=update_data,
+        keep_interview_stage=True,
     )
 
-    _keep_application_in_interview_stage(supabase, application_id, now_value)
+    if applied is None:
+        # Legacy fallback for pre-migration deployments.
+        try:
+            supabase.table("hr_attempts").update(update_data).eq(
+                "id", attempt_id
+            ).execute()
+        except Exception as att_up_err:
+            logger.warning("Could not update hr_attempts: %s", att_up_err)
+
+        existing_details.update(details_patch)
+        # A completed round always lands in human review. Never auto-pass or
+        # auto-fail, and never persist a score-derived final decision.
+        existing_details["answers"] = answers_map
+        for key in remove_keys:
+            existing_details.pop(key, None)
+        _upsert_round3_row(
+            supabase,
+            application_id,
+            round_status_candidates=("Under Review", "In Progress"),
+            score=final_score,
+            completed_at=completed_at,
+            details=existing_details,
+        )
+        _keep_application_in_interview_stage(supabase, application_id, now_value)
+
     _invalidate_attempt_lookup_cache(attempt_id, application_id)
 
     return {
@@ -6011,14 +6125,25 @@ async def submit_hr_attempt(
         else:
             unscored_questions.append(qid)
 
+    leave_answer_updates: Dict[str, Any] = {}
+    leave_details_patch: Dict[str, Any] = {}
     if payload.leave_early:
+        before_leave = {
+            str(q.get("id") or ""): copy.deepcopy(
+                answers_map.get(str(q.get("id") or ""))
+            )
+            for q in required_questions
+        }
         _apply_unanswered_zeros_on_leave(required_questions, answers_map)
-        existing_details["left_early"] = True
-        existing_details["exit_reason"] = str(
-            payload.exit_reason or "candidate_left_round"
-        )
-        existing_details["left_early_at"] = now_str
-        existing_details["answers"] = answers_map
+        for q in required_questions:
+            qid = str(q.get("id") or "")
+            if qid and answers_map.get(qid) != before_leave.get(qid):
+                leave_answer_updates[qid] = copy.deepcopy(answers_map[qid])
+        leave_details_patch = {
+            "left_early": True,
+            "exit_reason": str(payload.exit_reason or "candidate_left_round"),
+            "left_early_at": now_str,
+        }
     else:
         if required_questions and (missing_questions or unscored_questions):
             raise HTTPException(
@@ -6062,62 +6187,80 @@ async def submit_hr_attempt(
             update_data["precheck_data"] = payload.precheck_data
         if payload.consent_at:
             update_data["consent_at"] = payload.consent_at
-        try:
-            supabase.table("hr_attempts").update(update_data).eq(
-                "id", real_attempt_id
-            ).execute()
-        except Exception as att_up_err:
-            logger.warning("Could not update hr_attempts: %s", att_up_err)
+        pending_details_patch = {
+            "completed_at": now_str,
+            "evaluation_status": "processing",
+            "overall_score": None,
+            "proctoring": {
+                "risk_score": risk_score,
+                "severity": severity,
+                "events_count": len(raw_events),
+            },
+            "precheck_data": (
+                payload.precheck_data
+                or existing_details.get("precheck_data")
+                or {}
+            ),
+            "consent_at": (
+                payload.consent_at
+                or existing_details.get("consent_at")
+                or now_str
+            ),
+            "consent_version": (
+                payload.consent_version
+                or existing_details.get("consent_version")
+                or "1.0"
+            ),
+            "ai_recommendation": "Hold",
+            "ai_summary": (
+                "Interview submitted. Your answers are being evaluated in the background."
+            ),
+            "review_status": "Under Review",
+            "review_required": True,
+            "pending_evaluation_questions": pending_ids,
+            "proctoring_risk_score": risk_score,
+            "proctoring_severity": severity,
+        }
+        pending_details_patch.update(leave_details_patch)
+        remove_keys = ["final_decision", "finalized_by", "finalized_at"]
 
-        existing_details.update(
-            {
-                "completed_at": now_str,
-                "answers": answers_map,
-                "evaluation_status": "processing",
-                "overall_score": None,
-                "proctoring": {
-                    "risk_score": risk_score,
-                    "severity": severity,
-                    "events_count": len(raw_events),
-                },
-                "precheck_data": (
-                    payload.precheck_data
-                    or existing_details.get("precheck_data")
-                    or {}
-                ),
-                "consent_at": (
-                    payload.consent_at
-                    or existing_details.get("consent_at")
-                    or now_str
-                ),
-                "consent_version": (
-                    payload.consent_version
-                    or existing_details.get("consent_version")
-                    or "1.0"
-                ),
-                "ai_recommendation": "Hold",
-                "ai_summary": (
-                    "Interview submitted. Your answers are being evaluated in the background."
-                ),
-                "review_status": "Under Review",
-                "review_required": True,
-                "pending_evaluation_questions": pending_ids,
-                "proctoring_risk_score": risk_score,
-                "proctoring_severity": severity,
-            }
-        )
-        existing_details.pop("final_decision", None)
-        existing_details.pop("finalized_by", None)
-        existing_details.pop("finalized_at", None)
-        _upsert_round3_row(
+        applied = _apply_round3_state(
             supabase,
             target_app_id,
-            round_status_candidates=("Under Review", "In Progress"),
+            real_attempt_id,
+            answer_updates=leave_answer_updates,
+            details_patch=pending_details_patch,
+            remove_keys=remove_keys,
+            round_status="Under Review",
             score=None,
             completed_at=now_str,
-            details=existing_details,
+            attempt_patch=update_data,
+            keep_interview_stage=True,
         )
-        _keep_application_in_interview_stage(supabase, target_app_id, now_str)
+        if applied is None:
+            # Legacy fallback for deployments without 012.
+            try:
+                supabase.table("hr_attempts").update(update_data).eq(
+                    "id", real_attempt_id
+                ).execute()
+            except Exception as att_up_err:
+                logger.warning("Could not update hr_attempts: %s", att_up_err)
+
+            legacy_details = copy.deepcopy(existing_details)
+            legacy_details.update(copy.deepcopy(pending_details_patch))
+            legacy_details["answers"] = answers_map
+            for key in remove_keys:
+                legacy_details.pop(key, None)
+            _upsert_round3_row(
+                supabase,
+                target_app_id,
+                round_status_candidates=("Under Review", "In Progress"),
+                score=None,
+                completed_at=now_str,
+                details=legacy_details,
+            )
+            _keep_application_in_interview_stage(supabase, target_app_id, now_str)
+
         _invalidate_attempt_lookup_cache(real_attempt_id, target_app_id)
         return {
             "status": "processing",
@@ -6137,6 +6280,8 @@ async def submit_hr_attempt(
         consent_at=payload.consent_at,
         consent_version=payload.consent_version,
         now_str=now_str,
+        pending_answer_updates=leave_answer_updates,
+        pending_details_patch=leave_details_patch,
     )
 
 

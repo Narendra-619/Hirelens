@@ -160,7 +160,7 @@ def test_admin_can_delete_any_application(monkeypatch):
     assert client.table_instance.deleted is True
 
 
-def test_storage_failure_prevents_database_delete(monkeypatch):
+def test_storage_failure_after_database_delete_is_best_effort(monkeypatch):
     client = FakeSupabase(FakeBucket())
     _patch_application_dependencies(monkeypatch, client)
     monkeypatch.setattr(
@@ -169,11 +169,14 @@ def test_storage_failure_prevents_database_delete(monkeypatch):
         lambda storage_path: (_ for _ in ()).throw(HTTPException(502, "storage failed")),
     )
 
-    with pytest.raises(HTTPException) as exc:
-        applications.delete_application(
-            "application-1",
-            {"user_id": "candidate-1"},
-        )
+    result = applications.delete_application(
+        "application-1",
+        {"user_id": "candidate-1"},
+    )
 
-    assert exc.value.status_code == 502
-    assert client.table_instance.deleted is False
+    assert result == {
+        "id": "application-1",
+        "deleted": True,
+        "resume_removed": False,
+    }
+    assert client.table_instance.deleted is True

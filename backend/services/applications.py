@@ -98,11 +98,24 @@ def invalidate_application_list_cache() -> None:
     _list_cache.clear()
 
 
+def _is_missing_relation_error(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    if code == "42P01":
+        return True
+    text = str(exc).lower()
+    return (
+        "42p01" in text
+        or ("relation" in text and "does not exist" in text)
+        or "undefined table" in text
+    )
+
+
 def _fetch_hr_attempts_for_apps(app_ids: list[str]) -> dict:
     """Fetch Round 3 proctoring summaries, tolerating an older schema.
 
-    The hr_attempts table does not exist in every deployment. Remember a
-    failure so we do not pay for the failing round-trip on every poll.
+    The hr_attempts table does not exist in every deployment. Only a missing
+    relation is sticky: transient network/database failures must not poison
+    later reads for the lifetime of the process.
     """
     global _hr_attempts_available
     if not app_ids or _hr_attempts_available is False:
@@ -117,8 +130,9 @@ def _fetch_hr_attempts_for_apps(app_ids: list[str]) -> dict:
         ).data or []
         _hr_attempts_available = True
         return {row["application_id"]: row for row in rows if row.get("application_id")}
-    except Exception:
-        _hr_attempts_available = False
+    except Exception as exc:
+        if _is_missing_relation_error(exc):
+            _hr_attempts_available = False
         return {}
 
 
@@ -1495,8 +1509,8 @@ def withdraw_application(application_id: str, candidate: dict) -> dict:
     return {"id": application_id, "decision_status": "Withdrawn", "current_stage": "Closed"}
 
 
-def _cleanup_interview_media(application_id: str) -> None:
-    """Removes stored audio/snapshot objects for all attempts on an application."""
+def _collect_interview_media_paths(application_id: str) -> list[str]:
+    """Reads stored audio/snapshot object paths for all attempts (read-only)."""
     supabase = get_supabase()
     attempt_ids = []
     try:
@@ -1547,8 +1561,16 @@ def _cleanup_interview_media(application_id: str) -> None:
         except Exception:
             pass
 
-    for path in paths:
-        delete_media_file(path)
+    return sorted(path for path in paths if path)
+
+
+def _cleanup_interview_media(application_id: str) -> None:
+    """Removes stored audio/snapshot objects for all attempts on an application."""
+    for path in _collect_interview_media_paths(application_id):
+        try:
+            delete_media_file(path)
+        except Exception as exc:
+            logger.warning("Could not delete interview media %s: %s", path, exc)
 
 
 def delete_application(application_id: str, actor: dict, allow_any: bool = False) -> dict:
@@ -1558,22 +1580,23 @@ def delete_application(application_id: str, actor: dict, allow_any: bool = False
 
     resume = _fetch_resume(application_id)
     storage_path = resume.get("storage_path") if resume else None
-    resume_removed = False
-    if storage_path:
-        resume_removed = delete_resume_if_present(storage_path)
-
-    _cleanup_interview_media(application_id)
+    # Collect object paths before the rows disappear; deletes happen only after
+    # the database transaction commits so a DB failure never orphans storage.
+    media_paths = _collect_interview_media_paths(application_id)
 
     try:
         sb = get_supabase()
-        # Clean up child tables explicitly first to ensure no foreign key violation occurs
-        for tbl in ["application_events", "application_rounds", "recruiter_notes", "resume_analyses", "resumes"]:
-            try:
-                sb.table(tbl).delete().eq("application_id", application_id).execute()
-            except Exception as child_err:
-                logger.debug("Child cleanup for table %s: %s", tbl, child_err)
-
-        sb.table("applications").delete().eq("id", application_id).execute()
+        rpc = getattr(sb, "rpc", None)
+        if callable(rpc):
+            rpc("delete_application_atomic", {"p_application_id": application_id}).execute()
+        else:
+            # Legacy fallback for deployments/clients without the RPC.
+            for tbl in ["application_events", "application_rounds", "recruiter_notes", "resume_analyses", "resumes"]:
+                try:
+                    sb.table(tbl).delete().eq("application_id", application_id).execute()
+                except Exception as child_err:
+                    logger.debug("Child cleanup for table %s: %s", tbl, child_err)
+            sb.table("applications").delete().eq("id", application_id).execute()
     except Exception as exc:
         logger.exception("Application deletion failed for %s", application_id)
         raise HTTPException(
@@ -1582,6 +1605,29 @@ def delete_application(application_id: str, actor: dict, allow_any: bool = False
                 "The application record could not be deleted from the database. Please try again."
             ),
         ) from exc
+
+    resume_removed = False
+    if storage_path:
+        try:
+            resume_removed = bool(delete_resume_if_present(storage_path))
+        except Exception as exc:
+            logger.warning(
+                "Application %s was deleted but resume cleanup failed: %s",
+                application_id,
+                exc,
+            )
+            resume_removed = False
+
+    for path in media_paths:
+        try:
+            delete_media_file(path)
+        except Exception as exc:
+            logger.warning(
+                "Application %s was deleted but media cleanup failed for %s: %s",
+                application_id,
+                path,
+                exc,
+            )
 
     invalidate_application_list_cache()
     return {

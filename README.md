@@ -52,7 +52,8 @@ backend/
   config.py              Role definitions, thresholds, fallbacks
   scoring_config.py      Versioned weights and ATS bands
   seed.py                Demo data seeder
-  sql/                   001_schema.sql, optional 002_scoring.sql
+  sql/                   001..014 numbered migrations (002/003 optional; 009 excluded)
+  repairs/               Manual one-off data repair scripts (round3_phase2_data_repair.sql)
   services/              Application and scoring orchestration
   utils/                 Parser, deterministic analyzer, Gemini evidence extractor
   tests/                 Scoring regression tests
@@ -81,6 +82,8 @@ GET /health/live
 GET /health/ready
 ```
 
+`/health/ready` returns 503 unless the database, Supabase auth, storage, and the `schema_readiness_probe()` RPC all report healthy. The probe requires migrations `001` and `004`–`014` (including the RLS lockdown, atomic RPCs and readiness probe itself); `002_scoring.sql` and `003_optimizations.sql` are optional and reported separately without blocking readiness.
+
 ### Database
 
 Apply the migrations in `backend/sql/` in filename order in the Supabase SQL Editor:
@@ -94,6 +97,13 @@ Apply the migrations in `backend/sql/` in filename order in the Supabase SQL Edi
 | `005_security_and_constraints.sql` | RLS policies, round-status constraint, and the unique index that blocks duplicate applications |
 | `006_round3_question_bank.sql` | Seeded Round 3 question bank |
 | `007_signup_otps.sql` | Durable signup codes shared by all workers |
+| `008_round3_attempt_uniqueness.sql` | Partial unique index for one active Round 3 attempt per application (required) |
+| `009_round3_phase2_hardening.sql` | Historical migration, excluded from automated runs. Its schema pieces are recreated idempotently by `012`; its one-off UUID data repair is kept only in `backend/repairs/round3_phase2_data_repair.sql` for manual, reviewed execution |
+| `010_round3_storage_policies.sql` | Restrictive storage policies for media buckets (required) |
+| `011_rls_client_lockdown.sql` | Revokes client table privileges and denies direct `anon`/`authenticated` access via restrictive RLS policies (required) |
+| `012_round3_atomic_state.sql` | Ensures `hr_answers` uniqueness and `round3_merge_answer`, and adds the atomic `round3_apply_state` RPC (required) |
+| `013_atomic_round2_and_delete.sql` | Atomic `round2_submit_atomic` and `delete_application_atomic` RPCs (required) |
+| `014_schema_readiness.sql` | `schema_readiness_probe()` used by `/health/ready` (required) |
 
 Each subsystem degrades gracefully when its tables are absent — Round 3 falls back to `application_rounds.details` and the built-in question bank, and signup codes fall back to per-process memory — but the fallbacks do not survive a restart, so apply the migrations for production.
 
@@ -102,8 +112,12 @@ If `SUPABASE_DB_URL` is configured, the migrations can be applied directly. On a
 ```bash
 python -m backend.apply_schema
 python -m backend.apply_schema 004_round3_proctoring.sql 005_security_and_constraints.sql \
-    006_round3_question_bank.sql 007_signup_otps.sql
+    006_round3_question_bank.sql 007_signup_otps.sql 008_round3_attempt_uniqueness.sql \
+    010_round3_storage_policies.sql 011_rls_client_lockdown.sql 012_round3_atomic_state.sql \
+    013_atomic_round2_and_delete.sql 014_schema_readiness.sql
 ```
+
+`backend.apply_schema` always skips `009_round3_phase2_hardening.sql` automatically and rejects it if passed explicitly. Its data repair is manual only: review identifiers in `backend/repairs/round3_phase2_data_repair.sql` and run it in the SQL Editor only for the affected deployment. All migrations should be applied before traffic is served; `/health/ready` will fail closed until `014_schema_readiness.sql` and the required schema checks pass.
 
 ### Frontend
 

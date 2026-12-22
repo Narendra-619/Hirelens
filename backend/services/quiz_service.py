@@ -3655,6 +3655,86 @@ def run_code_for_question(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+def _persist_round2_submission(
+    supabase,
+    application_id: str,
+    candidate_id: str | None,
+    *,
+    round2_payload: dict,
+    application_patch: dict | None = None,
+    round3_payload: dict | None = None,
+    events: list[dict] | None = None,
+) -> None:
+    """Persists a Round 2 submission atomically via one transactional RPC.
+
+    Falls back to the legacy multi-call write only when the Supabase client has
+    no rpc helper (older deployments / minimal test fakes). Any RPC error is
+    surfaced as 503 without partial writes so the candidate can retry safely.
+    """
+    prepared_events = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        item = dict(event)
+        if not item.get("actor_id") and candidate_id:
+            item["actor_id"] = candidate_id
+        prepared_events.append(item)
+
+    rpc = getattr(supabase, "rpc", None)
+    if callable(rpc):
+        try:
+            rpc(
+                "round2_submit_atomic",
+                {
+                    "p_application_id": application_id,
+                    "p_round2": round2_payload,
+                    "p_application_patch": application_patch or {},
+                    "p_round3": round3_payload,
+                    "p_events": prepared_events,
+                },
+            ).execute()
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Atomic Round 2 submission failed for %s: %s",
+                application_id,
+                exc,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Could not save the assessment submission. Please retry.",
+            ) from exc
+
+    # Legacy fallback for clients without transactional RPC support.
+    supabase.table("application_rounds").upsert(
+        {
+            "application_id": application_id,
+            "round_number": 2,
+            **round2_payload,
+        },
+        on_conflict="application_id,round_number",
+    ).execute()
+    if application_patch:
+        supabase.table("applications").update(application_patch).eq(
+            "id", application_id
+        ).execute()
+    if round3_payload:
+        supabase.table("application_rounds").upsert(
+            {
+                "application_id": application_id,
+                "round_number": 3,
+                **round3_payload,
+            },
+            on_conflict="application_id,round_number",
+        ).execute()
+    for event in prepared_events:
+        supabase.table("application_events").insert(
+            {"application_id": application_id, **event}
+        ).execute()
+
+
 def submit_quiz_for_application(
     application_id: str,
     candidate_user: dict,
@@ -4133,73 +4213,44 @@ def submit_quiz_for_application(
     audit_details.setdefault("llm_coding_count", 0)
     audit_details.setdefault("bank_coding_count", 0)
 
-    get_supabase().table("application_rounds").upsert(
-        {
-            "application_id": application_id,
-            "round_number": 2,
-            "round_type": "Technical Quiz",
-            "round_status": db_round_status,
-            "score": final_score,
-            "pass_mark": PASS_THRESHOLD_SCORE,
-            "completed_at": now_str,
-            "details": audit_details,
-        },
-        on_conflict="application_id,round_number",
-    ).execute()
+    round2_payload = {
+        "round_type": "Technical Quiz",
+        "round_status": db_round_status,
+        "score": final_score,
+        "pass_mark": PASS_THRESHOLD_SCORE,
+        "completed_at": now_str,
+        "details": audit_details,
+    }
+    application_patch: dict = {}
+    round3_payload: dict | None = None
+    events: list[dict] = []
+    email_kind: str | None = None
 
     if passed:
-        get_supabase().table("applications").update(
-            {
-                "current_stage": "Interview",
-                "current_round_number": 3,
-                "updated_at": now_str,
-            }
-        ).eq("id", application_id).execute()
-
-        get_supabase().table("application_rounds").upsert(
-            {
-                "application_id": application_id,
-                "round_number": 3,
-                "round_type": "HR Interview",
-                "round_status": "Pending",
-                "pass_mark": ROUND3_PASS_MARK,
-                "details": {
-                    "note": f"Auto-qualified for Round 3 AI HR Interview with assessment score {final_score:g}%.",
-                },
+        application_patch = {
+            "current_stage": "Interview",
+            "current_round_number": 3,
+            "updated_at": now_str,
+        }
+        round3_payload = {
+            "round_type": "HR Interview",
+            "round_status": "Pending",
+            "pass_mark": ROUND3_PASS_MARK,
+            "details": {
+                "note": f"Auto-qualified for Round 3 AI HR Interview with assessment score {final_score:g}%.",
             },
-            on_conflict="application_id,round_number",
-        ).execute()
-
-        try:
-            from backend.services.email_service import send_round_outcome_email
-            from backend.services.applications import _fetch_profile
-            candidate_profile = _fetch_profile(application.get("candidate_id"))
-            if candidate_profile and candidate_profile.get("email"):
-                send_round_outcome_email(
-                    candidate_email=candidate_profile["email"],
-                    candidate_name=candidate_profile.get("full_name") or "Candidate",
-                    role_title=(role or {}).get("title") or "Technical Role",
-                    application_id=application_id,
-                    round_number=2,
-                    passed=True,
-                )
-        except Exception as mail_err:
-            logger.warning("Could not dispatch Round 2 pass email: %s", mail_err)
+        }
+        email_kind = "passed"
 
     elif final_score < REVIEW_THRESHOLD_SCORE and not all_coding_passed:
         # Automatic Disqualification for scores below 50%
-        get_supabase().table("applications").update(
+        application_patch = {
+            "decision_status": "Rejected",
+            "current_stage": "Closed",
+            "updated_at": now_str,
+        }
+        events.append(
             {
-                "decision_status": "Rejected",
-                "current_stage": "Closed",
-                "updated_at": now_str,
-            }
-        ).eq("id", application_id).execute()
-
-        get_supabase().table("application_events").insert(
-            {
-                "application_id": application_id,
-                "actor_id": candidate_user["user_id"],
                 "action": "auto_disqualified",
                 "from_status": "Shortlisted",
                 "to_status": "Rejected",
@@ -4209,29 +4260,11 @@ def submit_quiz_for_application(
                     "reason": f"Candidate scored {final_score:g}%, below 50% minimum passing mark. Automatically disqualified without recruiter intervention.",
                 },
             }
-        ).execute()
+        )
+        email_kind = "auto_disqualified"
 
-        try:
-            from backend.services.email_service import send_round_outcome_email
-            from backend.services.applications import _fetch_profile
-            candidate_profile = _fetch_profile(application.get("candidate_id"))
-            if candidate_profile and candidate_profile.get("email"):
-                send_round_outcome_email(
-                    candidate_email=candidate_profile["email"],
-                    candidate_name=candidate_profile.get("full_name") or "Candidate",
-                    role_title=(role or {}).get("title") or "Technical Role",
-                    application_id=application_id,
-                    round_number=2,
-                    passed=False,
-                    reason=f"Assessment score of {final_score:g}% was below the 50% minimum threshold.",
-                )
-        except Exception as mail_err:
-            logger.warning("Could not dispatch Round 2 fail email: %s", mail_err)
-
-    get_supabase().table("application_events").insert(
+    events.append(
         {
-            "application_id": application_id,
-            "actor_id": candidate_user["user_id"],
             "action": "round_2_completed",
             "from_status": "Pending",
             "to_status": display_status,
@@ -4257,7 +4290,52 @@ def submit_quiz_for_application(
                 "bank_coding_count": audit_details.get("bank_coding_count"),
             },
         }
-    ).execute()
+    )
+
+    _persist_round2_submission(
+        get_supabase(),
+        application_id,
+        str(candidate_user.get("user_id") or ""),
+        round2_payload=round2_payload,
+        application_patch=application_patch,
+        round3_payload=round3_payload,
+        events=events,
+    )
+
+    if email_kind == "passed":
+        try:
+            from backend.services.email_service import send_round_outcome_email
+            from backend.services.applications import _fetch_profile
+            candidate_profile = _fetch_profile(application.get("candidate_id"))
+            if candidate_profile and candidate_profile.get("email"):
+                send_round_outcome_email(
+                    candidate_email=candidate_profile["email"],
+                    candidate_name=candidate_profile.get("full_name") or "Candidate",
+                    role_title=(role or {}).get("title") or "Technical Role",
+                    application_id=application_id,
+                    round_number=2,
+                    passed=True,
+                )
+        except Exception as mail_err:
+            logger.warning("Could not dispatch Round 2 pass email: %s", mail_err)
+
+    elif email_kind == "auto_disqualified":
+        try:
+            from backend.services.email_service import send_round_outcome_email
+            from backend.services.applications import _fetch_profile
+            candidate_profile = _fetch_profile(application.get("candidate_id"))
+            if candidate_profile and candidate_profile.get("email"):
+                send_round_outcome_email(
+                    candidate_email=candidate_profile["email"],
+                    candidate_name=candidate_profile.get("full_name") or "Candidate",
+                    role_title=(role or {}).get("title") or "Technical Role",
+                    application_id=application_id,
+                    round_number=2,
+                    passed=False,
+                    reason=f"Assessment score of {final_score:g}% was below the 50% minimum threshold.",
+                )
+        except Exception as mail_err:
+            logger.warning("Could not dispatch Round 2 fail email: %s", mail_err)
 
     invalidate_application_list_cache()
 
