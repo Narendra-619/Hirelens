@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     # "Open candidate portal" button points at localhost.
     frontend_url: str = "http://localhost:5173"
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+    # How long a candidate must wait before re-applying to the same job role
+    # after withdrawing, deleting, or being rejected (prevents delete/reapply gaming).
+    reapply_cooldown_days: int = 90
     max_upload_mb: int = 10
     resume_bucket: str = "resumes"
     hr_snapshots_bucket: str = "hr-snapshots"

@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import HTTPException, status
 
 from backend.config import ATS_SHORTLIST_MIN
+from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.db.client import get_supabase
 from backend.scoring_config import (
@@ -1186,6 +1187,148 @@ def _is_duplicate_application_error(exc: BaseException) -> bool:
     )
 
 
+def _reapply_cooldown_days() -> int:
+    try:
+        return max(0, int(getattr(get_settings(), "reapply_cooldown_days", 90) or 0))
+    except (TypeError, ValueError):
+        return 90
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _record_application_cooldown(candidate_id: str, job_role_id: str, reason: str) -> None:
+    """Records a per-role re-apply cooldown so withdraw/delete cannot reset eligibility."""
+    days = _reapply_cooldown_days()
+    if days <= 0 or not candidate_id or not job_role_id:
+        return
+    now_dt = datetime.now(timezone.utc)
+    cooldown_until = (now_dt + timedelta(days=days)).isoformat()
+    try:
+        get_supabase().table("application_cooldowns").insert(
+            {
+                "candidate_id": candidate_id,
+                "job_role_id": job_role_id,
+                "reason": reason,
+                "cooldown_until": cooldown_until,
+                "created_at": now_dt.isoformat(),
+            }
+        ).execute()
+    except Exception as exc:
+        logger.warning(
+            "Could not record application cooldown for candidate=%s role=%s: %s",
+            candidate_id,
+            job_role_id,
+            exc,
+        )
+
+
+def _clear_application_cooldown(candidate_id: str, job_role_id: str) -> None:
+    """Clears cooldown entries on explicit admin reset."""
+    if not candidate_id or not job_role_id:
+        return
+    try:
+        (
+            get_supabase()
+            .table("application_cooldowns")
+            .delete()
+            .eq("candidate_id", candidate_id)
+            .eq("job_role_id", job_role_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.debug(
+            "Could not clear application cooldown for candidate=%s role=%s: %s",
+            candidate_id,
+            job_role_id,
+            exc,
+        )
+
+
+def _enforce_reapply_cooldown(candidate_id: str, job_role_id: str) -> None:
+    """Blocks re-applying to the same role while inside the cooldown window."""
+    days = _reapply_cooldown_days()
+    if days <= 0 or not candidate_id or not job_role_id:
+        return
+    now_dt = datetime.now(timezone.utc)
+    sb = get_supabase()
+
+    # 1. Dedicated cooldown ledger (catches candidate-deleted applications).
+    try:
+        cd_rows = (
+            sb.table("application_cooldowns")
+            .select("cooldown_until, reason")
+            .eq("candidate_id", candidate_id)
+            .eq("job_role_id", job_role_id)
+            .gt("cooldown_until", now_dt.isoformat())
+            .order("cooldown_until", desc=True)
+            .limit(1)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.debug("Cooldown ledger lookup skipped: %s", exc)
+        cd_rows = []
+
+    if cd_rows and isinstance(cd_rows[0], dict):
+        until_dt = _parse_iso_utc(cd_rows[0].get("cooldown_until"))
+        if until_dt and until_dt > now_dt:
+            until_label = until_dt.strftime("%Y-%m-%d")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"You recently withdrew or deleted an application for this role. "
+                    f"You can re-apply after {until_label} ({days}-day cooldown)."
+                ),
+            )
+
+    # 2. Existing Withdrawn / Rejected application rows (fallback even without migration 019).
+    cutoff_dt = now_dt - timedelta(days=days)
+    try:
+        prior_rows = (
+            sb.table("applications")
+            .select("decision_status, withdrawn_at, updated_at, created_at")
+            .eq("candidate_id", candidate_id)
+            .eq("job_role_id", job_role_id)
+            .in_("decision_status", ["Withdrawn", "Rejected"])
+            .order("created_at", desc=True)
+            .limit(5)
+            .execute()
+        ).data or []
+    except Exception as exc:
+        logger.debug("Prior withdrawn/rejected cooldown check skipped: %s", exc)
+        prior_rows = []
+
+    for row in prior_rows:
+        if not isinstance(row, dict):
+            continue
+        status_label = str(row.get("decision_status") or "").strip().lower()
+        anchor_raw = (
+            row.get("withdrawn_at")
+            if status_label == "withdrawn"
+            else None
+        ) or row.get("updated_at") or row.get("created_at")
+        anchor_dt = _parse_iso_utc(anchor_raw)
+        if anchor_dt and anchor_dt > cutoff_dt:
+            until_label = (anchor_dt + timedelta(days=days)).strftime("%Y-%m-%d")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"You have a recent {status_label or 'closed'} application for this role. "
+                    f"You can re-apply after {until_label} ({days}-day cooldown)."
+                ),
+            )
+
+
 async def create_application(
     candidate: dict,
     role_id: str,
@@ -1233,6 +1376,8 @@ async def create_application(
                 status_code=409,
                 detail="You already have an active application for this role.",
             )
+
+        _enforce_reapply_cooldown(candidate["user_id"], role_id)
 
         app_id = str(uuid.uuid4())
         logger.info(
@@ -1544,6 +1689,11 @@ def withdraw_application(application_id: str, candidate: dict) -> dict:
             "to_status": "Withdrawn",
         }
     ).execute()
+    _record_application_cooldown(
+        str(application.get("candidate_id") or candidate["user_id"]),
+        str(application.get("job_role_id") or ""),
+        "withdrawn",
+    )
     invalidate_application_list_cache()
     return {"id": application_id, "decision_status": "Withdrawn", "current_stage": "Closed"}
 
@@ -1787,6 +1937,13 @@ def delete_application(application_id: str, actor: dict, allow_any: bool = False
                 "The application record could not be deleted from the database. Please try again."
             ),
         ) from exc
+
+    cand_id = str(application.get("candidate_id") or "")
+    role_id = str(application.get("job_role_id") or "")
+    if allow_any:
+        _clear_application_cooldown(cand_id, role_id)
+    else:
+        _record_application_cooldown(cand_id, role_id, "deleted")
 
     resume_removed = False
     if storage_path:

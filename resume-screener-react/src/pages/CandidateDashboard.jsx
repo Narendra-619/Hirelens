@@ -841,7 +841,7 @@ export default function CandidateDashboard() {
                         <strong>Warning: This action is permanent and cannot be undone.</strong> Your uploaded resume file, deterministic ATS scores, AI evaluation report, and technical assessment history will be completely removed.
                     </div>
                     <p className="m-0 text-xs text-slate-500">
-                        To reapply for this job role later, you will need to start a new application from scratch.
+                        Deleting an application starts a 90-day cooldown before you can re-apply to this role.
                     </p>
                 </div>
             </ConfirmModal>
