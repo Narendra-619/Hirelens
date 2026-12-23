@@ -875,8 +875,8 @@ textarea {
     display: none;
     flex-direction: column;
     justify-content: space-between;
-    gap: 2rem;
-    padding: clamp(2rem, 5vw, 5rem);
+    gap: 1.5rem;
+    padding: clamp(1.5rem, 3vw, 2.75rem) clamp(2rem, 4.5vw, 4.25rem);
     border-right: 1px solid #292624;
     background-color: #1a1817;
     background-image: radial-gradient(rgba(250, 248, 244, 0.09) 1px, transparent 1px);
@@ -893,7 +893,7 @@ textarea {
 .auth-story h1 {
     max-width: 640px;
     font-family: var(--font-display);
-    font-size: clamp(2.6rem, 5vw, 4.25rem);
+    font-size: clamp(2.35rem, 3.8vw, 3.4rem);
     font-weight: 400;
     letter-spacing: -0.015em;
     line-height: 1.02;

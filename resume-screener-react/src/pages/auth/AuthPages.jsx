@@ -73,33 +73,70 @@ const ChevronDownIcon = ({ size = 12, className = '' }) => (
 /* Auth Layout                                                                */
 /* -------------------------------------------------------------------------- */
 
+const HIRING_ROUNDS = [
+    {
+        num: '01',
+        title: 'Resume Screening',
+        detail: 'Evidence-verified skill & experience scoring',
+    },
+    {
+        num: '02',
+        title: 'Technical Assessment',
+        detail: 'Timed MCQs & 5-language Docker code sandbox',
+    },
+    {
+        num: '03',
+        title: 'Voice HR Interview',
+        detail: 'Spoken answers, rubric scoring & proctoring',
+    },
+];
+
 const AuthLayout = ({ children }) => (
-    <div className="min-h-screen grid lg:grid-cols-[1.05fr_0.95fr] bg-slate-50 font-sans">
+    <div className="min-h-screen grid lg:grid-cols-[1.08fr_0.92fr] bg-slate-50 font-sans">
         {/* Left Branding Showcase */}
-        <section className="auth-story hidden lg:flex">
-            <Link to="/" className="flex items-center gap-2 font-semibold text-white tracking-tight" title="HireLens Home">
-                <BrandMark size={30} className="text-white" />
+        <section className="auth-story hidden lg:flex lg:min-h-screen">
+            <Link to="/" className="flex items-center gap-2 font-semibold text-white tracking-tight w-fit" title="HireLens Home">
+                <BrandMark size={28} className="text-white" />
                 <span className="text-lg font-semibold">HireLens</span>
             </Link>
 
-            <div className="max-w-lg my-auto py-12">
-                <span className="eyebrow text-indigo-400 mb-3">Talent assessment system</span>
+            <div className="max-w-lg my-auto py-4">
+                <span className="eyebrow text-indigo-400 mb-2.5">End-to-end hiring pipeline</span>
                 <h1>
                     See the fit before<br />the first interview.
                 </h1>
-                <p className="mt-5">
-                    Deterministic ATS scoring, proctored technical assessments, and structured HR interviews in one hiring record.
+                <p className="mt-4 text-[0.95rem] leading-relaxed">
+                    Verified resume screening, sandboxed coding tests, and proctored voice HR interviews in one hiring record.
                 </p>
 
-                <div className="mt-9 rounded-[10px] border border-white/10 bg-white/[0.04] p-4">
-                    <div className="flex items-start justify-between gap-4">
-                        <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-9 h-9 rounded-full bg-white/10 text-white flex items-center justify-center text-xs font-semibold shrink-0">
+                {/* 3-Round Pipeline Summary */}
+                <ol className="mt-6 space-y-2.5">
+                    {HIRING_ROUNDS.map((round) => (
+                        <li
+                            key={round.num}
+                            className="flex items-start gap-3 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3.5 py-2.5"
+                        >
+                            <span className="mt-0.5 font-mono text-[11px] font-semibold text-emerald-400 tabular-nums shrink-0">
+                                {round.num}
+                            </span>
+                            <div className="min-w-0">
+                                <div className="text-[13px] font-semibold text-white leading-tight">{round.title}</div>
+                                <div className="text-[11px] text-slate-400 leading-snug mt-0.5">{round.detail}</div>
+                            </div>
+                        </li>
+                    ))}
+                </ol>
+
+                {/* Compact Sample Record Across All 3 Rounds */}
+                <div className="mt-5 rounded-[10px] border border-white/10 bg-white/[0.04] p-3.5">
+                    <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center text-[11px] font-semibold shrink-0">
                                 AM
                             </span>
                             <div className="min-w-0">
-                                <div className="text-sm font-semibold text-white truncate">Aarav Mehta</div>
-                                <div className="text-[11px] text-slate-400 truncate">AI/ML Engineer &middot; 6 yrs experience</div>
+                                <div className="text-[13px] font-semibold text-white truncate leading-tight">Aarav Mehta</div>
+                                <div className="text-[11px] text-slate-400 truncate">AI/ML Engineer &middot; 6 yrs exp</div>
                             </div>
                         </div>
                         <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 shrink-0">
@@ -108,29 +145,24 @@ const AuthLayout = ({ children }) => (
                         </span>
                     </div>
 
-                    <div className="mt-5 flex items-end justify-between gap-4">
+                    <div className="mt-3 grid grid-cols-3 gap-2 border-t border-white/10 pt-3 text-[11px]">
                         <div>
-                            <span className="text-[11px] text-slate-400">ATS score</span>
-                            <div className="text-2xl font-semibold tabular-nums text-white leading-none mt-1">
-                                90.4<span className="text-sm font-normal text-slate-400">/100</span>
-                            </div>
+                            <div className="text-slate-400">R1 ATS</div>
+                            <div className="font-semibold text-white tabular-nums mt-0.5">90.4/100</div>
                         </div>
-                        <div className="text-[11px] text-slate-400 tabular-nums">
-                            <span className="text-emerald-400">R1</span> &middot; <span className="text-emerald-400">R2</span> &middot; <span className="text-slate-500">R3</span>
+                        <div>
+                            <div className="text-slate-400">R2 Coding</div>
+                            <div className="font-semibold text-white tabular-nums mt-0.5">2/2 passed</div>
+                        </div>
+                        <div>
+                            <div className="text-slate-400">R3 HR Voice</div>
+                            <div className="font-semibold text-emerald-300 mt-0.5">Advance &middot; SAFE</div>
                         </div>
                     </div>
-
-                    <div className="mt-3 h-1 overflow-hidden rounded-full bg-white/10">
-                        <div className="h-full w-[90%] rounded-full bg-emerald-400" />
-                    </div>
-
-                    <p className="mt-3 border-t border-white/10 pt-3 text-[11px] leading-relaxed text-slate-400">
-                        &ldquo;Led migration of 12 services to Kubernetes, cutting deploy time by 68%.&rdquo;
-                    </p>
                 </div>
             </div>
 
-            <div className="flex justify-between items-center text-xs text-slate-500 pt-6 border-t border-white/10">
+            <div className="flex justify-between items-center text-xs text-slate-500 pt-4 border-t border-white/10">
                 <span>&copy; {new Date().getFullYear()} HireLens Technologies Inc.</span>
                 <div className="flex gap-4">
                     <Link to="/terms" className="hover:text-slate-300 transition-colors">Terms</Link>
@@ -141,9 +173,18 @@ const AuthLayout = ({ children }) => (
         </section>
 
         {/* Right Form Panel */}
-        <section className="auth-panel min-h-screen">
+        <section className="auth-panel min-h-screen flex-col gap-5">
+            <Link to="/" className="flex lg:hidden items-center gap-2 font-semibold text-slate-900 tracking-tight" title="HireLens Home">
+                <BrandMark size={26} className="text-slate-900" />
+                <span className="text-base font-semibold">HireLens</span>
+            </Link>
             <div className="auth-card w-full bg-white rounded-[10px] border border-slate-200 p-8">
                 {children}
+            </div>
+            <div className="flex items-center gap-4 text-[11px] text-slate-500">
+                <Link to="/privacy" className="hover:text-slate-700 transition-colors">Privacy Policy</Link>
+                <span>&middot;</span>
+                <Link to="/terms" className="hover:text-slate-700 transition-colors">Terms of Service</Link>
             </div>
         </section>
     </div>
@@ -252,7 +293,7 @@ export function LoginPage() {
                     Welcome back
                 </span>
                 <h2 className="text-2xl font-semibold tracking-tight text-slate-900 m-0">Sign in</h2>
-                <p className="text-xs text-slate-500 mt-1">Sign in with the email and password you registered with.</p>
+                <p className="text-xs text-slate-500 mt-1">For candidates and hiring teams &mdash; use your registered email.</p>
             </div>
             {resetSuccess ? (
                 <div className="mb-4">
