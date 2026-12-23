@@ -68,7 +68,7 @@ def test_round_outcome_email_pass_and_fail():
         )
         assert mock_dispatch.called
         kwargs = mock_dispatch.call_args[1]
-        assert "Passed" in kwargs["subject"] or "cleared" in kwargs["subject"]
+        assert "passed" in kwargs["subject"].lower() or "cleared" in kwargs["subject"].lower()
         assert "/dashboard" in kwargs["text_body"]
 
         # Fail outcome

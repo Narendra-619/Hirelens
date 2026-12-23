@@ -1,3 +1,4 @@
+import html
 import logging
 import smtplib
 from datetime import datetime, timezone
@@ -80,6 +81,59 @@ def _send_via_brevo_api(to_email: str, subject: str, html_body: str, text_body: 
     return False
 
 
+def _esc(value: object) -> str:
+    """Escapes untrusted text before placing it inside email HTML."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _format_email_timestamp(value: str) -> str:
+    """Formats ISO timestamps for humans (e.g. 'Dec 24, 2026 at 09:15 UTC')."""
+    text = str(value or "").strip()
+    if not text:
+        return "To be confirmed"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    utc_dt = parsed.astimezone(timezone.utc)
+    return f"{utc_dt.strftime('%b')} {utc_dt.day}, {utc_dt.year} at {utc_dt.strftime('%H:%M')} UTC"
+
+
+def _send_via_smtp(to_email: str, subject: str, html_body: str, text_body: str) -> tuple[bool, str]:
+    """Attempts SMTP delivery when SMTP credentials are configured."""
+    settings = get_settings()
+    smtp_host = getattr(settings, "smtp_host", None)
+    smtp_port = getattr(settings, "smtp_port", 587)
+    smtp_user = getattr(settings, "smtp_user", None)
+    smtp_password = getattr(settings, "smtp_password", None)
+    sender = (
+        getattr(settings, "smtp_from_email", None)
+        or getattr(settings, "email", None)
+        or "noreply@hirelens.com"
+    )
+    if not (smtp_host and smtp_user and smtp_password):
+        return False, ""
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = to_email
+        msg.attach(MIMEText(text_body, "plain"))
+        msg.attach(MIMEText(html_body, "html"))
+
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        logger.info("Successfully sent '%s' email to %s", subject, to_email)
+        return True, f"Dispatched live email via SMTP {smtp_host}:{smtp_port}"
+    except Exception as exc:
+        logger.warning("SMTP email dispatch failed: %s. Recorded to email dispatch log.", exc)
+        return False, f"SMTP dispatch failed ({exc}); logged to persistent audit dispatch queue."
+
+
 def _dispatch_email(
     to_email: str,
     subject: str,
@@ -92,42 +146,23 @@ def _dispatch_email(
     metadata_extra: dict | None = None,
 ) -> bool:
     """Dispatches an email via Brevo API/SMTP if configured, logs to persistent audit file, and records event to Supabase."""
-    settings = get_settings()
-    smtp_host = getattr(settings, "smtp_host", None)
-    smtp_port = getattr(settings, "smtp_port", 587)
-    smtp_user = getattr(settings, "smtp_user", None)
-    smtp_password = getattr(settings, "smtp_password", None)
-    sender = getattr(settings, "smtp_from_email", "noreply@hirelens.com")
-
     sent_via_smtp = False
     status_detail = ""
 
-    # 1. Try Brevo API first
+    # 1. Try Brevo API first, then SMTP fallback
     if _send_via_brevo_api(to_email, subject, html_body, text_body):
         sent_via_smtp = True
         status_detail = "Dispatched live email via Brevo API"
-    elif smtp_host and smtp_user and smtp_password:
-        try:
-            msg = MIMEMultipart("alternative")
-            msg["Subject"] = subject
-            msg["From"] = sender
-            msg["To"] = to_email
-            msg.attach(MIMEText(text_body, "plain"))
-            msg.attach(MIMEText(html_body, "html"))
-
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                server.starttls()
-                server.login(smtp_user, smtp_password)
-                server.send_message(msg)
-            sent_via_smtp = True
-            status_detail = f"Dispatched live email via SMTP {smtp_host}:{smtp_port}"
-            logger.info("Successfully sent '%s' email to %s", subject, to_email)
-        except Exception as exc:
-            logger.warning("SMTP email dispatch failed: %s. Recorded to email dispatch log.", exc)
-            status_detail = f"SMTP dispatch failed ({exc}); logged to persistent audit dispatch queue."
     else:
-        status_detail = "Live email not dispatched; generated and logged to audit dispatch queue."
-        logger.info("[EMAIL-DISPATCH] '%s' generated for %s (%s)", subject, to_email, role_title)
+        smtp_sent, smtp_detail = _send_via_smtp(to_email, subject, html_body, text_body)
+        if smtp_sent:
+            sent_via_smtp = True
+            status_detail = smtp_detail
+        elif smtp_detail:
+            status_detail = smtp_detail
+        else:
+            status_detail = "Live email not dispatched; generated and logged to audit dispatch queue."
+            logger.info("[EMAIL-DISPATCH] '%s' generated for %s (%s)", subject, to_email, role_title)
 
     _log_email_dispatch(
         to_email=to_email,
@@ -161,22 +196,24 @@ def _dispatch_email(
 
 
 def _simple_email_html(title: str, body_html: str, footer: str = "") -> str:
-    """Minimal, mobile-safe email shell: single column, fluid width, viewport meta."""
+    """Minimal, mobile-safe email shell matching HireLens warm-neutral brand."""
+    safe_title = _esc(title)
+    safe_footer = _esc(footer) if footer else "Sent by HireLens."
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title}</title>
+  <title>{safe_title}</title>
 </head>
-<body style="margin: 0; padding: 0; background-color: #f6f7f9;">
-  <div style="max-width: 520px; margin: 0 auto; padding: 24px 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color: #1e293b; font-size: 15px; line-height: 1.6;">
-    <div style="padding-bottom: 14px; font-size: 13px; font-weight: 600; color: #475569;">HireLens</div>
-    <div style="background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 24px;">
+<body style="margin: 0; padding: 0; background-color: #faf8f4;">
+  <div style="max-width: 520px; margin: 0 auto; padding: 28px 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color: #1a1817; font-size: 15px; line-height: 1.6;">
+    <div style="padding-bottom: 14px; font-size: 14px; font-weight: 600; color: #1a1817; letter-spacing: -0.01em;">HireLens</div>
+    <div style="background-color: #ffffff; border: 1px solid #e5e0d8; border-radius: 8px; padding: 26px 24px;">
       {body_html}
     </div>
-    <div style="padding-top: 14px; font-size: 12px; color: #64748b;">
-      {footer or 'This is an automated message from HireLens.'}
+    <div style="padding-top: 14px; font-size: 12px; color: #78736b;">
+      {safe_footer}
     </div>
   </div>
 </body>
@@ -184,11 +221,13 @@ def _simple_email_html(title: str, body_html: str, footer: str = "") -> str:
 
 
 def _email_button(label: str, url: str) -> str:
+    safe_label = _esc(label)
+    safe_url = _esc(url)
     return (
-        f'<p style="margin: 20px 0;">'
-        f'<a href="{url}" style="display: inline-block; background-color: #0f172a; color: #ffffff; '
+        f'<p style="margin: 22px 0 18px;">'
+        f'<a href="{safe_url}" style="display: inline-block; background-color: #1a1817; color: #faf8f4; '
         f'text-decoration: none; font-size: 14px; font-weight: 600; padding: 10px 18px; border-radius: 6px;">'
-        f'{label}</a></p>'
+        f'{safe_label}</a></p>'
     )
 
 
@@ -199,25 +238,26 @@ def send_round2_invitation_email(
     application_id: str,
     expires_at: str,
 ) -> bool:
-    """Dispatches a formal Round 2 Technical Assessment invitation email directing the candidate to their portal."""
+    """Dispatches a Round 2 Technical Assessment invitation email directing the candidate to their portal."""
     settings = get_settings()
-    subject = f"Round 2 assessment - {role_title}"
+    subject = f"Round 2 assessment — {role_title}"
     frontend_base = (settings.frontend_url or "").rstrip("/")
     portal_link = f"{frontend_base}/dashboard"
+    readable_expiry = _format_email_timestamp(expires_at)
 
-    text_body = f"""Hello {candidate_name},
+    text_body = f"""Hi {candidate_name},
 
-Thanks for applying for the {role_title} role. Your resume has been shortlisted, and we would like you to take the next step.
+Thanks for applying for the {role_title} role. Your resume has been shortlisted, and you're invited to the next step.
 
 Round 2: Technical Assessment
 - 20 questions (18 multiple choice, 2 coding)
-- 60 minutes
-- Available until {expires_at}
+- 60 minutes once you start
+- Available until {readable_expiry}
 
-Start the assessment from your candidate portal:
+Open your portal to begin:
 {portal_link}
 
-Please use a desktop or laptop with a working webcam and microphone.
+Please use a laptop or desktop with a working webcam and microphone.
 
 HireLens Hiring Team
 """
@@ -225,20 +265,19 @@ HireLens Hiring Team
     html_body = _simple_email_html(
         title="Round 2 invitation",
         body_html=f"""
-      <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">You're invited to Round 2</h2>
-      <p style="margin: 0 0 12px;">Hello {candidate_name},</p>
+      <h2 style="margin: 0 0 12px; font-size: 19px; color: #1a1817; font-weight: 600;">Round 2 assessment</h2>
+      <p style="margin: 0 0 12px;">Hi {_esc(candidate_name)},</p>
       <p style="margin: 0 0 16px;">
-        Thanks for applying for the <strong>{role_title}</strong> role. Your resume has been shortlisted, and we would like you to take the next step.
+        Thanks for applying for the <strong>{_esc(role_title)}</strong> role. Your resume has been shortlisted, and you're invited to the next step.
       </p>
-      <p style="margin: 0 0 6px; font-weight: 600; color: #0f172a;">Technical Assessment</p>
-      <ul style="margin: 0 0 4px; padding-left: 20px;">
-        <li>20 questions: 18 multiple choice, 2 coding</li>
-        <li>60 minutes</li>
-        <li>Available until {expires_at}</li>
+      <ul style="margin: 0 0 4px; padding-left: 20px; color: #44403c;">
+        <li>20 questions (18 multiple choice, 2 coding)</li>
+        <li>60 minutes once you start</li>
+        <li>Available until {_esc(readable_expiry)}</li>
       </ul>
       {_email_button('Open candidate portal', portal_link)}
-      <p style="margin: 0; font-size: 13px; color: #64748b;">
-        Please use a desktop or laptop with a working webcam and microphone.
+      <p style="margin: 0; font-size: 13px; color: #78736b;">
+        Please use a laptop or desktop with a working webcam and microphone.
       </p>
     """,
     )
@@ -270,32 +309,34 @@ def send_round_outcome_email(
     frontend_base = (settings.frontend_url or "").rstrip("/")
     portal_link = f"{frontend_base}/dashboard"
     round_names = {
-        1: "Resume Screening (ATS)",
+        1: "Resume Screening",
         2: "Technical Assessment",
-        3: "Spoken HR Interview",
+        3: "Voice HR Interview",
         4: "Final Review",
     }
     r_name = round_names.get(round_number, f"Round {round_number}")
 
     if passed:
-        subject = f"You Passed {r_name} - {role_title}"
+        subject = f"You passed {r_name} — {role_title}"
         action_event = f"round_{round_number}_passed_email_sent"
         headline = f"You passed {r_name}"
-        intro = f"Good news, {candidate_name}. You passed {r_name} for the {role_title} role."
-        next_step_desc = "Log in to your candidate portal to see your score and what happens next."
+        intro_text = f"You passed {r_name} for the {role_title} role."
+        intro_html = f"You passed {_esc(r_name)} for the <strong>{_esc(role_title)}</strong> role."
+        next_step_desc = "Sign in to your portal to see your score and the next step."
     else:
         subject = f"Update on your {role_title} application"
         action_event = f"round_{round_number}_failed_email_sent"
         headline = f"Update on {r_name}"
-        intro = f"Hello {candidate_name}. Thank you for completing {r_name} for the {role_title} role."
+        intro_text = f"Thank you for completing {r_name} for the {role_title} role."
+        intro_html = f"Thank you for completing {_esc(r_name)} for the <strong>{_esc(role_title)}</strong> role."
         next_step_desc = (
             "We won't be moving forward with your application this time. "
-            "You can view your scorecard and feedback in your candidate portal."
+            "Your scorecard and notes are available in your portal."
         )
 
-    text_body = f"""Hello {candidate_name},
+    text_body = f"""Hi {candidate_name},
 
-{intro}
+{intro_text}
 
 {next_step_desc}
 
@@ -307,9 +348,10 @@ HireLens Hiring Team
     html_body = _simple_email_html(
         title=headline,
         body_html=f"""
-      <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">{headline}</h2>
-      <p style="margin: 0 0 12px;">{intro}</p>
-      <p style="margin: 0 0 4px;">{next_step_desc}</p>
+      <h2 style="margin: 0 0 12px; font-size: 19px; color: #1a1817; font-weight: 600;">{_esc(headline)}</h2>
+      <p style="margin: 0 0 12px;">Hi {_esc(candidate_name)},</p>
+      <p style="margin: 0 0 12px;">{intro_html}</p>
+      <p style="margin: 0 0 4px;">{_esc(next_step_desc)}</p>
       {_email_button('Open candidate portal', portal_link)}
     """,
     )
@@ -340,47 +382,64 @@ def send_final_interview_invitation_email(
     poc_email: str = "",
     notes: str = "",
 ) -> bool:
-    """Dispatches a formal Final In-Person / Partner Interview invitation email to successful candidates."""
-    subject = f"Final interview invitation - {role_title}"
+    """Dispatches a Final Interview invitation email to shortlisted candidates."""
+    subject = f"Final interview — {role_title}"
 
-    display_date = interview_date or "To be mutually scheduled"
-    display_time = interview_time or "Morning session"
-    display_location = interview_location or "HireLens Regional Headquarters / Virtual Partner Room"
-    display_poc = f"{poc_name} ({poc_email})" if poc_name and poc_email else (poc_name or poc_email or "Recruitment Coordination Team")
-    score_display = f"{composite_score:g}%" if composite_score is not None else "Top Tier"
+    display_date = interview_date or "To be confirmed"
+    display_time = interview_time or "To be confirmed"
+    display_location = interview_location or "To be confirmed"
+    display_poc = (
+        f"{poc_name} ({poc_email})"
+        if poc_name and poc_email
+        else (poc_name or poc_email or "Hiring team")
+    )
+    score_line = f"Overall score: {composite_score:g}%" if composite_score is not None else ""
+    reply_line = (
+        f"Please reply to {poc_email} to confirm your availability."
+        if poc_email
+        else "Please reply to confirm your availability."
+    )
 
-    text_body = f"""Hello {candidate_name},
-
-We would like to invite you to the final interview for the {role_title} role.
-
-Date: {display_date}
-Time: {display_time}
-Location: {display_location}
-Contact: {display_poc}
-
-{notes or "Please bring a valid photo ID."}
-
-Please reply to this email to confirm your availability.
-
-HireLens Hiring Team
-"""
+    text_lines = [
+        f"Hi {candidate_name},",
+        "",
+        f"We'd like to invite you to a final interview for the {role_title} role.",
+        "",
+        f"Date: {display_date}",
+        f"Time: {display_time}",
+        f"Location: {display_location}",
+        f"Contact: {display_poc}",
+    ]
+    if score_line:
+        text_lines.append(score_line)
+    if notes:
+        text_lines.extend(["", notes])
+    text_lines.extend(["", reply_line, "", "HireLens Hiring Team"])
+    text_body = "\n".join(text_lines) + "\n"
 
     notes_html = (
-        f'<p style="margin: 12px 0 0; font-size: 13px; color: #475569;">{notes}</p>' if notes else ""
+        f'<p style="margin: 14px 0 0; font-size: 14px; color: #44403c;">{_esc(notes)}</p>'
+        if notes else ""
+    )
+    score_html = (
+        f'<p style="margin: 12px 0 0; font-size: 14px; color: #44403c;">Overall score: <strong>{_esc(f"{composite_score:g}%")}</strong></p>'
+        if composite_score is not None else ""
     )
     html_body = _simple_email_html(
-        title="Final interview invitation",
+        title="Final interview",
         body_html=f"""
-      <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">Final interview invitation</h2>
-      <p style="margin: 0 0 16px;">Hello {candidate_name}, we would like to invite you to the final interview for the <strong>{role_title}</strong> role.</p>
-      <p style="margin: 0 0 6px; font-weight: 600; color: #0f172a;">Interview details</p>
-      <p style="margin: 0;">Date: {display_date}</p>
-      <p style="margin: 0;">Time: {display_time}</p>
-      <p style="margin: 0;">Location: {display_location}</p>
-      <p style="margin: 0;">Contact: {display_poc}</p>
+      <h2 style="margin: 0 0 12px; font-size: 19px; color: #1a1817; font-weight: 600;">Final interview</h2>
+      <p style="margin: 0 0 12px;">Hi {_esc(candidate_name)},</p>
+      <p style="margin: 0 0 16px;">We'd like to invite you to a final interview for the <strong>{_esc(role_title)}</strong> role.</p>
+      <div style="border-top: 1px solid #e5e0d8; border-bottom: 1px solid #e5e0d8; padding: 12px 0; font-size: 14px; color: #44403c;">
+        <p style="margin: 0 0 4px;"><strong style="color: #1a1817;">Date:</strong> {_esc(display_date)}</p>
+        <p style="margin: 0 0 4px;"><strong style="color: #1a1817;">Time:</strong> {_esc(display_time)}</p>
+        <p style="margin: 0 0 4px;"><strong style="color: #1a1817;">Location:</strong> {_esc(display_location)}</p>
+        <p style="margin: 0;"><strong style="color: #1a1817;">Contact:</strong> {_esc(display_poc)}</p>
+      </div>
+      {score_html}
       {notes_html}
-      <p style="margin: 16px 0 0;">Your overall score: <strong>{score_display}</strong></p>
-      <p style="margin: 16px 0 0;">Please reply to this email to confirm your availability.</p>
+      <p style="margin: 16px 0 0;">{_esc(reply_line)}</p>
     """,
         footer=f"Application ID: {application_id}",
     )
@@ -414,71 +473,64 @@ def send_constructive_rejection_email(
     composite_score: float | None = None,
     recruiter_note: str = "",
 ) -> bool:
-    """Dispatches an empathetic, constructive feedback email to candidates who completed all rounds but were not selected."""
+    """Dispatches a clear, respectful rejection email with real feedback when available."""
     subject = f"Update on your {role_title} application"
 
-    clean_strengths = [s for s in (strengths or []) if s and len(s) > 3][:3]
-    clean_growth = [g for g in (growth_areas or []) if g and len(g) > 3][:3]
-
-    if not clean_strengths:
-        clean_strengths = [
-            "You completed every stage of the hiring process.",
-            "You showed solid core computer science fundamentals.",
-        ]
-    if not clean_growth:
-        clean_growth = [
-            "Practise more timed algorithm problems.",
-            "Add more depth to your hands-on project work.",
-        ]
-
+    clean_strengths = [str(s).strip() for s in (strengths or []) if str(s or "").strip() and len(str(s).strip()) > 3][:3]
+    clean_growth = [str(g).strip() for g in (growth_areas or []) if str(g or "").strip() and len(str(g).strip()) > 3][:3]
     score_line = f"Your overall score was {composite_score:g}%." if composite_score is not None else ""
 
-    text_body = f"""Hello {candidate_name},
-
-Thank you for applying for the {role_title} role and for completing our assessments. We won't be moving forward with your application this time.
-{score_line}
-
-What went well:
-"""
-    for s in clean_strengths:
-        text_body += f"- {s}\n"
-
-    text_body += "\nAreas to work on:\n"
-    for g in clean_growth:
-        text_body += f"- {g}\n"
-
+    text_lines = [
+        f"Hi {candidate_name},",
+        "",
+        f"Thanks for applying for the {role_title} role and taking the time to go through our assessments. We won't be moving forward with your application this time.",
+    ]
+    if score_line:
+        text_lines.append(score_line)
+    if clean_strengths:
+        text_lines.extend(["", "What went well:"])
+        text_lines.extend([f"- {s}" for s in clean_strengths])
+    if clean_growth:
+        text_lines.extend(["", "Areas to focus on:"])
+        text_lines.extend([f"- {g}" for g in clean_growth])
     if recruiter_note:
-        text_body += f"\nNote from the hiring team:\n{recruiter_note}\n"
+        text_lines.extend(["", "Note from the hiring team:", recruiter_note])
+    text_lines.extend(["", "We appreciate your interest and wish you the best in your search.", "", "HireLens Hiring Team"])
+    text_body = "\n".join(text_lines) + "\n"
 
-    text_body += """
-We'll keep your profile on file and encourage you to apply again in the future.
-
-HireLens Hiring Team
-"""
-
-    strengths_html = "".join([f"<li style=\"margin-bottom: 4px;\">{s}</li>" for s in clean_strengths])
-    growth_html = "".join([f"<li style=\"margin-bottom: 4px;\">{g}</li>" for g in clean_growth])
-    score_html = f"<p style=\"margin: 0 0 12px;\">{score_line}</p>" if score_line else ""
+    strengths_html = ""
+    if clean_strengths:
+        items = "".join(f'<li style="margin-bottom: 4px;">{_esc(s)}</li>' for s in clean_strengths)
+        strengths_html = (
+            '<p style="margin: 14px 0 4px; font-weight: 600; color: #1a1817;">What went well</p>'
+            f'<ul style="margin: 0; padding-left: 20px; color: #44403c;">{items}</ul>'
+        )
+    growth_html = ""
+    if clean_growth:
+        items = "".join(f'<li style="margin-bottom: 4px;">{_esc(g)}</li>' for g in clean_growth)
+        growth_html = (
+            '<p style="margin: 14px 0 4px; font-weight: 600; color: #1a1817;">Areas to focus on</p>'
+            f'<ul style="margin: 0; padding-left: 20px; color: #44403c;">{items}</ul>'
+        )
+    score_html = f'<p style="margin: 0 0 12px;">{_esc(score_line)}</p>' if score_line else ""
     note_html = (
-        f'<p style="margin: 16px 0 0; font-size: 14px;"><strong>Note from the hiring team:</strong> {recruiter_note}</p>'
+        f'<p style="margin: 16px 0 0; font-size: 14px; color: #44403c;"><strong style="color: #1a1817;">Note from the hiring team:</strong> {_esc(recruiter_note)}</p>'
         if recruiter_note else ""
     )
 
     html_body = _simple_email_html(
         title=f"Update on your {role_title} application",
         body_html=f"""
-      <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">Update on your application</h2>
-      <p style="margin: 0 0 12px;">Hello {candidate_name},</p>
+      <h2 style="margin: 0 0 12px; font-size: 19px; color: #1a1817; font-weight: 600;">Update on your application</h2>
+      <p style="margin: 0 0 12px;">Hi {_esc(candidate_name)},</p>
       <p style="margin: 0 0 12px;">
-        Thank you for applying for the <strong>{role_title}</strong> role and for completing our assessments. We won't be moving forward with your application this time.
+        Thanks for applying for the <strong>{_esc(role_title)}</strong> role and taking the time to go through our assessments. We won't be moving forward with your application this time.
       </p>
       {score_html}
-      <p style="margin: 0 0 4px; font-weight: 600; color: #0f172a;">What went well</p>
-      <ul style="margin: 0 0 12px; padding-left: 20px;">{strengths_html}</ul>
-      <p style="margin: 0 0 4px; font-weight: 600; color: #0f172a;">Areas to work on</p>
-      <ul style="margin: 0; padding-left: 20px;">{growth_html}</ul>
+      {strengths_html}
+      {growth_html}
       {note_html}
-      <p style="margin: 16px 0 0; color: #475569;">We'll keep your profile on file and encourage you to apply again in the future.</p>
+      <p style="margin: 16px 0 0; color: #44403c;">We appreciate your interest and wish you the best in your search.</p>
     """,
         footer=f"Application ID: {application_id}",
     )
@@ -502,59 +554,48 @@ HireLens Hiring Team
 
 
 def dispatch_otp_email(to_email: str, otp_code: str, candidate_name: str = "") -> bool:
-    """Dispatches a 6-digit email verification code via Brevo API/SMTP and logs to audit file."""
+    """Dispatches a 6-digit email verification code via Brevo API or SMTP and logs to audit file."""
     name_display = candidate_name.strip() if candidate_name else to_email.split("@")[0]
-    # The code stays out of the subject line: subjects are written to the
-    # audit log file and to provider dashboards, where it would outlive the
-    # 10-minute validity window.
+    # Keep the code out of the subject line so it never lands in audit logs.
     subject = "Your HireLens email verification code"
 
-    text_body = f"""Hello {name_display},
+    text_body = f"""Hi {name_display},
 
-Your HireLens email verification code is: {otp_code}
+Your HireLens verification code is: {otp_code}
 
-Please enter this 6-digit code on the signup screen to verify your email address and activate your candidate account.
+Enter this code on the signup page to confirm your email address. It expires in 10 minutes.
 
-This code expires in 10 minutes. If you did not request this verification, you can safely ignore this email.
+If you didn't request this, you can ignore this email.
 
-Best regards,
-HireLens Talent Team
+HireLens
 """
 
-    html_body = f"""<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <title>Your HireLens Verification Code</title>
-</head>
-<body style="margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background-color: #f8fafc; color: #0f172a;">
-  <div style="max-width: 500px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1px solid #e2e8f0; padding: 32px; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);">
-    <div style="margin-bottom: 20px;">
-      <span style="font-weight: 800; font-size: 13px; color: #2563eb; letter-spacing: 0.07em; text-transform: uppercase;">HireLens Verification</span>
-    </div>
-    <h2 style="margin: 0 0 12px; font-size: 22px; font-weight: 700; color: #0f172a;">Confirm your email address</h2>
-    <p style="margin: 0 0 20px; font-size: 15px; line-height: 1.5; color: #475569;">
-      Hello <strong>{name_display}</strong>, use the 6-digit verification code below to verify your email and activate your candidate account:
-    </p>
-    <div style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 12px; padding: 20px; text-align: center; margin: 24px 0;">
-      <div style="font-size: 12px; font-weight: 600; color: #64748b; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px;">One-Time Passcode</div>
-      <span style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 34px; font-weight: 800; letter-spacing: 0.35em; color: #0f172a; display: inline-block;">
-        {otp_code}
-      </span>
-    </div>
-    <p style="margin: 0 0 16px; font-size: 13.5px; color: #64748b; line-height: 1.5;">
-      This code is valid for <strong>10 minutes</strong>. Never share your verification code with anyone.
-    </p>
-    <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
-    <p style="margin: 0; font-size: 12px; color: #94a3b8;">
-      If you did not attempt to sign up on HireLens, please ignore this email.
-    </p>
-  </div>
-</body>
-</html>"""
+    html_body = _simple_email_html(
+        title="Verify your email",
+        body_html=f"""
+      <h2 style="margin: 0 0 12px; font-size: 19px; color: #1a1817; font-weight: 600;">Confirm your email</h2>
+      <p style="margin: 0 0 16px;">Hi {_esc(name_display)}, use this code to finish setting up your HireLens account:</p>
+      <div style="background-color: #faf8f4; border: 1px solid #e5e0d8; border-radius: 6px; padding: 16px; text-align: center; margin: 16px 0;">
+        <span style="font-family: ui-monospace, SFMono-Regular, Consolas, Menlo, monospace; font-size: 28px; font-weight: 700; letter-spacing: 0.3em; color: #1a1817;">{_esc(otp_code)}</span>
+      </div>
+      <p style="margin: 0; font-size: 13px; color: #78736b;">
+        This code expires in 10 minutes. Don't share it with anyone.
+      </p>
+    """,
+        footer="If you didn't sign up for HireLens, you can ignore this email.",
+    )
 
-    sent_live = _send_via_brevo_api(to_email, subject, html_body, text_body)
-    status_detail = "Dispatched live email via Brevo API" if sent_live else "Logged to audit dispatch file"
+    if _send_via_brevo_api(to_email, subject, html_body, text_body):
+        status = "SENT_LIVE"
+        status_detail = "Dispatched live email via Brevo API"
+    else:
+        smtp_sent, smtp_detail = _send_via_smtp(to_email, subject, html_body, text_body)
+        if smtp_sent:
+            status = "SENT_SMTP"
+            status_detail = smtp_detail
+        else:
+            status = "LOGGED_LOCAL"
+            status_detail = smtp_detail or "Logged to audit dispatch file"
 
     _log_email_dispatch(
         to_email=to_email,
@@ -562,7 +603,7 @@ HireLens Talent Team
         candidate_name=name_display,
         role_title="Signup Email Verification",
         expires_at="10m",
-        status="SENT_LIVE" if sent_live else "LOGGED_LOCAL",
+        status=status,
         details=status_detail,
     )
     return True
