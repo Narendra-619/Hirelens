@@ -361,10 +361,33 @@ export default function TechnicalAssessmentPage() {
         () => typeof window !== 'undefined' && window.innerWidth < 768
     );
 
-    const savedSwitches = parseInt(
-        sessionStorage.getItem(`${TABS_KEY_PREFIX}${id}`) || '0',
-        10
-    );
+    const readStoredTabStrikes = (appId, startedAt = '') => {
+        const legacyKey = `${TABS_KEY_PREFIX}${appId}`;
+        const scopedRaw = startedAt
+            ? localStorage.getItem(tabStrikesStorageKey(appId, startedAt))
+            : null;
+        if (scopedRaw !== null) {
+            const val = parseInt(scopedRaw, 10);
+            return Number.isFinite(val) ? val : 0;
+        }
+        const unscopedPrefix = tabStrikesStorageKey(appId, '');
+        let maxLocal = 0;
+        try {
+            for (let i = 0; i < localStorage.length; i += 1) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith(unscopedPrefix)) {
+                    const v = parseInt(localStorage.getItem(k) || '0', 10);
+                    if (Number.isFinite(v) && v > maxLocal) maxLocal = v;
+                }
+            }
+        } catch {
+            /* storage unavailable */
+        }
+        const legacyVal = parseInt(sessionStorage.getItem(legacyKey) || '0', 10);
+        return Math.max(maxLocal, Number.isFinite(legacyVal) ? legacyVal : 0);
+    };
+
+    const savedSwitches = readStoredTabStrikes(id);
     const [tabSwitches, setTabSwitches] = useState(Number.isFinite(savedSwitches) ? savedSwitches : 0);
     const [showTabWarningModal, setShowTabWarningModal] = useState(false);
     const tabSwitchesRef = useRef(Number.isFinite(savedSwitches) ? savedSwitches : 0);
@@ -525,7 +548,14 @@ export default function TechnicalAssessmentPage() {
         []
     );
 
-    const { videoRef, canvasRef, debugInfo } = useProctoring(id ? `tech_${id}` : null, {
+    const {
+        videoRef,
+        canvasRef,
+        debugInfo,
+        proctorDegraded,
+        proctorDegradedReason,
+        emitDirectEvent,
+    } = useProctoring(id ? `tech_${id}` : null, {
         isActive: isStarted,
         currentQuestionId: currentQ?.id || null,
         fps: 4,
@@ -661,6 +691,10 @@ export default function TechnicalAssessmentPage() {
                     setPermissionError(
                         'Your camera disconnected or permission was revoked. Reconnect your camera and click Retry.'
                     );
+                    emitDirectEvent('PERMISSION_LOST', {
+                        device: 'camera',
+                        reason: 'video_track_ended',
+                    });
                 };
             });
             setMediaStream(stream);
@@ -955,10 +989,7 @@ export default function TechnicalAssessmentPage() {
         wasFullscreenRef.current = false;
         setLatestAnomaly(null);
 
-        const restoredSwitches = parseInt(
-            sessionStorage.getItem(`${TABS_KEY_PREFIX}${id}`) || '0',
-            10
-        );
+        const restoredSwitches = readStoredTabStrikes(id);
         const safeSwitches = Number.isFinite(restoredSwitches) ? restoredSwitches : 0;
         tabSwitchesRef.current = safeSwitches;
         setTabSwitches(safeSwitches);
@@ -1855,7 +1886,11 @@ export default function TechnicalAssessmentPage() {
                     </div>
 
                     <section className="card flex flex-col">
-                        <CandidateProctorIndicator className="mb-3 self-start" />
+                        <CandidateProctorIndicator
+                            className="mb-3 self-start"
+                            degraded={proctorDegraded}
+                            degradedReason={proctorDegradedReason || ''}
+                        />
                         <h2 className="text-base font-semibold text-slate-900">What to expect</h2>
                         <ul className="mt-3 space-y-2.5 text-sm leading-relaxed text-slate-600">
                             <li className="flex gap-2.5">
@@ -1987,7 +2022,10 @@ export default function TechnicalAssessmentPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                        <CandidateProctorIndicator />
+                        <CandidateProctorIndicator
+                            degraded={proctorDegraded}
+                            degradedReason={proctorDegradedReason || ''}
+                        />
                         <span className={focusTone}>{focusLabel}</span>
                         <span
                             className={`inline-flex h-9 items-center rounded-md border px-3 font-mono text-sm font-semibold tabular-nums ${timerTone}`}

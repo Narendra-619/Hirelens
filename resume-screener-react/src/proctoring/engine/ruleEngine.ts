@@ -86,6 +86,10 @@ export class RuleEngine {
     this.sessionStartTime = timestampMs;
   }
 
+  public getElapsedOffsetSeconds(): number {
+    return Math.round(Math.max(0, (performance.now() - this.sessionStartTime) / 1000) * 10) / 10;
+  }
+
   public getRuleState(type: string): RuleStateType {
     return this.trackStates[type]?.state || 'IDLE';
   }

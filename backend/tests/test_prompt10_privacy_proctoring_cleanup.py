@@ -574,7 +574,7 @@ def test_r3_14_start_raises_503_when_application_rounds_write_fails(monkeypatch)
     monkeypatch.setattr(
         round3,
         "_ensure_round3_question_set",
-        lambda *_a, **_k: ([{"id": "q0", "category": "practice"}], {"served_questions": []}),
+        lambda _sb, _app_id, d=None: ([{"id": "q0", "category": "practice"}], dict(d or {})),
     )
 
     with pytest.raises(HTTPException) as exc:
@@ -660,3 +660,221 @@ def test_sql_018_fixes_round3_pending_queue_rpc_column():
     assert "CREATE OR REPLACE FUNCTION public.round3_list_pending_refs" in code_text
     assert "ar.updated_at" not in code_text
     assert "COALESCE(ar.started_at, ar.created_at)" in code_text
+
+
+def test_r3_11_start_validates_and_persists_optional_consent_at(monkeypatch):
+    saved_updates = []
+
+    class _Q:
+        def __init__(self, name):
+            self.name = name
+            self.op = "select"
+            self.payload = None
+
+        def select(self, *a, **k):
+            self.op = "select"
+            return self
+
+        def eq(self, *a, **k):
+            return self
+
+        def limit(self, *a, **k):
+            return self
+
+        def update(self, payload):
+            self.op = "update"
+            self.payload = payload
+            return self
+
+        def insert(self, payload):
+            self.op = "insert"
+            self.payload = payload
+            return self
+
+        def execute(self):
+            if self.op in {"insert", "update"}:
+                saved_updates.append((self.name, self.op, self.payload))
+            if self.name == "application_rounds" and self.op == "select":
+                return SimpleNamespace(
+                    data=[{"round_status": "Pending", "details": {"served_questions": []}}]
+                )
+            return SimpleNamespace(data=[])
+
+    class _SB:
+        def table(self, name):
+            return _Q(name)
+
+    monkeypatch.setattr(round3, "get_supabase", lambda: _SB())
+    monkeypatch.setattr(
+        round3,
+        "_require_application_access",
+        lambda *_a, **_k: {
+            "id": "app-1",
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "current_stage": "Interview",
+        },
+    )
+    monkeypatch.setattr(round3, "_find_latest_hr_attempt", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        round3,
+        "_find_active_hr_attempt",
+        lambda *_a, **_k: {"id": "att-1", "application_id": "app-1", "status": "in_progress"},
+    )
+    monkeypatch.setattr(
+        round3,
+        "_ensure_round3_question_set",
+        lambda _sb, _app_id, d=None: ([{"id": "q0", "category": "practice"}], dict(d or {})),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        round3.start_or_get_hr_attempt(
+            "app-1",
+            {"id": "cand-1", "role": "candidate"},
+            round3.StartAttemptPayload(consent_at="not-a-timestamp"),
+        )
+    assert exc.value.status_code == 400
+
+    res = round3.start_or_get_hr_attempt(
+        "app-1",
+        {"id": "cand-1", "role": "candidate"},
+        round3.StartAttemptPayload(consent_at="2026-12-23T06:00:00Z"),
+    )
+    assert res["consent_at"] == "2026-12-23T06:00:00+00:00"
+    assert any(
+        t == "application_rounds" and (p.get("details") or {}).get("consent_at") == "2026-12-23T06:00:00+00:00"
+        for t, _op, p in saved_updates
+    )
+
+
+def test_r3_12_evaluate_answer_with_ai_forwards_stt_confidence_and_wpm(monkeypatch):
+    captured = {}
+
+    monkeypatch.setattr(
+        round3,
+        "transcribe_spoken_audio",
+        lambda *_a, **_k: {
+            "status": "ok",
+            "provider": "deepgram",
+            "model": "nova-3",
+            "transcript": "I built a resilient distributed queue with automated retry policies and dead letter handling.",
+            "audible": True,
+            "confidence": 0.876,
+            "duration_sec": 22.0,
+            "word_count": 13,
+            "wpm": 141.2,
+            "unclear_ratio": 0.0,
+            "audio_quality": "good",
+            "language": "en",
+        },
+    )
+
+    def _fake_eval(*args, **kwargs):
+        captured["kwargs"] = dict(kwargs)
+        return {
+            "evaluation_status": "completed",
+            "scores": {"overall": 82.0},
+            "delivery_metrics": {"confidence_score": 87.6, "wpm": 141.2},
+            "transcript": args[0],
+        }
+
+    monkeypatch.setattr(round3, "evaluate_hr_answer_transcript", _fake_eval)
+    round3._evaluate_answer_with_ai(
+        b"x" * 2000,
+        "audio/webm",
+        "Tell me about a system you built.",
+        "behavioral",
+        22.0,
+        rubric_criteria="Mention retry safety.",
+    )
+    assert captured["kwargs"]["stt_confidence"] == 0.876
+    assert captured["kwargs"]["stt_wpm"] == 141.2
+    assert captured["kwargs"]["rubric_criteria"] == "Mention retry safety."
+
+
+def test_r3_13_attempt_proctoring_report_has_no_cross_event_snapshot_fallback(monkeypatch):
+    class _Storage:
+        def from_(self, _name):
+            return self
+
+        def list(self, *_a, **_k):
+            return [{"name": "PHONE_DETECTED_1.jpg"}]
+
+    class _Q:
+        def __init__(self, name):
+            self.name = name
+
+        def select(self, *a, **k):
+            return self
+
+        def eq(self, *a, **k):
+            return self
+
+        def order(self, *a, **k):
+            return self
+
+        def limit(self, *a, **k):
+            return self
+
+        def execute(self):
+            if self.name == "proctor_events":
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": "ev-1",
+                            "event_type": "PHONE_DETECTED",
+                            "snapshot_storage_path": "att-1/snapshots/PHONE_DETECTED_1.jpg",
+                        },
+                        {
+                            "id": "ev-2",
+                            "event_type": "PHONE_DETECTED",
+                            "snapshot_storage_path": None,
+                        },
+                    ]
+                )
+            return SimpleNamespace(data=[])
+
+    class _SB:
+        storage = _Storage()
+
+        def table(self, name):
+            return _Q(name)
+
+    monkeypatch.setattr(round3, "get_supabase", lambda: _SB())
+    monkeypatch.setattr(
+        round3,
+        "_require_attempt_access",
+        lambda *_a, **_k: {
+            "id": "att-1",
+            "application_id": "app-1",
+            "status": "completed",
+            "started_at": "2026-12-23T06:00:00+00:00",
+        },
+    )
+    monkeypatch.setattr(
+        round3,
+        "_load_proctor_events",
+        lambda *_a, **_k: [
+            {
+                "id": "ev-1",
+                "event_type": "PHONE_DETECTED",
+                "snapshot_storage_path": "att-1/snapshots/PHONE_DETECTED_1.jpg",
+            },
+            {
+                "id": "ev-2",
+                "event_type": "PHONE_DETECTED",
+                "snapshot_storage_path": None,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        round3,
+        "create_signed_snapshot_urls",
+        lambda paths, expires_in=3600: {p: f"https://signed/{p}" for p in paths},
+    )
+
+    report = round3._get_attempt_proctoring_report_sync(
+        "att-1", {"id": "rec-1", "role": "recruiter"}
+    )
+    assert report["events"][0]["snapshot_url"] == "https://signed/att-1/snapshots/PHONE_DETECTED_1.jpg"
+    assert not report["events"][1].get("snapshot_url")

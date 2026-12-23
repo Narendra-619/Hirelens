@@ -317,8 +317,11 @@ export const clearProctoringCache = (attemptId) => {
     }
 };
 
-export const startHRAttempt = (applicationId) =>
-    request(`/round3/applications/${applicationId}/start`, { method: 'POST' });
+export const startHRAttempt = (applicationId, payload = null) =>
+    request(`/round3/applications/${applicationId}/start`, {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+    });
 
 export const fetchHRQuestions = (roleId = null, applicationId = null) => {
     const params = new URLSearchParams();

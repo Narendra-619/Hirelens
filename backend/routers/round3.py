@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Body,
     Depends,
     File,
     Form,
@@ -1565,10 +1566,16 @@ def _round3_reconducted_after_attempt(
     return disqualified_at is None or reconducted_at >= disqualified_at
 
 
+class StartAttemptPayload(BaseModel):
+    consent_at: Optional[str] = None
+    consent_version: Optional[str] = "1.0"
+
+
 @router.post("/applications/{application_id}/start")
 def start_or_get_hr_attempt(
     application_id: str,
     user: Dict[str, Any] = Depends(get_current_user),
+    payload: Optional[StartAttemptPayload] = Body(default=None),
 ) -> Dict[str, Any]:
     """Ensures an active in_progress hr_attempts session exists for this candidate application."""
     app = _require_application_access(application_id, user, recruiter_ok=False)
@@ -1638,6 +1645,11 @@ def start_or_get_hr_attempt(
     round_details["started_at"] = round_details.get("started_at") or now_str
     round_details.setdefault("proctoring_risk_score", 0)
     round_details.setdefault("proctoring_severity", "SAFE")
+    validated_consent_at: Optional[str] = None
+    if isinstance(payload, StartAttemptPayload) and payload.consent_at is not None:
+        validated_consent_at = _require_valid_consent_at(payload.consent_at)
+        round_details["consent_at"] = validated_consent_at
+        round_details["consent_version"] = payload.consent_version or "1.0"
 
     # A disqualified round is terminal for the candidate. Only a recruiter
     # reconduct recorded after the disqualification can reopen it. The normal
@@ -1689,6 +1701,18 @@ def start_or_get_hr_attempt(
     existing_attempt = _find_active_hr_attempt(supabase, application_id)
     if existing_attempt:
         existing_attempt_id = str(existing_attempt.get("id") or application_id)
+        if validated_consent_at:
+            try:
+                supabase.table("hr_attempts").update(
+                    {"consent_at": validated_consent_at, "updated_at": now_str}
+                ).eq("id", existing_attempt_id).execute()
+                existing_attempt["consent_at"] = validated_consent_at
+            except Exception as consent_err:
+                logger.warning(
+                    "Could not persist consent_at on hr_attempts %s: %s",
+                    existing_attempt_id,
+                    consent_err,
+                )
         _invalidate_attempt_lookup_cache(
             existing_attempt_id, application_id
         )
@@ -1707,6 +1731,8 @@ def start_or_get_hr_attempt(
         "proctoring_risk_score": 0,
         "proctoring_severity": "SAFE",
     }
+    if validated_consent_at:
+        new_attempt["consent_at"] = validated_consent_at
     try:
         inserted = supabase.table("hr_attempts").insert(new_attempt).execute()
         if inserted.data:

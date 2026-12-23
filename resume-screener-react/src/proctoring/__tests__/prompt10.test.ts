@@ -53,6 +53,7 @@ describe('Prompt 10 proctoring fixes (R3-13, R3-15)', () => {
 
     // Direct events also compute offset_seconds against performance.now().
     perfNow.mockReturnValue(22_500);
+    expect(engine.getElapsedOffsetSeconds()).toBeCloseTo(12.5, 1);
     engine.feedDirectEvent('TAB_SWITCH');
     const direct = emitted.find((e) => e.type === 'TAB_SWITCH');
     expect(direct).toBeDefined();

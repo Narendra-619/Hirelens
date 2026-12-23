@@ -1669,6 +1669,14 @@ export default function CandidateHRInterview() {
         stepRef.current = 'interview';
         setTimerSeconds(90);
         setProctorActive(true);
+        if (consentTimestamp) {
+            void startHRAttempt(applicationId, {
+                consent_at: consentTimestamp,
+                consent_version: '1.0',
+            }).catch(() => {
+                /* /submit enforces server-side consent persistence */
+            });
+        }
         // When resuming after a refresh, the first unanswered question is
         // selected. If every question is already final (or queued locally) the
         // last one is shown only so the candidate can finish; never record over
