@@ -27,6 +27,14 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+
+def _normalize_question_stem(stem: str | None) -> str:
+    """Strips optional `[type/topic] ` labels before deduplicating bank stems (R2-06)."""
+    text = str(stem or "").strip()
+    if text.startswith("["):
+        text = re.sub(r"^\[[^\]]+\]\s*", "", text)
+    return text.strip().lower()
+
 from pydantic import ValidationError
 
 from backend.core.config import get_settings
@@ -3990,9 +3998,9 @@ def _generate_dynamic_assessment_with_budget(
     used_bank: set[str] = set()
     used_bank_topics_easy: set[str] = set()
     prior_stems_lower = {
-        str(stem or "").strip().lower()
+        _normalize_question_stem(stem)
         for stem in (prior_question_stems or [])
-        if str(stem or "").strip()
+        if _normalize_question_stem(stem)
     }
     bank_rng = random.SystemRandom()
 
@@ -4015,7 +4023,7 @@ def _generate_dynamic_assessment_with_budget(
             bank_pool.sort(
                 key=lambda q: (
                     1
-                    if str(q.get("question") or "").strip().lower() in prior_stems_lower
+                    if _normalize_question_stem(q.get("question")) in prior_stems_lower
                     else 0
                 )
             )

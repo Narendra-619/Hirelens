@@ -106,6 +106,9 @@ def _parse_response(payload: Dict[str, Any], model: str, language: str) -> STTRe
     duration_sec = float(metadata.get("duration") or 0.0)
     request_id = metadata.get("request_id")
 
+    detected_lang = str(channels[0].get("detected_language") or "").strip() if channels else ""
+    effective_language = detected_lang or language or "unknown"
+
     word_count = len([word for word in transcript.split() if word]) if transcript else 0
     low_confidence_threshold = float(get_settings().stt_low_word_confidence or 0.55)
     low_confidence_words = [
@@ -118,7 +121,19 @@ def _parse_response(payload: Dict[str, Any], model: str, language: str) -> STTRe
         if words
         else (1.0 if not transcript else 0.0)
     )
-    wpm = round(word_count / (duration_sec / 60.0), 1) if duration_sec > 0 else 0.0
+    # Prefer the spoken utterance span (first word start -> last word end) so
+    # leading/trailing silence does not unfairly deflate speaking pace (R3-12).
+    spoken_span_sec = 0.0
+    if words:
+        try:
+            starts = [float(w["start"]) for w in words if w.get("start") is not None]
+            ends = [float(w["end"]) for w in words if w.get("end") is not None]
+            if starts and ends and max(ends) > min(starts):
+                spoken_span_sec = max(ends) - min(starts)
+        except (TypeError, ValueError):
+            spoken_span_sec = 0.0
+    pace_duration_sec = spoken_span_sec if spoken_span_sec > 0 else duration_sec
+    wpm = round(word_count / (pace_duration_sec / 60.0), 1) if pace_duration_sec > 0 else 0.0
     audible = bool(transcript) and word_count > 0
 
     if not audible:
@@ -139,7 +154,7 @@ def _parse_response(payload: Dict[str, Any], model: str, language: str) -> STTRe
         model=model,
         transcript=transcript,
         audible=audible,
-        language=language or "unknown",
+        language=effective_language,
         audio_quality=audio_quality,
         confidence=confidence,
         duration_sec=duration_sec,
@@ -191,12 +206,16 @@ def transcribe_audio(
 
     params = {
         "model": model,
-        "language": language,
         "punctuate": "true",
-        "filler_words": "true",
         "utterances": "true",
         "smart_format": "false",
     }
+    if bool(getattr(settings, "stt_detect_language", False)):
+        params["detect_language"] = "true"
+    else:
+        params["language"] = language
+    if bool(getattr(settings, "stt_filler_words", False)):
+        params["filler_words"] = "true"
     headers = {
         "Authorization": f"Token {api_key}",
         "Content-Type": mime_type or "audio/webm",

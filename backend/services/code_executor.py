@@ -849,6 +849,7 @@ def _run_cpp_tests(
         )
 
     fn_name, params, _, _ = _signature_parts(signature)
+    params = _effective_case_params(params, test_cases)
     call_name = fn_name or "solution"
     param_count = len(params)
 
@@ -1471,6 +1472,48 @@ def _value_type_name(value) -> str:
     return ""
 
 
+def _effective_case_params(params: list[dict], test_cases: list[dict]) -> list[dict]:
+    """Fills missing parameter types from non-empty sample cases across the suite."""
+    inferred_list = [dict(p) if isinstance(p, dict) else {} for p in (params or [])]
+    if inferred_list and all(str(p.get("type") or "").strip() for p in inferred_list):
+        return inferred_list
+
+    widest = len(inferred_list)
+    for tc in test_cases or []:
+        raw_inp = tc.get("input") if isinstance(tc, dict) else None
+        if isinstance(raw_inp, (list, tuple, dict)):
+            widest = max(widest, len(raw_inp))
+        elif raw_inp is not None:
+            widest = max(widest, 1)
+
+    while len(inferred_list) < widest:
+        inferred_list.append({})
+
+    for arg_index in range(widest):
+        if str(inferred_list[arg_index].get("type") or "").strip():
+            continue
+        for tc in test_cases or []:
+            raw_inp = tc.get("input") if isinstance(tc, dict) else None
+            if isinstance(raw_inp, (list, tuple)):
+                if arg_index >= len(raw_inp):
+                    continue
+                candidate = raw_inp[arg_index]
+            elif isinstance(raw_inp, dict):
+                vals = list(raw_inp.values())
+                if arg_index >= len(vals):
+                    continue
+                candidate = vals[arg_index]
+            elif arg_index == 0:
+                candidate = raw_inp
+            else:
+                continue
+            kind = _value_type_name(candidate)
+            if kind:
+                inferred_list[arg_index]["type"] = kind
+                break
+    return inferred_list
+
+
 def _run_java_tests(
     user_code: str,
     test_cases: list[dict],
@@ -1484,6 +1527,7 @@ def _run_java_tests(
         )
 
     fn_name, params, _, _ = _signature_parts(signature)
+    params = _effective_case_params(params, test_cases)
     call_name = fn_name or "solution"
 
     clean_code = (user_code or "").replace("public class Solution", "class Solution")

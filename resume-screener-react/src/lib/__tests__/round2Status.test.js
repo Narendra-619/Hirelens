@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { getRound2CardState } from '../round2Status';
+import {
+    computeClientDeadlineMs,
+    getRound2CardState,
+    tabStrikesStorageKey,
+} from '../round2Status';
 
 describe('getRound2CardState', () => {
     it('shows ready only when generation_status is ready and questions exist', () => {
@@ -60,5 +64,29 @@ describe('getRound2CardState', () => {
         });
         expect(runnerDown.isRunnerUnavailable).toBe(true);
         expect(runnerDown.isReady).toBe(false);
+    });
+});
+
+describe('Round 2 clock skew & cross-tab strike persistence helpers (R2-08)', () => {
+    it('anchors client deadline to remaining_seconds rather than skewed local OS clock', () => {
+        // Server created deadline 60m from true UTC 12:00:00Z (= 13:00:00Z), but client OS clock is skewed +1h (13:05:00Z)
+        const skewedNowMs = Date.parse('2026-12-22T13:05:00.000Z');
+        const deadlineMs = computeClientDeadlineMs(
+            {
+                is_started: true,
+                assessment_expires_at: '2026-12-22T13:00:00.000Z',
+                remaining_seconds: 3500,
+            },
+            skewedNowMs
+        );
+        expect(deadlineMs).toBe(skewedNowMs + 3500 * 1000);
+    });
+
+    it('builds an attempt-scoped localStorage key so tab strikes persist across tabs without leaking across reconducts', () => {
+        const keyA = tabStrikesStorageKey('app-1', '2026-12-22T12:00:00Z');
+        const keyB = tabStrikesStorageKey('app-1', '2026-12-22T12:00:00Z');
+        const keyReconduct = tabStrikesStorageKey('app-1', '2026-12-22T14:00:00Z');
+        expect(keyA).toBe(keyB);
+        expect(keyA).not.toBe(keyReconduct);
     });
 });

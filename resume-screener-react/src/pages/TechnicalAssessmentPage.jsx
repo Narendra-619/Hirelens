@@ -13,6 +13,10 @@ import { Alert, ScoreCircle, Skeleton } from '../components/Shared';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { useProctoring } from '../proctoring';
 import { CandidateProctorIndicator } from '../components/CandidateProctorIndicator';
+import {
+    computeClientDeadlineMs,
+    tabStrikesStorageKey,
+} from '../lib/round2Status';
 
 const DEFAULT_TIME_SECONDS = 60 * 60;
 const STATE_KEY_PREFIX = 'hirelens_round2_state_';
@@ -648,6 +652,17 @@ export default function TechnicalAssessmentPage() {
 
             cameraStreamRef.current = stream;
             mediaStreamRef.current = stream;
+            stream.getVideoTracks().forEach((track) => {
+                track.onended = () => {
+                    cameraStreamRef.current = null;
+                    mediaStreamRef.current = null;
+                    setMediaStream(null);
+                    setCameraState('blocked');
+                    setPermissionError(
+                        'Your camera disconnected or permission was revoked. Reconnect your camera and click Retry.'
+                    );
+                };
+            });
             setMediaStream(stream);
             setCameraState('granted');
             setPermissionError('');
@@ -732,17 +747,7 @@ export default function TechnicalAssessmentPage() {
     }, [mediaStream, isStarted, videoRef]);
 
     const applyDeadline = useCallback((data) => {
-        let nextDeadline = null;
-        if (data?.assessment_expires_at) {
-            const parsed = new Date(data.assessment_expires_at).getTime();
-            if (!Number.isNaN(parsed)) nextDeadline = parsed;
-        }
-        if (nextDeadline === null && data?.is_started) {
-            const remaining = Number(data.remaining_seconds);
-            if (Number.isFinite(remaining)) {
-                nextDeadline = Date.now() + Math.max(0, remaining) * 1000;
-            }
-        }
+        const nextDeadline = computeClientDeadlineMs(data);
         setDeadline(nextDeadline);
         setTimeLeft(
             nextDeadline
@@ -828,6 +833,23 @@ export default function TechnicalAssessmentPage() {
                 }
             } else if (saved) {
                 localStorage.removeItem(`${STATE_KEY_PREFIX}${id}`);
+            }
+
+            const serverStartedAt = data?.assessment_started_at || '';
+            if (serverStartedAt) {
+                const scopedKey = tabStrikesStorageKey(id, serverStartedAt);
+                const legacyKey = `${TABS_KEY_PREFIX}${id}`;
+                const storedTabs = parseInt(
+                    localStorage.getItem(scopedKey) ||
+                        sessionStorage.getItem(legacyKey) ||
+                        '0',
+                    10
+                );
+                const safeTabs = Number.isFinite(storedTabs) ? storedTabs : 0;
+                const mergedTabs = Math.max(tabSwitchesRef.current, safeTabs);
+                tabSwitchesRef.current = mergedTabs;
+                setTabSwitches(mergedTabs);
+                localStorage.setItem(scopedKey, String(mergedTabs));
             }
 
             setMcqAnswers(nextMcq);
@@ -1026,6 +1048,8 @@ export default function TechnicalAssessmentPage() {
             const nextCount = tabSwitchesRef.current + 1;
             tabSwitchesRef.current = nextCount;
             setTabSwitches(nextCount);
+            const scopedTabKey = tabStrikesStorageKey(id, quizData?.assessment_started_at);
+            localStorage.setItem(scopedTabKey, String(nextCount));
             sessionStorage.setItem(`${TABS_KEY_PREFIX}${id}`, String(nextCount));
             tabSwitchLogRef.current.push({
                 timestamp: new Date().toISOString(),
@@ -1566,7 +1590,9 @@ export default function TechnicalAssessmentPage() {
                     {generationFailed ? (
                         <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
                             No unapproved questions were served, so your timer has not started.
-                            Use Refresh status to try generation again.
+                            {Number(quizData?.generation_retry_after_seconds) > 0
+                                ? ` Automatic retry unlocks in ${quizData.generation_retry_after_seconds}s.`
+                                : ' Use Retry generation or Refresh status to try again.'}
                         </div>
                     ) : runnerUnavailable ? (
                         <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
@@ -2011,10 +2037,10 @@ export default function TechnicalAssessmentPage() {
                 </div>
             )}
 
-            {!mediaStream && !permissionError && (
+            {!mediaStream && (
                 <div className="mb-4 flex flex-col gap-3 rounded-[10px] border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 sm:flex-row sm:items-center sm:justify-between">
                     <span>
-                        Camera is off. Proctoring is paused until you allow access. Your timer keeps running.
+                        {permissionError || 'Camera is off. Proctoring is paused until you allow access. Your timer keeps running.'}
                     </span>
                     <button
                         type="button"
@@ -2022,7 +2048,7 @@ export default function TechnicalAssessmentPage() {
                         onClick={requestCamera}
                         disabled={cameraState === 'requesting'}
                     >
-                        {cameraState === 'requesting' ? 'Requesting...' : 'Enable camera'}
+                        {cameraState === 'requesting' ? 'Requesting...' : permissionError ? 'Retry camera' : 'Enable camera'}
                     </button>
                 </div>
             )}

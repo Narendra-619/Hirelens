@@ -1097,7 +1097,17 @@ def test_submit_after_the_server_deadline_still_rejected(monkeypatch):
 
     assert excinfo.value.status_code == 403
     assert "expired" in str(excinfo.value.detail).lower()
-    assert client.writes == []
+    # R2-09: expired unsubmitted attempt is auto-finalized as Failed (0) / Rejected rather than
+    # grading candidate answers or staying stuck In Progress.
+    round_writes = [w[2] for w in client.writes if w[0] == "application_rounds"]
+    app_writes = [w[2] for w in client.writes if w[0] == "applications"]
+    assert len(round_writes) == 1
+    assert round_writes[0]["round_status"] == "Failed"
+    assert round_writes[0]["score"] == 0.0
+    assert (round_writes[0].get("details") or {}).get("expired_auto_submitted") is True
+    assert len(app_writes) == 1
+    assert app_writes[0]["decision_status"] == "Rejected"
+    assert app_writes[0]["current_stage"] == "Closed"
 
 
 # ---------------------------------------------------------------------------

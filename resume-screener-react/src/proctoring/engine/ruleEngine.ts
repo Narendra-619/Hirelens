@@ -9,7 +9,7 @@ import { EmittedProctorEvent, FrameResult, RuleStateType, RuleTrackerState } fro
 export class RuleEngine {
   private config: ProctorEngineConfig;
   private isActive: boolean = false;
-  private sessionStartTime: number = Date.now();
+  private sessionStartTime: number = performance.now();
   private currentQuestionId: string | null = null;
   private onEmit?: (event: EmittedProctorEvent) => void;
   private trackStates: Record<string, RuleTrackerState> = {};
@@ -92,7 +92,7 @@ export class RuleEngine {
 
   public getAllStates(): Record<string, { state: RuleStateType; elapsedSec: number }> {
     const res: Record<string, { state: RuleStateType; elapsedSec: number }> = {};
-    const now = Date.now();
+    const now = performance.now();
     for (const [type, tracker] of Object.entries(this.trackStates)) {
       let elapsed = 0;
       if (tracker.state === 'PENDING' && tracker.firstTriggerTime !== null) {
@@ -313,7 +313,7 @@ export class RuleEngine {
       started_at: startedAt,
       offset_seconds: Math.max(
         0,
-        ((tracker.activeStartTime || Date.now()) - this.sessionStartTime) / 1000
+        ((tracker.activeStartTime ?? performance.now()) - this.sessionStartTime) / 1000
       ),
       duration_seconds: Math.round(durationSeconds * 10) / 10,
       question_id: this.currentQuestionId,
@@ -339,7 +339,7 @@ export class RuleEngine {
       return;
     }
 
-    const now = Date.now();
+    const now = performance.now();
     const severity = this.config.directSeverity[type] || 'LOW';
     const offsetSeconds = Math.max(0, (now - this.sessionStartTime) / 1000);
 

@@ -33,6 +33,7 @@ from backend.services.code_executor import (  # noqa: F401 - re-exported for cal
     PYTHON_PATH,
     SUPPORTED_LANGUAGES,
     TIMEOUT_SECONDS,
+    _effective_case_params,
     _expected_value,
     _failed_results,
     _finalize_results,
@@ -86,7 +87,15 @@ def _command_prefix(settings) -> list[str]:
         raise CodeExecutionDisabled(
             "Code execution is disabled because SANDBOX_DOCKER_COMMAND is empty."
         )
-    return shlex.split(raw)
+    parts = shlex.split(raw, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned = []
+        for token in parts:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+                token = token[1:-1]
+            cleaned.append(token)
+        return cleaned
+    return parts
 
 
 def _status_reason(settings, detail: str) -> dict:
@@ -443,30 +452,58 @@ def _sandbox_failure_result(
     }
 
 
+_TYPE_ALIASES = {
+    "int[]": "list[int]",
+    "string[]": "list[str]",
+    "bool[]": "list[bool]",
+}
+
+
+def _normalize_inferred_type(type_name: str) -> str:
+    raw = str(type_name or "").strip()
+    return _TYPE_ALIASES.get(raw.lower(), raw)
+
+
 def _sandbox_signature_for_execution(
     signature: dict | None, test_cases: list[dict]
 ) -> dict | None:
     """Forwards parameter/return types to the container without leaking expected values."""
-    if signature and signature.get("return_type"):
-        return signature
-    inferred_return = ""
-    saw_list = False
-    for tc in test_cases:
-        if not isinstance(tc, dict):
-            continue
-        expected = _expected_value(tc)
-        if isinstance(expected, (list, tuple)):
-            saw_list = True
-        inferred = _value_type_name(expected)
-        if inferred:
-            inferred_return = inferred
-            break
-    if not inferred_return and saw_list:
-        inferred_return = "list[int]"
+    _, existing_params, existing_ret, _ = _signature_parts(signature)
+    inferred_params = _effective_case_params(existing_params, test_cases)
+    normalized_params: list[dict] = []
+    has_param_types = False
+    for param in inferred_params:
+        entry = dict(param) if isinstance(param, dict) else {}
+        t_val = _normalize_inferred_type(entry.get("type") or "")
+        if t_val:
+            entry["type"] = t_val
+            has_param_types = True
+        normalized_params.append(entry)
+
+    inferred_return = existing_ret
     if not inferred_return:
+        saw_list = False
+        for tc in test_cases:
+            if not isinstance(tc, dict):
+                continue
+            expected = _expected_value(tc)
+            if isinstance(expected, (list, tuple)):
+                saw_list = True
+            inferred = _normalize_inferred_type(_value_type_name(expected))
+            if inferred:
+                inferred_return = inferred
+                break
+        if not inferred_return and saw_list:
+            inferred_return = "list[int]"
+
+    if not inferred_return and not has_param_types:
         return signature
+
     merged = dict(signature or {})
-    merged["return_type"] = inferred_return
+    if has_param_types:
+        merged["parameters"] = normalized_params
+    if inferred_return:
+        merged["return_type"] = inferred_return
     return merged
 
 

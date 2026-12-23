@@ -1676,7 +1676,15 @@ def start_or_get_hr_attempt(
                 "details": round_details,
             }).execute()
     except Exception as round_exc:
-        logger.warning("Could not initialize round 3 in application_rounds: %s", round_exc)
+        logger.error(
+            "Could not initialize round 3 in application_rounds for %s: %s",
+            application_id,
+            round_exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not initialize your interview session. Please retry.",
+        ) from round_exc
 
     existing_attempt = _find_active_hr_attempt(supabase, application_id)
     if existing_attempt:
@@ -2700,7 +2708,6 @@ def _get_attempt_proctoring_report_sync(
     # Retrieve all stored webcam snapshot files from storage bucket, strictly
     # isolated by attempt id so reconducted evidence never leaks across runs.
     stored_snapshots = []
-    snapshot_path_map = {}
     search_prefixes = _snapshot_prefixes_for_attempt(
         real_attempt_id,
         attempt_id,
@@ -2764,10 +2771,6 @@ def _get_attempt_proctoring_report_sync(
             "created_at": f.get("created_at") or f.get("updated_at"),
         }
         stored_snapshots.append(snap_entry)
-        snapshot_path_map[name] = s_url
-        prefix_key = name.rsplit("_", 1)[0].upper()
-        if prefix_key not in snapshot_path_map:
-            snapshot_path_map[prefix_key] = s_url
 
     # Sort snapshots with violations first, then chronologically
     stored_snapshots.sort(key=lambda s: (not s.get("is_violation", False), str(s.get("created_at") or s.get("name") or "")), reverse=False)
@@ -2786,8 +2789,7 @@ def _get_attempt_proctoring_report_sync(
                 snapshot_path, expires_in=3600
             )
         else:
-            ev_type = str(item.get("event_type") or item.get("type") or "").upper().strip()
-            item["snapshot_url"] = snapshot_path_map.get(ev_type)
+            item["snapshot_url"] = None
         decorated_events.append(item)
 
     # Fetch candidate interview answers & AI evaluations. Round 2 technical
@@ -3041,6 +3043,9 @@ def _process_hr_evaluation_output(
     parsed: Dict[str, Any],
     duration_sec: float,
     verbatim_transcript: Optional[str] = None,
+    *,
+    stt_confidence: Optional[float] = None,
+    stt_wpm: Optional[float] = None,
 ) -> Dict[str, Any]:
     # The STT stage owns the transcript. When the evaluator also returns a
     # transcript field it is ignored, so it can never paraphrase the record.
@@ -3066,7 +3071,10 @@ def _process_hr_evaluation_output(
             duration_sec=duration_sec,
         )
 
-    wpm = round(word_count / (duration_sec / 60.0), 1) if duration_sec > 0 else 0.0
+    if stt_wpm is not None and float(stt_wpm) > 0:
+        wpm = round(float(stt_wpm), 1)
+    else:
+        wpm = round(word_count / (duration_sec / 60.0), 1) if duration_sec > 0 else 0.0
     if wpm < 90:
         speaking_pace = f"Slow ({wpm:g} WPM)"
     elif wpm > 175:
@@ -3074,12 +3082,21 @@ def _process_hr_evaluation_output(
     else:
         speaking_pace = f"Optimal ({wpm:g} WPM)"
 
+    real_confidence: Optional[float] = None
+    if stt_confidence is not None:
+        try:
+            conf_val = float(stt_confidence)
+            if math.isfinite(conf_val):
+                real_confidence = round(max(0.0, min(100.0, conf_val * 100.0 if conf_val <= 1.0 else conf_val)), 1)
+        except (TypeError, ValueError):
+            real_confidence = None
+
     delivery_metrics = {
         "duration_sec": round(duration_sec, 1),
         "word_count": word_count,
         "wpm": wpm,
         "speaking_pace": speaking_pace,
-        "confidence_score": 85.0,  # Display-only metric; never used in any decision
+        "confidence_score": real_confidence,
     }
 
     # 2. Compute the overall score in Python as a fixed weighted average of dimension scores
@@ -3138,6 +3155,9 @@ def evaluate_hr_answer_transcript(
     *,
     timeout: float = 30.0,
     max_models: Optional[int] = None,
+    stt_confidence: Optional[float] = None,
+    stt_wpm: Optional[float] = None,
+    rubric_criteria: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluates a text transcript for Round 3 (used by evaluation harness and testing)."""
     settings = get_settings()
@@ -3171,6 +3191,9 @@ def evaluate_hr_answer_transcript(
         if category_key == "practice":
             category_key = "intro"
         rubric_text = CATEGORY_RUBRICS.get(category_key, CATEGORY_RUBRICS["behavioral"])
+        custom_rubric = str(rubric_criteria or "").strip()
+        if custom_rubric:
+            rubric_text = f"{rubric_text}\n\nQuestion-Specific Criteria:\n{custom_rubric}"
 
         prompt = f"""You are an expert HR Interviewer and Talent Evaluator.
 Analyze this candidate's response to the interview question:
@@ -3235,6 +3258,8 @@ Return valid JSON adhering to SpokenHREvaluationOutput."""
             parsed,
             duration_sec=duration_sec,
             verbatim_transcript=transcript_text,
+            stt_confidence=stt_confidence,
+            stt_wpm=stt_wpm,
         )
     except Exception as exc:
         logger.warning("Gemini transcript evaluation exception: %s", exc)
@@ -3318,6 +3343,8 @@ def _evaluate_answer_with_ai(
     question_prompt: str,
     category: str,
     duration_sec: float,
+    *,
+    rubric_criteria: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Round 3 grading pipeline: audio -> verbatim transcript -> text rubric evaluation.
 
@@ -3451,6 +3478,9 @@ def _evaluate_answer_with_ai(
                     api_key=api_key,
                     timeout=min(llm_timeout_setting, remaining),
                     max_models=max_models,
+                    stt_confidence=stt.get("confidence"),
+                    stt_wpm=stt.get("wpm"),
+                    rubric_criteria=rubric_criteria,
                 )
 
             result = _evaluate_once()
@@ -4532,6 +4562,45 @@ def _cleanup_orphaned_audio(
         logger.debug("Could not clean up superseded audio %s: %s", old_path, exc)
 
 
+def _require_valid_consent_at(*candidates: Optional[str]) -> str:
+    """Validates and returns the first valid ISO-8601 consent timestamp (R3-11)."""
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Recording and proctoring consent is required before submitting this interview.",
+    )
+
+
+def _fetch_question_rubric_criteria(supabase: Any, question_id: str) -> str:
+    """Loads optional server-only rubric_criteria from hr_questions (R3-15)."""
+    if supabase is None or not question_id:
+        return ""
+    try:
+        res = (
+            supabase.table("hr_questions")
+            .select("rubric_criteria")
+            .eq("id", question_id)
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(res, "data", None)
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            return str(rows[0].get("rubric_criteria") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _resolve_round3_question_for_answer(
     supabase: Any,
     question_id: str,
@@ -4643,12 +4712,14 @@ def _reconcile_processing_answers(
             or "behavioral"
         )
         duration_sec = _optional_float(record.get("audio_duration_sec")) or 0.0
+        rubric_criteria = _fetch_question_rubric_criteria(supabase, str(qid))
         eval_result = _evaluate_answer_with_ai(
             audio_bytes,
             _audio_mime_for_path(audio_path),
             prompt_text,
             category_text,
             duration_sec,
+            rubric_criteria=rubric_criteria,
         )
         eval_result = _mark_evaluation_for_manual_review(
             eval_result, audio_storage_path=audio_path
@@ -5569,6 +5640,7 @@ def rescore_hr_answer(
         stt_meta = _rescore_stt_meta(stt)
         duration_sec = float(stt.get("duration_sec") or duration_sec or 0.0)
 
+    rubric_criteria = _fetch_question_rubric_criteria(supabase, str(question_id))
     result = evaluate_hr_answer_transcript(
         transcript,
         question_prompt,
@@ -5579,6 +5651,7 @@ def rescore_hr_answer(
             0.25, float(getattr(settings, "round3_llm_timeout_seconds", 10.0))
         ),
         max_models=max(1, int(getattr(settings, "round3_llm_max_models", 2))),
+        rubric_criteria=rubric_criteria,
     )
     if result.get("evaluation_status") != "completed":
         raise HTTPException(
@@ -6135,8 +6208,8 @@ def _finalize_round3_attempt(
         if precheck_data
         else (existing_details.get("precheck_data") or {})
     )
-    effective_consent_at = (
-        consent_at or existing_details.get("consent_at") or now_value
+    effective_consent_at = _require_valid_consent_at(
+        consent_at, existing_details.get("consent_at")
     )
     effective_consent_version = (
         consent_version or existing_details.get("consent_version") or "1.0"
@@ -6315,6 +6388,13 @@ def _submit_hr_attempt_sync(
         supabase, real_attempt_id, target_app_id, details=existing_details
     )
 
+    # Server-side consent gate (R3-11): never synthesize consent_at.
+    effective_consent_at = _require_valid_consent_at(
+        payload.consent_at,
+        existing_details.get("consent_at"),
+        attempt.get("consent_at"),
+    )
+
     # Merge the trimmed hr_answers rows over the full details records. Replacing
     # the full record drops evaluation_status/question_category/is_practice and
     # makes every scored answer look like it has no usable transcript.
@@ -6456,11 +6536,7 @@ def _submit_hr_attempt_sync(
                 or existing_details.get("precheck_data")
                 or {}
             ),
-            "consent_at": (
-                payload.consent_at
-                or existing_details.get("consent_at")
-                or now_str
-            ),
+            "consent_at": effective_consent_at,
             "consent_version": (
                 payload.consent_version
                 or existing_details.get("consent_version")
@@ -6532,7 +6608,7 @@ def _submit_hr_attempt_sync(
         real_attempt_id,
         target_app_id,
         precheck_data=payload.precheck_data,
-        consent_at=payload.consent_at,
+        consent_at=effective_consent_at,
         consent_version=payload.consent_version,
         now_str=now_str,
         pending_answer_updates=leave_answer_updates,
@@ -6727,7 +6803,6 @@ def get_hr_application_report(
 
     # Retrieve stored webcam snapshots from bucket, isolated to the active attempt
     stored_snapshots = []
-    snapshot_path_map = {}
     target_prefixes = _snapshot_prefixes_for_attempt(
         att_id or application_id,
         att_id or application_id,
@@ -6785,10 +6860,6 @@ def get_hr_application_report(
             "event_type": event_name.replace("-", " ").title(),
             "created_at": f.get("created_at") or f.get("updated_at"),
         })
-        snapshot_path_map[name] = s_url
-        prefix_key = name.rsplit("_", 1)[0].upper()
-        if prefix_key not in snapshot_path_map:
-            snapshot_path_map[prefix_key] = s_url
 
     stored_snapshots.sort(key=lambda s: (not s.get("is_violation", False), str(s.get("created_at") or s.get("name") or "")), reverse=False)
 
@@ -6805,8 +6876,7 @@ def get_hr_application_report(
                 snap_path, expires_in=3600
             )
         else:
-            ev_type = str(ev_item.get("event_type") or ev_item.get("type") or "").upper().strip()
-            ev_item["snapshot_url"] = snapshot_path_map.get(ev_type)
+            ev_item["snapshot_url"] = None
         proctoring_events.append(ev_item)
 
     evidence_incomplete = bool(details.get("proctoring_evidence_incomplete"))
@@ -6907,10 +6977,6 @@ def get_hr_application_report(
         "review_required": review_required,
         "ai_recommendation": ai_rec,
         "final_decision": details.get("final_decision"),
-        "proctoring_risk_score": risk_score,
-        "proctoring_severity": severity,
-        "proctoring_evidence_incomplete": evidence_incomplete,
-        "proctoring_evidence_gap": evidence_gap,
         "ai_summary": details.get("ai_summary") or (
             "Interview submitted. AI evaluation is still in progress."
             if evaluating
@@ -6921,9 +6987,8 @@ def get_hr_application_report(
             )
         ),
         "completed_at": r3_data.get("completed_at") or details.get("completed_at"),
-        "answers": safe_answers,
-        # Aggregate decision view: scores and integrity counts only, so a
-        # recruiter or auditor can review the outcome without candidate PII.
+        # Aggregate decision view: candidates see status and summary only (R3-10);
+        # proctoring internals are included only for recruiters/admins.
         "review_summary": {
             "report_scope": "aggregate",
             "round_status": round_status,
@@ -6932,27 +6997,23 @@ def get_hr_application_report(
             "ai_recommendation": ai_rec,
             "review_required": review_required,
             "answers": answer_aggregate,
-            "proctoring": {
-                "risk_score": risk_score,
-                "severity": severity,
-                "events_count": len(proctoring_events),
-                "total_flags": risk_summary.get("total_flags", 0),
-                "breakdown": risk_summary.get("breakdown", []),
-            },
         },
     }
     if is_recruiter:
+        report["answers"] = safe_answers
+        report["proctoring_risk_score"] = risk_score
+        report["proctoring_severity"] = severity
+        report["proctoring_evidence_incomplete"] = evidence_incomplete
+        report["proctoring_evidence_gap"] = evidence_gap
+        report["review_summary"]["proctoring"] = {
+            "risk_score": risk_score,
+            "severity": severity,
+            "events_count": len(proctoring_events),
+            "total_flags": risk_summary.get("total_flags", 0),
+            "breakdown": risk_summary.get("breakdown", []),
+        }
         report["finalized_by"] = details.get("finalized_by")
         report["finalized_at"] = details.get("finalized_at")
         report["proctoring"] = proctoring
         report["precheck_data"] = details.get("precheck_data") or {}
     return _strip_candidate_identity(report)
-
-
-@router.get("/attempts/{attempt_id}/proctoring")
-async def get_attempt_proctoring_report(
-    attempt_id: str,
-    user: Dict[str, Any] = Depends(require_recruiter),
-) -> Dict[str, Any]:
-    """Retrieves full proctoring audit log and recomputes the risk score server-side."""
-    return await asyncio.to_thread(_get_attempt_proctoring_report_sync, attempt_id, user)

@@ -26,7 +26,6 @@ import {
     formatDate,
 } from '../components/Shared';
 import { ConfirmModal } from '../components/Modal';
-import Round2QuizModal from '../components/Round2QuizModal';
 import { useToast } from '../context/ToastContext';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { getRound2CardState } from '../lib/round2Status';
@@ -264,7 +263,6 @@ export default function CandidateApplication() {
     // Modal states
     const [showWithdrawModal, setShowWithdrawModal] = useState(false);
     const [showDeleteModal, setShowDeleteModal] = useState(false);
-    const [showQuizModal, setShowQuizModal] = useState(false);
 
     const load = async (silent = false) => {
         if (!silent) setLoading(true);
@@ -305,7 +303,11 @@ export default function CandidateApplication() {
     const openResume = async () => {
         setActionError('');
         // Pre-open synchronously on user gesture so mobile/Safari browsers do not block the post-await tab.
-        const popup = window.open('', '_blank', 'noopener,noreferrer');
+        // Avoid 'noopener,noreferrer' in windowFeatures because it forces window.open() to return null.
+        const popup = window.open('', '_blank');
+        if (popup) {
+            popup.opener = null;
+        }
         try {
             const result = await applicationResumeUrl(id);
             if (popup && !popup.closed) {
@@ -455,7 +457,6 @@ export default function CandidateApplication() {
                         analysis={analysis}
                         recruiterReason={recruiterReason}
                         round2={round2}
-                        onOpenQuiz={() => setShowQuizModal(true)}
                         onQuizReady={() => load(true)}
                     />
                 );
@@ -555,14 +556,6 @@ export default function CandidateApplication() {
                     </p>
                 </div>
             </ConfirmModal>
-
-            {/* Round 2 Technical Quiz Modal */}
-            <Round2QuizModal
-                applicationId={id}
-                isOpen={showQuizModal}
-                onClose={() => setShowQuizModal(false)}
-                onRoundCompleted={() => load(true)}
-            />
         </div>
     );
 }

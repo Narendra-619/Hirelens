@@ -44,3 +44,32 @@ export function getRound2CardState(round2, { isCompleted = false, now = new Date
         isGenerating,
     };
 }
+
+/**
+ * Anchors Round 2 countdown deadline to server-provided remaining_seconds so
+ * client OS clock skew cannot expire the assessment early (R2-08).
+ */
+export function computeClientDeadlineMs(data, nowMs = Date.now()) {
+    if (!data?.is_started) return null;
+    const remaining = Number(data?.remaining_seconds);
+    if (Number.isFinite(remaining)) {
+        return nowMs + Math.max(0, remaining) * 1000;
+    }
+    if (data?.assessment_expires_at) {
+        const parsed = new Date(data.assessment_expires_at).getTime();
+        if (!Number.isNaN(parsed)) return parsed;
+    }
+    return null;
+}
+
+/**
+ * Attempt-scoped localStorage key so tab-switch strikes persist across tabs
+ * without bleeding across reconducts (R2-08).
+ */
+export function tabStrikesStorageKey(applicationId, startedAt = '') {
+    const cleanId = String(applicationId || '').trim();
+    const cleanStart = String(startedAt || '').trim();
+    return cleanStart
+        ? `hirelens_r2_tabs_${cleanId}_${cleanStart}`
+        : `hirelens_r2_tabs_${cleanId}`;
+}

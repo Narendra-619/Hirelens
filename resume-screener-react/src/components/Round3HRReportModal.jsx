@@ -475,7 +475,7 @@ export default function Round3HRReportModal({
 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-2xs text-slate-500 my-2.5 p-2 bg-slate-50/70 rounded-lg border border-slate-100">
     <div>Speaking Pace: <strong className="text-slate-800 font-semibold">{metrics.speaking_pace || '—'}</strong></div>
     <div>Word Count: <strong className="text-slate-800 font-semibold">{metrics.word_count ?? '—'}</strong></div>
-    <div>Delivery Confidence: <strong className="text-emerald-700 font-semibold">{metrics.confidence_score ? `${metrics.confidence_score}%` : '—'}</strong></div>
+    <div>Delivery Confidence: <strong className="text-emerald-700 font-semibold">{metrics.confidence_score != null ? `${metrics.confidence_score}%` : '—'}</strong></div>
     <div>Duration: <strong className="text-slate-800 font-semibold">{ans.audio_duration_sec ? `${ans.audio_duration_sec}s` : '—'}</strong></div>
     <div>STT Provider: <strong className="text-slate-800 font-semibold">{(ans.transcript_meta && ans.transcript_meta.provider) || '—'}</strong></div>
     <div>STT Confidence: <strong className="text-slate-800 font-semibold">{(ans.transcript_meta && ans.transcript_meta.confidence != null) ? `${Math.round(Number(ans.transcript_meta.confidence) * 100)}%` : '—'}</strong></div>

@@ -80,6 +80,11 @@ export default function CandidateHRInterview() {
     const [submittingAnswer, setSubmittingAnswer] = useState(false);
     const [finalSubmitting, setFinalSubmitting] = useState(false);
     const [submitProgress, setSubmitProgress] = useState('');
+    const [isOffline, setIsOffline] = useState(
+        typeof navigator !== 'undefined' ? !navigator.onLine : false
+    );
+    const [showSubmitEscape, setShowSubmitEscape] = useState(false);
+    const submitCancelledRef = useRef(false);
     // Background uploads for scored questions. A scored answer advances as
     // soon as the clip is captured; these states drive the non-blocking
     // "saving" chip and the blocking failure banner.
@@ -1541,6 +1546,10 @@ export default function CandidateHRInterview() {
             setSubmitProgress('');
         }
 
+        if (hasLeftRef.current || !mountedRef.current) {
+            return false;
+        }
+
         if (outcome?.timedOut || outcome?.ok) {
             return true;
         }
@@ -1550,6 +1559,9 @@ export default function CandidateHRInterview() {
             "We didn't hear any speech for the practice question — check your mic and record again.";
         setSubmitError(message);
         if (outcome?.outcome === 'no_speech') {
+            if (hasLeftRef.current || !mountedRef.current) {
+                return false;
+            }
             setTimerSeconds(90);
             audioChunksRef.current = [];
             recordingSessionRef.current += 1;
@@ -1794,6 +1806,8 @@ export default function CandidateHRInterview() {
             return;
         }
 
+        submitCancelledRef.current = false;
+        setShowSubmitEscape(false);
         setFinalSubmitting(true);
         setSubmittingAnswer(true);
         try {
@@ -1823,12 +1837,14 @@ export default function CandidateHRInterview() {
             // queue and are reported below.
             while (
                 Object.keys(pendingUploadsRef.current).length > 0 &&
-                !uploaderHaltedRef.current
+                !uploaderHaltedRef.current &&
+                !submitCancelledRef.current
             ) {
                 await new Promise((resolve) => {
                     if (
                         Object.keys(pendingUploadsRef.current).length === 0 ||
-                        uploaderHaltedRef.current
+                        uploaderHaltedRef.current ||
+                        submitCancelledRef.current
                     ) {
                         resolve();
                         return;
@@ -1837,6 +1853,15 @@ export default function CandidateHRInterview() {
                 });
                 liveStates = { ...uploadStatesRef.current };
                 setSubmitProgress(formatFinalSavingProgress(liveStates, scoredTotal));
+            }
+
+            if (submitCancelledRef.current) {
+                setSubmitError(
+                    isOffline
+                        ? 'You appear to be offline. Your recordings stay queued locally—reconnect and click Submit again.'
+                        : 'Final submission paused. Your pending recordings are still uploading in the background.'
+                );
+                return;
             }
 
             if (uploaderHaltedRef.current) {
@@ -1878,7 +1903,7 @@ export default function CandidateHRInterview() {
                     mic_volume_pct: micVolume,
                     noise_level: 'Low Ambient',
                 },
-                consent_at: consentTimestamp || new Date().toISOString(),
+                consent_at: consentTimestamp || undefined,
                 consent_version: '1.0',
             });
             if (result?.status !== 'completed' && result?.status !== 'processing') {
@@ -1905,11 +1930,41 @@ export default function CandidateHRInterview() {
         }
     };
 
+    // Track connectivity so final submit surfaces an offline recovery control
+    // instead of spinning indefinitely when uploads cannot reach the backend.
+    useEffect(() => {
+        const markOnline = () => setIsOffline(false);
+        const markOffline = () => {
+            setIsOffline(true);
+            setShowSubmitEscape(true);
+        };
+        window.addEventListener('online', markOnline);
+        window.addEventListener('offline', markOffline);
+        return () => {
+            window.removeEventListener('online', markOnline);
+            window.removeEventListener('offline', markOffline);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!finalSubmitting) {
+            setShowSubmitEscape(false);
+            return undefined;
+        }
+        if (isOffline) {
+            setShowSubmitEscape(true);
+            return undefined;
+        }
+        const timer = window.setTimeout(() => setShowSubmitEscape(true), 15000);
+        return () => window.clearTimeout(timer);
+    }, [finalSubmitting, isOffline]);
+
     // Resume queued uploads when connectivity returns and stop the uploader
     // loop on unmount (the durable IndexedDB queue survives for the next mount).
     useEffect(() => {
         mountedRef.current = true;
         const handleOnline = () => {
+            setIsOffline(false);
             if (Object.keys(pendingUploadsRef.current).length > 0) {
                 wakeUploader(true);
                 startUploader();
@@ -1926,6 +1981,8 @@ export default function CandidateHRInterview() {
     const handleLeaveEarly = async () => {
         if (!attemptId || finalSubmitting) return;
         setShowLeaveModal(false);
+        submitCancelledRef.current = false;
+        setShowSubmitEscape(false);
         setFinalSubmitting(true);
         setSubmittingAnswer(true);
         setSubmitError('');
@@ -1984,7 +2041,7 @@ export default function CandidateHRInterview() {
                     mic_volume_pct: micVolume,
                     noise_level: 'Low Ambient',
                 },
-                consent_at: consentTimestamp || new Date().toISOString(),
+                consent_at: consentTimestamp || undefined,
                 consent_version: '1.0',
                 leave_early: true,
                 exit_reason: 'candidate_left_round',
@@ -2639,8 +2696,34 @@ export default function CandidateHRInterview() {
                                     Submitting your interview…
                                 </h3>
                                 <p className="text-sm text-slate-600 max-w-md leading-relaxed m-0">
-                                    {submitProgress || 'Uploading your final recording and finalizing your assessment. Please keep this window open.'}
+                                    {isOffline
+                                        ? 'You appear to be offline. Your recordings are saved safely on this device and will upload once you reconnect.'
+                                        : (submitProgress || 'Uploading your final recording and finalizing your assessment. Please keep this window open.')}
                                 </p>
+                                {(isOffline || showSubmitEscape) && (
+                                    <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                wakeUploader(true);
+                                                startUploader();
+                                            }}
+                                            className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                                        >
+                                            Retry uploads now
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                submitCancelledRef.current = true;
+                                                notifyQueueWaiters();
+                                            }}
+                                            className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                                        >
+                                            Return to interview
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                         ) : (
                         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 flex flex-col justify-between shadow-sm">

@@ -57,7 +57,7 @@ export const DEFAULT_PROCTOR_CONFIG: ProctorEngineConfig = {
       smoothingRatio: 0.8,
       clearSeconds: 3.0,
       cooldownSeconds: 30.0,
-      severity: 'HIGH',
+      severity: 'MEDIUM',
     },
     MULTIPLE_PERSONS: {
       thresholdSeconds: 3.0,
@@ -73,17 +73,18 @@ export const DEFAULT_PROCTOR_CONFIG: ProctorEngineConfig = {
       smoothingRatio: 0.75,
       clearSeconds: 3.0,
       cooldownSeconds: 30.0,
-      severity: 'CRITICAL',
+      severity: 'HIGH',
     },
     // The candidate is taking a desk-based coding assessment. A laptop,
     // monitor, keyboard, or notebook in frame is expected, not a violation.
+    // Severity label still mirrors backend/services/proctoring_config.py.
     LAPTOP_DETECTED: {
       thresholdSeconds: 9999.0,
       windowSeconds: 10.0,
       smoothingRatio: 0.9,
       clearSeconds: 3.0,
       cooldownSeconds: 60.0,
-      severity: 'LOW',
+      severity: 'HIGH',
     },
     GAZE_AWAY: {
       thresholdSeconds: 45.0,
@@ -99,13 +100,13 @@ export const DEFAULT_PROCTOR_CONFIG: ProctorEngineConfig = {
       smoothingRatio: 0.9,
       clearSeconds: 3.0,
       cooldownSeconds: 60.0,
-      severity: 'LOW',
+      severity: 'MEDIUM',
     },
   },
   directSeverity: {
     TAB_SWITCH: 'LOW',
     FULLSCREEN_EXIT: 'LOW',
-    PERMISSION_LOST: 'HIGH',
+    PERMISSION_LOST: 'MEDIUM',
     DETECTOR_UNAVAILABLE: 'LOW',
   },
 };

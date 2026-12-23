@@ -183,7 +183,7 @@ def _run_submit(client, monkeypatch):
     return asyncio.run(
         submit_hr_attempt(
             ATTEMPT_ID,
-            AttemptSubmitPayload(),
+            AttemptSubmitPayload(consent_at="2026-12-22T06:20:00Z"),
             {"id": "candidate-1", "role": "candidate"},
         )
     )
@@ -599,6 +599,7 @@ def test_submit_leave_early_with_zero_answers_scores_zero(monkeypatch):
 
     payload = round3.AttemptSubmitPayload(
         precheck_data={},
+        consent_at="2026-12-22T06:20:00Z",
         leave_early=True,
         exit_reason="candidate_left_round",
     )

@@ -511,60 +511,160 @@ def download_audio(storage_path: str) -> bytes:
     raise HTTPException(status_code=404, detail="The stored recording was not found.")
 
 
+def _list_storage_prefix_paginated(bucket_client, prefix: str, page_size: int = 100) -> list[dict]:
+    """Lists every object under ``prefix`` across pages so >100 files are never orphaned."""
+    collected: list[dict] = []
+    offset = 0
+    while True:
+        try:
+            page = bucket_client.list(prefix, {"limit": page_size, "offset": offset}) or []
+        except TypeError:
+            page = bucket_client.list(prefix) or []
+            collected.extend(page)
+            break
+        if not page:
+            break
+        collected.extend(page)
+        if len(page) < page_size:
+            break
+        offset += len(page)
+    return collected
+
+
+def _purge_local_audio_dirs(identifiers: list[str]) -> int:
+    """Deletes local fallback media files belonging to the given IDs (traversal-safe)."""
+    base_dir = Path("backend/storage/audio").resolve()
+    if not base_dir.exists():
+        return 0
+    removed = 0
+    for ident in set(str(i or "").strip() for i in identifiers if i):
+        if "/" in ident or "\\" in ident or ".." in ident:
+            continue
+        target_dir = (base_dir / ident).resolve()
+        if target_dir == base_dir or base_dir not in target_dir.parents:
+            continue
+        if not target_dir.is_dir():
+            continue
+        for item in sorted(target_dir.rglob("*"), reverse=True):
+            try:
+                if item.is_file():
+                    item.unlink(missing_ok=True)
+                    removed += 1
+                elif item.is_dir():
+                    item.rmdir()
+            except OSError as exc:
+                logger.warning("Could not remove local media %s: %s", item, exc)
+        try:
+            target_dir.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
 def purge_candidate_biometric_snapshots(application_id: str, attempt_ids: list[str] = None) -> int:
-    """Deletes all proctoring webcam snapshot files for a candidate upon selection/offer.
-    
-    Protects candidate biometric privacy (GDPR / data minimization) while keeping
-    audit event logs intact.
+    """Deletes proctoring snapshot and fallback local media files for a candidate.
+
+    Protects candidate biometric privacy (GDPR / data minimization) across all
+    buckets (with pagination) and local fallback disk while keeping audit logs intact.
     """
     if not application_id:
         return 0
     settings = get_settings()
-    bucket = settings.hr_snapshots_bucket
     supabase = get_supabase()
-    prefixes_to_clean = [
+    base_prefixes = {
         f"tech_{application_id}/snapshots",
         f"tech_{application_id}",
         f"{application_id}/snapshots",
         f"{application_id}",
-    ]
+    }
+    ids_to_clean = [application_id]
     if attempt_ids:
         for att_id in attempt_ids:
             if att_id:
-                prefixes_to_clean.append(f"{att_id}/snapshots")
-                prefixes_to_clean.append(str(att_id))
+                ids_to_clean.append(str(att_id))
+                base_prefixes.add(f"{att_id}/snapshots")
+                base_prefixes.add(str(att_id))
+
+    bucket_prefixes: list[tuple[str, set[str]]] = [
+        (settings.hr_snapshots_bucket, set(base_prefixes)),
+        (
+            settings.resume_bucket,
+            {
+                p
+                for base in base_prefixes
+                for p in (f"snapshots/{base}", f"audio/{base}")
+            },
+        ),
+    ]
 
     deleted_count = 0
-    for prefix in set(prefixes_to_clean):
+    for bucket_name, prefixes in bucket_prefixes:
+        if not bucket_name:
+            continue
         try:
-            items = supabase.storage.from_(bucket).list(prefix) or []
-            paths_to_remove = []
-            for it in items:
-                name = it.get("name") if isinstance(it, dict) else getattr(it, "name", None)
-                if name:
-                    paths_to_remove.append(f"{prefix}/{name}")
-            if paths_to_remove:
-                supabase.storage.from_(bucket).remove(paths_to_remove)
-                deleted_count += len(paths_to_remove)
-                logger.info("Purged %d snapshot files from %s/%s", len(paths_to_remove), bucket, prefix)
-        except Exception as exc:
-            logger.debug("Snapshot purge for prefix %s encountered: %s", prefix, exc)
+            bucket_client = supabase.storage.from_(bucket_name)
+        except Exception:
+            continue
+        for prefix in prefixes:
+            try:
+                items = _list_storage_prefix_paginated(bucket_client, prefix)
+                paths_to_remove = []
+                for it in items:
+                    name = it.get("name") if isinstance(it, dict) else getattr(it, "name", None)
+                    if name:
+                        paths_to_remove.append(f"{prefix}/{name}")
+                for start in range(0, len(paths_to_remove), 100):
+                    batch = paths_to_remove[start : start + 100]
+                    bucket_client.remove(batch)
+                    deleted_count += len(batch)
+                if paths_to_remove:
+                    logger.info(
+                        "Purged %d media files from %s/%s",
+                        len(paths_to_remove),
+                        bucket_name,
+                        prefix,
+                    )
+            except Exception as exc:
+                logger.debug("Snapshot purge for %s/%s encountered: %s", bucket_name, prefix, exc)
 
+    deleted_count += _purge_local_audio_dirs(ids_to_clean)
     return deleted_count
 
 
 def delete_media_file(storage_path: str) -> bool:
     """Best-effort removal of an interview audio/snapshot object.
 
-    Uploads fall back across buckets, so deletion must try the same locations.
+    Uploads fall back across buckets and local disk, so deletion tries every
+    location safely (rejecting path traversal on ``local:`` paths).
     """
     if not storage_path:
         return False
+    if storage_path.startswith("local:"):
+        relative = storage_path.replace("local:", "", 1).lstrip("/\\")
+        base_dir = Path("backend/storage/audio").resolve()
+        target = (base_dir / relative).resolve()
+        if target == base_dir or base_dir not in target.parents:
+            logger.warning("Refused unsafe local media deletion path: %s", storage_path)
+            return False
+        if not target.is_file():
+            return False
+        try:
+            target.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            logger.warning("Could not remove local media %s: %s", target, exc)
+            return False
+
+    if storage_path.startswith("emergency:"):
+        return False
+
     settings = get_settings()
     supabase = get_supabase()
     candidates = [
         (settings.hr_audio_bucket, storage_path),
         (settings.hr_snapshots_bucket, storage_path),
+        (settings.hr_snapshots_bucket, f"audio/{storage_path}"),
+        (settings.hr_snapshots_bucket, f"snapshots/{storage_path}"),
         (settings.resume_bucket, storage_path),
         (settings.resume_bucket, f"audio/{storage_path}"),
         (settings.resume_bucket, f"snapshots/{storage_path}"),

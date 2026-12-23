@@ -13,6 +13,7 @@ export class DetectorManager {
   private objectDetector: ObjectDetector | null = null;
   private isInitialized = false;
   private isInitializing = false;
+  private initPromise: Promise<boolean> | null = null;
   private initializationError: string | null = null;
   private cycleCount = 0;
   private phoneDetectedUntil = 0;
@@ -37,11 +38,21 @@ export class DetectorManager {
     boxes: [],
   };
 
-  public async initialize(onDetectorUnavailable?: (err: string) => void): Promise<boolean> {
-    if (this.isInitialized) return true;
-    if (this.isInitializing) return false;
+  public initialize(onDetectorUnavailable?: (err: string) => void): Promise<boolean> {
+    if (this.isInitialized) return Promise.resolve(true);
+    if (this.initPromise) return this.initPromise;
 
     this.isInitializing = true;
+    this.initPromise = this._runInitialize(onDetectorUnavailable).finally(() => {
+      this.isInitializing = false;
+      if (!this.isInitialized) {
+        this.initPromise = null;
+      }
+    });
+    return this.initPromise;
+  }
+
+  private async _runInitialize(onDetectorUnavailable?: (err: string) => void): Promise<boolean> {
     const origin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
     const localWasm = origin ? `${origin}/wasm` : '/wasm';
     const localFaceModel = origin ? `${origin}/models/blaze_face_short_range.tflite` : '/models/blaze_face_short_range.tflite';

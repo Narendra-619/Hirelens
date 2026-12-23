@@ -445,6 +445,7 @@ def test_submit_hr_attempt_uses_atomic_rpc_and_preserves_concurrent_answer(monke
         "answers": {"q1": _answer("q1", score=80.0), "q2": _answer("q2", score=70.0)},
         "served_questions": _served(),
         "started_at": "2026-12-22T10:00:00+00:00",
+        "consent_at": "2026-12-22T10:00:00+00:00",
     }
     client = _AtomicClient(details)
     _patch_round3_env(monkeypatch, client)
@@ -478,6 +479,7 @@ def test_pending_submit_uses_atomic_rpc_and_preserves_concurrent_answer(monkeypa
         "answers": {"q1": _answer("q1", score=80.0), "q2": pending},
         "served_questions": _served(),
         "started_at": "2026-12-22T10:00:00+00:00",
+        "consent_at": "2026-12-22T10:00:00+00:00",
     }
     client = _AtomicClient(details)
     _patch_round3_env(monkeypatch, client)
@@ -510,6 +512,7 @@ def test_leave_early_atomic_rpc_sends_only_zero_answer_updates(monkeypatch):
         "answers": {"q1": _answer("q1", score=80.0)},
         "served_questions": _served(),
         "started_at": "2026-12-22T10:00:00+00:00",
+        "consent_at": "2026-12-22T10:00:00+00:00",
     }
     client = _AtomicClient(details)
     _patch_round3_env(monkeypatch, client)
@@ -544,6 +547,7 @@ def test_finalize_round3_attempt_uses_atomic_rpc(monkeypatch):
         "answers": {"q1": _answer("q1", score=80.0), "q2": _answer("q2", score=70.0)},
         "served_questions": _served(),
         "started_at": "2026-12-22T10:00:00+00:00",
+        "consent_at": "2026-12-22T10:00:00+00:00",
     }
     client = _AtomicClient(details, attempt_status="completed")
     _patch_round3_env(monkeypatch, client)

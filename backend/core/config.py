@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     deepgram_api_key: str = ""
     stt_model: str = "nova-3"
     stt_language: str = "en"
+    stt_detect_language: bool = False
+    stt_filler_words: bool = False
     stt_timeout_seconds: float = 60.0
     stt_max_attempts: int = 3
     stt_min_confidence: float = 0.80

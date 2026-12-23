@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import queue
 import random
 import re
@@ -127,13 +128,16 @@ def _store_generation_failure(
 
 
 def _generation_retry_due(details: dict | None) -> bool:
+    return _generation_retry_remaining_seconds(details) == 0
+
+
+def _generation_retry_remaining_seconds(details: dict | None) -> int:
     details = details or {}
     failed_at = _parse_iso(details.get("generation_failed_at"))
     if failed_at is None:
-        return True
-    return (
-        datetime.now(timezone.utc) - failed_at
-    ).total_seconds() >= GENERATION_RETRY_COOLDOWN_SECONDS
+        return 0
+    elapsed = (datetime.now(timezone.utc) - failed_at).total_seconds()
+    return max(0, int(math.ceil(GENERATION_RETRY_COOLDOWN_SECONDS - elapsed)))
 
 
 def _runner_unavailable_details(details: dict | None, reason: str) -> dict:
@@ -929,7 +933,7 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
                     {"id": 101, "description": "Multiple excessive root escapes", "input": ["/../../../../../"], "expected": "/"},
                     {"id": 102, "description": "Root path only", "input": ["/"], "expected": "/"},
                     {"id": 103, "description": "Hidden directory with multiple dots", "input": ["/.../a/../b"], "expected": "/.../b"},
-                    {"id": 104, "description": "Deep valid path navigation", "input": ["/var/log/../log/syslog/../../etc"], "expected": "/etc"},
+                    {"id": 104, "description": "Deep valid path navigation", "input": ["/var/log/../log/syslog/../../etc"], "expected": "/var/etc"},
                     {"id": 105, "description": "Consecutive periods within single component", "input": ["/a/..b"], "expected": "/a/..b"}
                 ]
             }
@@ -1036,41 +1040,50 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
                 "points": 12,
                 "topic": "Vector Operations & Top-K Retrieval",
                 "title": "Vector Dot Product & Top-K Index Selector",
+                "signature": {
+                    "function_name": "solution",
+                    "parameters": [
+                        {"name": "query", "type": "list[int]"},
+                        {"name": "candidates", "type": "list[str]"},
+                        {"name": "k", "type": "int"},
+                    ],
+                    "return_type": "list[int]",
+                },
                 "description": (
                     "In vector search and semantic retrieval, candidate embeddings are scored against a query.\n\n"
-                    "Given a 1D query vector `query` (length $D$), an array of candidate 1D vectors `candidates` (each length $D$), and an integer `k`:\n"
-                    "1. Compute the dot product between `query` and each candidate vector: $\\sum_{i=0}^{D-1} query[i] \\times candidate[i]$.\n"
-                    "2. Return the 0-based indices of the top $k$ candidates with the highest dot products, sorted in ascending order by index.\n"
-                    "3. If $k$ is greater than or equal to `candidates.length`, return all indices `[0, 1, ..., candidates.length - 1]`."
+                    "Given a 1D integer vector `query` (length D), an array of space-separated candidate embedding strings `candidates` (each encoding D integers), and an integer `k`:\n"
+                    "1. Parse each candidate string into D integers and compute its dot product with `query`: sum(query[i] * candidate[i]).\n"
+                    "2. Select the top `k` candidate indices with the highest dot products (break ties by smaller index), then return those indices sorted in ascending order.\n"
+                    "3. If `k >= candidates.length`, return all indices `[0, 1, ..., candidates.length - 1]`."
                 ),
                 "constraints": [
                     "1 <= query.length <= 10^2",
                     "1 <= candidates.length <= 10^3",
                     "1 <= k <= 10^3",
-                    "candidates[i].length == query.length"
+                    "Each candidate string contains query.length space-separated integers"
                 ],
                 "examples": [
-                    {"input": "query = [1, 0], candidates = [[1, 0], [0, 1], [2, 0]], k = 2", "output": "[0, 2]", "explanation": "Dot products: c0=1, c1=0, c2=2. Top 2 are indices 2 and 0; returned sorted by index: [0, 2]."},
-                    {"input": "query = [2, 3], candidates = [[1, 1], [-1, -1]], k = 1", "output": "[0]", "explanation": "c0 = 2*1+3*1 = 5, c1 = 2*-1+3*-1 = -5. Top 1 is index [0]."}
+                    {"input": 'query = [1, 0], candidates = ["1 0", "0 1", "2 0"], k = 2', "output": "[0, 2]", "explanation": "Dot products: c0=1, c1=0, c2=2. Top 2 are indices 2 and 0; returned sorted by index: [0, 2]."},
+                    {"input": 'query = [2, 3], candidates = ["1 1", "-1 -1"], k = 1', "output": "[0]", "explanation": "c0 = 2*1+3*1 = 5, c1 = 2*-1+3*-1 = -5. Top 1 is index [0]."}
                 ],
                 "starter_code": {
-                    "javascript": "/**\n * @param {number[]} query\n * @param {number[][]} candidates\n * @param {number} k\n * @return {number[]}\n */\nfunction solution(query, candidates, k) {\n    // Write your code here\n    return [];\n}",
-                    "python": "def solution(query: list[int], candidates: list[list[int]], k: int) -> list[int]:\n    \"\"\"\n    :type query: list[int]\n    :type candidates: list[list[int]]\n    :type k: int\n    :rtype: list[int]\n    \"\"\"\n    # Write your code here\n    pass",
-                    "java": "import java.util.*;\n\nclass Solution {\n    public int[] solution(int[] query, int[][] candidates, int k) {\n        // Write your code here\n        return new int[0];\n    }\n}",
-                    "cpp": "#include <vector>\nusing namespace std;\n\nclass Solution {\npublic:\n    vector<int> solution(vector<int>& query, vector<vector<int>>& candidates, int k) {\n        // Write your code here\n        return {};\n    }\n};",
-                    "c": "int* solution(int* query, int qSize, int** candidates, int cRows, int cCols, int k, int* returnSize) {\n    // Write your code here\n    *returnSize = 0;\n    return NULL;\n}"
+                    "javascript": "/**\n * @param {number[]} query\n * @param {string[]} candidates\n * @param {number} k\n * @return {number[]}\n */\nfunction solution(query, candidates, k) {\n    // Write your code here\n    return [];\n}",
+                    "python": "def solution(query: list[int], candidates: list[str], k: int) -> list[int]:\n    \"\"\"\n    :type query: list[int]\n    :type candidates: list[str]\n    :type k: int\n    :rtype: list[int]\n    \"\"\"\n    # Write your code here\n    pass",
+                    "java": "import java.util.*;\n\nclass Solution {\n    public int[] solution(int[] query, String[] candidates, int k) {\n        // Write your code here\n        return new int[0];\n    }\n}",
+                    "cpp": "#include <vector>\n#include <string>\nusing namespace std;\n\nclass Solution {\npublic:\n    vector<int> solution(vector<int>& query, vector<string>& candidates, int k) {\n        // Write your code here\n        return {};\n    }\n};",
+                    "c": "int* solution(int* query, int querySize, char** candidates, int candidatesSize, int k, int* returnSize) {\n    // Write your code here\n    *returnSize = 0;\n    return NULL;\n}"
                 },
                 "test_cases": [
-                    {"id": 1, "description": "Top-2 selection with 2D vectors", "input": [[1, 0], [[1, 0], [0, 1], [2, 0]], 2], "expected": [0, 2]},
-                    {"id": 2, "description": "Single top match positive vs negative", "input": [[2, 3], [[1, 1], [-1, -1]], 1], "expected": [0]},
-                    {"id": 3, "description": "k equals candidates length returns all indices sorted", "input": [[1, 1], [[2, 2], [3, 3]], 2], "expected": [0, 1]}
+                    {"id": 1, "description": "Top-2 selection across encoded vectors", "input": [[1, 0], ["1 0", "0 1", "2 0"], 2], "expected": [0, 2]},
+                    {"id": 2, "description": "Single top match positive vs negative", "input": [[2, 3], ["1 1", "-1 -1"], 1], "expected": [0]},
+                    {"id": 3, "description": "k equals candidates length returns all indices sorted", "input": [[1, 1], ["2 2", "3 3"], 2], "expected": [0, 1]}
                 ],
                 "hidden_test_cases": [
-                    {"id": 101, "description": "k exceeds candidates count", "input": [[1, 1], [[2, 2], [3, 3]], 5], "expected": [0, 1]},
-                    {"id": 102, "description": "Orthogonal zero dot products", "input": [[1, 0, 0], [[0, 1, 0], [0, 0, 1]], 1], "expected": [0]},
-                    {"id": 103, "description": "Single element dimension", "input": [[5], [[-2], [10], [4]], 2], "expected": [1, 2]},
-                    {"id": 104, "description": "Negative query vector", "input": [[-1, -1], [[1, 1], [-2, -2], [0, 0]], 1], "expected": [1]},
-                    {"id": 105, "description": "Exact tie preserve lowest index tiebreaker", "input": [[1, 1], [[2, 2], [2, 2], [1, 1]], 2], "expected": [0, 1]}
+                    {"id": 101, "description": "k exceeds candidates count", "input": [[1, 1], ["2 2", "3 3"], 5], "expected": [0, 1]},
+                    {"id": 102, "description": "Orthogonal zero dot products", "input": [[1, 0, 0], ["0 1 0", "0 0 1"], 1], "expected": [0]},
+                    {"id": 103, "description": "Single element dimension", "input": [[5], ["-2", "10", "4"], 2], "expected": [1, 2]},
+                    {"id": 104, "description": "Negative query vector", "input": [[-1, -1], ["1 1", "-2 -2", "0 0"], 1], "expected": [1]},
+                    {"id": 105, "description": "Exact tie preserves lowest index tiebreaker", "input": [[1, 1], ["2 2", "2 2", "1 1"], 2], "expected": [0, 1]}
                 ]
             },
             {
@@ -1079,13 +1092,22 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
                 "difficulty": "medium",
                 "points": 18,
                 "topic": "Token Processing & Sliding Chunks",
-                "title": "Token Context Window Chunk Splitter",
+                "title": "Token Context Window Chunk Serializer",
+                "signature": {
+                    "function_name": "solution",
+                    "parameters": [
+                        {"name": "tokens", "type": "list[int]"},
+                        {"name": "chunk_size", "type": "int"},
+                        {"name": "overlap", "type": "int"},
+                    ],
+                    "return_type": "list[str]",
+                },
                 "description": (
-                    "In LLM inference and dataset preprocessing, long sequences of token IDs must be chunked with overlap.\n\n"
+                    "In LLM inference and dataset preprocessing, long sequences of token IDs must be split into overlapping context windows.\n\n"
                     "Given an array of integer token IDs `tokens`, a maximum chunk size `chunk_size`, and an overlap count `overlap`:\n"
-                    "1. Divide `tokens` into consecutive slices of length `chunk_size`.\n"
-                    "2. Each subsequent chunk starts `chunk_size - overlap` positions after the previous chunk's start (step size).\n"
-                    "3. If the final slice extends past the end of `tokens`, take the remaining tokens as the final chunk.\n"
+                    "1. Divide `tokens` into consecutive slices of up to `chunk_size` tokens.\n"
+                    "2. Each subsequent chunk starts `chunk_size - overlap` positions after the previous chunk's start.\n"
+                    "3. Stop once a chunk reaches or passes the end of `tokens`, formatting each chunk as space-separated token IDs (e.g. `\"1 2 3\"`).\n"
                     "4. If `tokens` is empty, return an empty array `[]`."
                 ),
                 "constraints": [
@@ -1095,27 +1117,27 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
                     "tokens[i] are non-negative token IDs"
                 ],
                 "examples": [
-                    {"input": "tokens = [1, 2, 3, 4, 5], chunk_size = 3, overlap = 1", "output": "[[1, 2, 3], [3, 4, 5]]", "explanation": "Step is 3 - 1 = 2. Chunk 1: [1, 2, 3] (idx 0..2). Chunk 2: [3, 4, 5] (idx 2..4)."},
-                    {"input": "tokens = [10, 20], chunk_size = 3, overlap = 1", "output": "[[10, 20]]", "explanation": "Length 2 < chunk_size 3; single chunk returned."}
+                    {"input": "tokens = [1, 2, 3, 4, 5], chunk_size = 3, overlap = 1", "output": '["1 2 3", "3 4 5"]', "explanation": "Step is 3 - 1 = 2. Chunk 1: [1, 2, 3] (idx 0..2). Chunk 2: [3, 4, 5] (idx 2..4)."},
+                    {"input": "tokens = [10, 20], chunk_size = 3, overlap = 1", "output": '["10 20"]', "explanation": "Length 2 < chunk_size 3; single chunk returned."}
                 ],
                 "starter_code": {
-                    "javascript": "/**\n * @param {number[]} tokens\n * @param {number} chunk_size\n * @param {number} overlap\n * @return {number[][]}\n */\nfunction solution(tokens, chunk_size, overlap) {\n    // Write your code here\n    return [];\n}",
-                    "python": "def solution(tokens: list[int], chunk_size: int, overlap: int) -> list[list[int]]:\n    \"\"\"\n    :type tokens: list[int]\n    :type chunk_size: int\n    :type overlap: int\n    :rtype: list[list[int]]\n    \"\"\"\n    # Write your code here\n    pass",
-                    "java": "import java.util.*;\n\nclass Solution {\n    public int[][] solution(int[] tokens, int chunk_size, int overlap) {\n        // Write your code here\n        return new int[0][0];\n    }\n}",
-                    "cpp": "#include <vector>\nusing namespace std;\n\nclass Solution {\npublic:\n    vector<vector<int>> solution(vector<int>& tokens, int chunk_size, int overlap) {\n        // Write your code here\n        return {};\n    }\n};",
-                    "c": "int** solution(int* tokens, int tokensSize, int chunk_size, int overlap, int* returnSize, int** returnColumnSizes) {\n    // Write your code here\n    *returnSize = 0;\n    return NULL;\n}"
+                    "javascript": "/**\n * @param {number[]} tokens\n * @param {number} chunk_size\n * @param {number} overlap\n * @return {string[]}\n */\nfunction solution(tokens, chunk_size, overlap) {\n    // Write your code here\n    return [];\n}",
+                    "python": "def solution(tokens: list[int], chunk_size: int, overlap: int) -> list[str]:\n    \"\"\"\n    :type tokens: list[int]\n    :type chunk_size: int\n    :type overlap: int\n    :rtype: list[str]\n    \"\"\"\n    # Write your code here\n    pass",
+                    "java": "import java.util.*;\n\nclass Solution {\n    public String[] solution(int[] tokens, int chunk_size, int overlap) {\n        // Write your code here\n        return new String[0];\n    }\n}",
+                    "cpp": "#include <vector>\n#include <string>\nusing namespace std;\n\nclass Solution {\npublic:\n    vector<string> solution(vector<int>& tokens, int chunk_size, int overlap) {\n        // Write your code here\n        return {};\n    }\n};",
+                    "c": "char** solution(int* tokens, int tokensSize, int chunk_size, int overlap, int* returnSize) {\n    // Write your code here\n    *returnSize = 0;\n    return NULL;\n}"
                 },
                 "test_cases": [
-                    {"id": 1, "description": "Standard 5-token chunking with 1-token overlap", "input": [[1, 2, 3, 4, 5], 3, 1], "expected": [[1, 2, 3], [3, 4, 5]]},
-                    {"id": 2, "description": "Tokens shorter than chunk size", "input": [[10, 20], 3, 1], "expected": [[10, 20]]},
-                    {"id": 3, "description": "Adjacent chunks with zero overlap", "input": [[1, 2, 3, 4], 2, 0], "expected": [[1, 2], [3, 4]]}
+                    {"id": 1, "description": "Standard 5-token chunking with 1-token overlap", "input": [[1, 2, 3, 4, 5], 3, 1], "expected": ["1 2 3", "3 4 5"]},
+                    {"id": 2, "description": "Tokens shorter than chunk size", "input": [[10, 20], 3, 1], "expected": ["10 20"]},
+                    {"id": 3, "description": "Adjacent chunks with zero overlap", "input": [[1, 2, 3, 4], 2, 0], "expected": ["1 2", "3 4"]}
                 ],
                 "hidden_test_cases": [
                     {"id": 101, "description": "Empty tokens array boundary", "input": [[], 4, 2], "expected": []},
-                    {"id": 102, "description": "Zero overlap strictly adjacent chunks", "input": [[1, 2, 3, 4], 2, 0], "expected": [[1, 2], [3, 4]]},
-                    {"id": 103, "description": "Single element chunk size", "input": [[100, 200, 300], 1, 0], "expected": [[100], [200], [300]]},
-                    {"id": 104, "description": "Partial trailing chunk", "input": [[1, 2, 3, 4, 5, 6, 7], 4, 2], "expected": [[1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7]]},
-                    {"id": 105, "description": "Tokens exactly equal to chunk size", "input": [[5, 6, 7], 3, 1], "expected": [[5, 6, 7]]}
+                    {"id": 102, "description": "Zero overlap strictly adjacent chunks", "input": [[1, 2, 3, 4], 2, 0], "expected": ["1 2", "3 4"]},
+                    {"id": 103, "description": "Single element chunk size", "input": [[100, 200, 300], 1, 0], "expected": ["100", "200", "300"]},
+                    {"id": 104, "description": "Partial trailing chunk", "input": [[1, 2, 3, 4, 5, 6, 7], 4, 2], "expected": ["1 2 3 4", "3 4 5 6", "5 6 7"]},
+                    {"id": 105, "description": "Tokens exactly equal to chunk size", "input": [[5, 6, 7], 3, 1], "expected": ["5 6 7"]}
                 ]
             }
         ]
@@ -1212,16 +1234,7 @@ def _build_role_coding_problems(domain: str) -> list[dict]:
 
 
 def _resolve_bank_domain(role_slug: str | None, role_title: str | None) -> str:
-    title = str(role_title or role_slug or "").lower()
-    if "cyber" in title or "security" in title:
-        return "Cybersecurity"
-    if "data" in title or "analytics" in title:
-        return "Data Science"
-    if "ai" in title or "ml" in title or "machine learning" in title:
-        return "AI / ML"
-    if "cloud" in title or "devops" in title or "infra" in title or "sre" in title:
-        return "Cloud & DevOps"
-    return "Full Stack Development"
+    return _resolve_coding_domain(role_title or role_slug)
 
 
 def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dict]]:
@@ -1346,6 +1359,10 @@ def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dic
              "question": "An Nginx server logs 'No space left on device (28)' when writing access logs, yet 'df -h /var/log' shows only 42% disk block usage. Meanwhile 'df -i /var/log' shows IUse% = 100%, or 'lsof +L1' lists a 30GB deleted log file still open. Why wasn't deleting the old file enough if 'lsof +L1' shows it '(deleted)'?",
              "options": ["An active process still holds an open file descriptor to the unlinked file, preventing the kernel from freeing its disk blocks or inodes until reload/reopen", "ext4 reserves 60% of disk blocks exclusively for root systemd journals", "df -h only reports RAM usage inside /tmp", "Rotating logs requires rebooting the kernel to update the partition table"],
              "correct_index": 0, "explanation": "Unlinking a filename removes only the directory entry; filesystem blocks remain allocated until every open file descriptor is closed via process reload/logrotate copytruncate/USR1."},
+            {"id": "h_6", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Kubernetes Readiness & Traffic Drain",
+             "question": "During rolling updates of a Stateful API on Kubernetes, Envoy/kube-proxy keeps routing requests to a terminating Pod for ~2 seconds after SIGTERM begins, returning 502 errors. Even with a healthy readinessProbe, why do in-flight connections fail on termination?",
+             "options": ["Pod endpoints removal from kube-proxy/EndpointSlices happens asynchronously in parallel with SIGTERM, so apps need a `preStop` sleep hook before shutting down their listener", "Kubernetes deletes the Pod's PersistentVolumeClaim before sending SIGTERM", "readinessProbe intervals ignore HTTP status 500 during shutdown", "Services only drain connections if `restartPolicy: Never` is configured"],
+             "correct_index": 0, "explanation": "SIGTERM races EndpointSlice propagation across nodes; adding a brief `preStop` delay lets load balancers stop sending new traffic before the process closes its socket."},
         ]
 
     elif domain == "Data Science":
@@ -1462,6 +1479,10 @@ def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dic
              "question": "After adding `income_usd` and `income_eur` (almost exact linear multiples, VIF > 100) into an unregularized OLS linear regression predicting loan default, overall R^2 barely changes while the two income coefficients flip to large opposite signs (+4.2 and -4.1) with high p-values. What does this indicate?",
              "options": ["Severe multicollinearity inflates coefficient variance and makes individual weights unstable without necessarily hurting in-sample R^2", "Target leakage from the holdout set reversed the sign of both features", "Gradient descent diverged because the learning rate was 0.001", "The target column must be binary-encoded before computing VIF"],
              "correct_index": 0, "explanation": "Collinear predictors make X^T X nearly singular, causing huge offsetting weights and inflated standard errors; dropping one redundant feature or applying Ridge stabilizes estimates."},
+            {"id": "h_6", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "PostgreSQL Composite Index Order",
+             "question": "A telemetry table `(tenant_id, created_at, status)` has a single composite B-tree index on `(created_at, tenant_id)`. Queries filtering `WHERE tenant_id = $1 AND created_at >= NOW() - INTERVAL '1 hour'` still do slow wide range scans when traffic spikes. Reordering the index to `(tenant_id, created_at)` speeds them up 40x. Why?",
+             "options": ["Putting equality column `tenant_id` first narrows the B-tree search to one tenant slice before scanning the `created_at` range", "B-tree indexes ignore `>=` predicates on timestamps unless `tenant_id` is UUIDv4", "PostgreSQL forbids equality predicates on the second key of any index", "Dropping `tenant_id` from the index doubles hash bucket capacity"],
+             "correct_index": 0, "explanation": "Equality-first composite indexes keep each tenant's timestamps contiguous; leading with a range column forces scanning all tenants within the time window."},
         ]
 
     elif domain == "AI / ML":
@@ -1578,6 +1599,10 @@ def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dic
              "question": "Serving a 70B LLM at concurrency 32 with 16k-token prompts hits VRAM OOM during autoregressive decoding, even though model weights fit cleanly in half precision. Telemetry points to Key-Value cache growth. Which pair of optimizations directly cuts KV cache memory without shrinking context?",
              "options": ["PagedAttention (eliminating contiguous KV fragmentation) and Grouped-Query Attention (GQA) or FP8 KV quantization", "Raising decoding temperature above 1.2 and removing stop sequences", "Disabling KV caching completely while keeping full attention", "Doubling micro-batch gradient accumulation steps during inference"],
              "correct_index": 0, "explanation": "Long multi-tenant generation is memory-bound by per-request KV tensors; PagedAttention avoids over-allocation waste while GQA shares KV heads across query groups."},
+            {"id": "h_6", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Precision vs Recall Calibration",
+             "question": "A fraud classifier achieves 99.6% accuracy on an imbalanced dataset where fraud is 0.4% of transactions, yet catches zero fraud cases at threshold 0.50 because predicted probabilities cluster below 0.25. What corrects both training calibration and alerting recall cleanly?",
+             "options": ["Evaluate Precision-Recall / PR-AUC, apply class weighting or focal loss plus probability calibration, and tune the alert threshold to the business cost ratio", "Upsample positive labels in both train and held-out test splits equally", "Increase L2 weight decay until all weights approach zero", "Switch from binary log-loss to unweighted accuracy early stopping"],
+             "correct_index": 0, "explanation": "Accuracy misleads under extreme skew; optimizing calibrated probabilities and selecting thresholds against PR curves / cost curves restores fraud recall."},
         ]
 
     elif domain == "Cybersecurity":
@@ -1694,6 +1719,10 @@ def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dic
              "question": "A CI build runner executes untrusted candidate code inside Docker launched with `--privileged` and `-v /var/run/docker.sock:/var/run/docker.sock` so builds are fast. Why is `--cap-drop=ALL --network=none --read-only` required instead?",
              "options": ["Both `--privileged` and mounting `docker.sock` allow a container process to mount host disks or spawn root host containers, yielding immediate host root takeover", "Docker refuses to execute Python scripts without `docker.sock`", "`--privileged` encrypts stderr logs on exit", "`--read-only` disables network sockets cleanly"],
              "correct_index": 0, "explanation": "Access to `--privileged` devices or the Docker daemon socket equals full root control of the host OS. Untrusted execution requires unprivileged, network-isolated, cap-dropped containers."},
+            {"id": "h_6", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "SSRF Cloud Metadata Defense",
+             "question": "A webhook preview endpoint fetches candidate-supplied HTTPS URLs on the server. Checking only that the hostname is not `'localhost'` still lets an attacker reach cloud instance credentials at `169.254.169.254` via decimal/DNS-rebind IPs. What defense blocks this SSRF path reliably?",
+             "options": ["Resolve DNS in the fetcher, block loopback/link-local/private CIDR ranges on the resolved socket IP (including redirects), and enforce IMDSv2/egress firewall rules", "Base64-encode the URL string before passing it to `requests.get()`", "Allow HTTP redirects up to depth 10 so cloud firewalls catch loops", "Reject query strings containing `=` characters via regex"],
+             "correct_index": 0, "explanation": "Hostname blacklists fail against IP encodings, redirects, and DNS rebinding. Validating the connected IP range + disabling/re-checking redirects + egress/IMDSv2 stops metadata theft."},
         ]
 
     else:
@@ -1811,6 +1840,10 @@ def _raw_domain_mcq_pools(domain: str) -> tuple[list[dict], list[dict], list[dic
              "question": "After adding `const filters = { status, round }; useEffect(() => { fetchApps(filters); }, [filters]);` to a dashboard, the browser enters an infinite re-render/fetch storm. Why, and what fixes it?",
              "options": ["`filters` is reallocated as a new object reference on every render so `Object.is` fails `[filters]`; list primitive values `[status, round]` or wrap `filters` in `useMemo`", "`useEffect` triggers twice unconditionally in production builds whenever objects have two keys", "`fetchApps` mutates React props directly inside JSON.parse", "Primitive strings fail reference equality across React 18 renders"],
              "correct_index": 0, "explanation": "Object literals allocate fresh references every render, re-triggering `[filters]` effects if `fetchApps` updates state. Depend on primitives `[status, round]` cleanly."},
+            {"id": "h_6", "type": "mcq", "difficulty": "hard", "points": 5, "topic": "Optimistic Rollback & Idempotency",
+             "question": "A form retries `POST /payments` automatically on 504 Gateway Timeout, charging customers twice when the server actually committed the first request right before the proxy timed out. What pair prevents double charges cleanly?",
+             "options": ["Require a client-generated `Idempotency-Key` persisted with a unique constraint in the payment transaction alongside returning the stored result on retry", "Increase browser `fetch` timeout to 5 minutes and remove all server transactions", "Switch `POST` to `GET` with query parameters so browsers cache responses", "Disable proxy timeouts at the TLS termination layer"],
+             "correct_index": 0, "explanation": "Safe client retries require an atomic server-side idempotency key so duplicate network submissions replay the committed outcome instead of creating a second charge."},
         ]
 
     return easy_mcqs, medium_mcqs, hard_mcqs
@@ -1826,6 +1859,13 @@ def _shuffle_mcq_options_with_rng(mcq: dict, rnd: random.Random) -> dict:
     return mcq_copy
 
 
+def _normalize_bank_stem(stem: str | None) -> str:
+    text = str(stem or "").strip()
+    if text.startswith("["):
+        text = re.sub(r"^\[[^\]]+\]\s*", "", text)
+    return text.strip().lower()
+
+
 def _prioritize_unseen_bank_items(
     pool: list[dict],
     prior_stems: list[str] | None,
@@ -1836,19 +1876,19 @@ def _prioritize_unseen_bank_items(
     if not prior_stems:
         return items
     seen = {
-        str(stem or "").strip().lower()
+        _normalize_bank_stem(stem)
         for stem in prior_stems
-        if str(stem or "").strip()
+        if _normalize_bank_stem(stem)
     }
     unseen = [
         q
         for q in items
-        if str(q.get("question") or "").strip().lower() not in seen
+        if _normalize_bank_stem(q.get("question")) not in seen
     ]
     already_seen = [
         q
         for q in items
-        if str(q.get("question") or "").strip().lower() in seen
+        if _normalize_bank_stem(q.get("question")) in seen
     ]
     return unseen + already_seen
 
@@ -3089,6 +3129,17 @@ def get_quiz_status_for_application(application_id: str, candidate_user: dict) -
     has_questions = bool(details.get("questions") and details.get("solutions"))
     gen_status = details.get("generation_status") or ("ready" if has_questions else "not_started")
     is_completed = _round_completed(existing_round, details)
+    timing = _assessment_timing(details, existing_round)
+    is_expired = bool(timing["is_expired"])
+
+    if not is_completed and timing["is_started"] and timing["is_expired"]:
+        existing_round, details = _finalize_expired_round2_attempt(
+            application_id,
+            existing_round,
+            details,
+            application=application,
+        )
+        is_completed = True
 
     # A cached package can predate the gate guarantees. It may only be reported
     # ready while the attempt is still pristine; started/completed attempts are
@@ -3144,9 +3195,101 @@ def get_quiz_status_for_application(application_id: str, candidate_user: dict) -
         "generation_status": gen_status,
         "generation_error": details.get("generation_error"),
         "generation_retryable": bool(details.get("generation_retryable")),
+        "generation_retry_after_seconds": (
+            _generation_retry_remaining_seconds(details)
+            if gen_status == "generation_failed"
+            else 0
+        ),
         "is_ready": (gen_status == "ready" and has_questions) or is_completed,
+        "is_completed": is_completed,
+        "is_expired": is_expired,
+        "score": existing_round.get("score") if existing_round else None,
         "total_questions": len(details.get("questions") or []),
     }
+
+
+def _finalize_expired_round2_attempt(
+    application_id: str,
+    existing_round: dict | None,
+    details: dict | None,
+    *,
+    application: dict | None = None,
+) -> tuple[dict, dict]:
+    """Auto-finalizes an expired unsubmitted Round 2 attempt as Failed / score 0 (R2-09)."""
+    details_copy = dict(details or {})
+    if existing_round and _round_completed(existing_round, details_copy):
+        return existing_round, details_copy
+
+    timing = _assessment_timing(details_copy, existing_round)
+    if not (timing["is_started"] and timing["is_expired"]):
+        return existing_round or {}, details_copy
+
+    questions = details_copy.get("questions") or []
+    total_points = 0.0
+    for q in questions:
+        if isinstance(q, dict):
+            try:
+                total_points += float(q.get("points", 2))
+            except (TypeError, ValueError):
+                total_points += 2.0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pkg_id = _ensure_package_id(details_copy)
+    details_copy.update(
+        {
+            "completed_at": now_iso,
+            "evaluation_status": "completed",
+            "expired_auto_submitted": True,
+            "submission_reason": "window_expired",
+            "scored_package_id": pkg_id,
+            "round_status": "Failed",
+            "passed": False,
+            "review_needed": False,
+            "in_progress": False,
+            "decision_label": "Failed",
+            "score": 0.0,
+            "total_points": total_points,
+            "earned_points": 0.0,
+        }
+    )
+    round2_payload = {
+        "round_status": "Failed",
+        "score": 0.0,
+        "completed_at": now_iso,
+        "details": details_copy,
+    }
+    app_patch = {
+        "decision_status": "Rejected",
+        "current_stage": "Closed",
+        "current_round_number": 2,
+    }
+    candidate_id = (application or {}).get("candidate_id") or ""
+    event = {
+        "application_id": application_id,
+        "event_type": "round_2_expired",
+        "actor_role": "system",
+        "metadata": {
+            "score": 0.0,
+            "reason": "window_expired",
+            "package_id": pkg_id,
+        },
+    }
+    _persist_round2_submission(
+        get_supabase(),
+        application_id=application_id,
+        candidate_id=candidate_id,
+        round2_payload=round2_payload,
+        application_patch=app_patch,
+        round3_payload=None,
+        events=[event],
+    )
+    try:
+        invalidate_application_list_cache()
+    except Exception:
+        pass
+    finalized_round = dict(existing_round or {})
+    finalized_round.update(round2_payload)
+    return finalized_round, details_copy
 
 
 # --------------------------------------------------------------------------
@@ -3378,6 +3521,11 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
             "generation_status": gen_status,
             "generation_error": existing_details.get("generation_error"),
             "generation_retryable": bool(existing_details.get("generation_retryable")),
+            "generation_retry_after_seconds": (
+                _generation_retry_remaining_seconds(existing_details)
+                if gen_status == "generation_failed"
+                else 0
+            ),
             "is_ready": False,
             "is_completed": False,
             "is_expired": is_expired,
@@ -3392,8 +3540,16 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
             "details": _candidate_safe_quiz_details(existing_details),
         }
 
-    # If round is already submitted/finalized, lock package and return completed state without regeneration
+    # If round is already submitted/finalized (or expired unsubmitted), finalize and return completed state
     is_already_completed = _round_completed(existing_round, existing_details)
+    if not is_already_completed and timing["is_started"] and timing["is_expired"]:
+        existing_round, existing_details = _finalize_expired_round2_attempt(
+            application_id,
+            existing_round,
+            existing_details,
+            application=application,
+        )
+        is_already_completed = True
     if is_already_completed:
         effective_details = _effective_round2_details(existing_round, existing_details)
         return {
@@ -3411,7 +3567,7 @@ def get_quiz_for_application(application_id: str, candidate_user: dict) -> dict:
             "is_started": True,
             "completed_at": existing_round.get("completed_at") or existing_details.get("completed_at"),
             "score": existing_round.get("score"),
-            "is_expired": False,
+            "is_expired": bool(timing["is_expired"] or existing_details.get("expired_auto_submitted")),
             "invitation_expired": False,
             "expires_at": expires_at,
             "package_id": _ensure_package_id(existing_details),
@@ -3673,9 +3829,15 @@ def run_code_for_question(
             detail="Begin the assessment before running code.",
         )
     if timing["is_expired"]:
+        _finalize_expired_round2_attempt(
+            application_id,
+            existing_round,
+            pkg_details,
+            application=application,
+        )
         raise HTTPException(
             status_code=403,
-            detail="The 60-minute assessment window has expired.",
+            detail="The 60-minute assessment window has expired. Your attempt was finalized with score 0.",
         )
 
     solutions = pkg["solutions"]
@@ -3850,9 +4012,15 @@ def submit_quiz_for_application(
             detail="Start the assessment before submitting it.",
         )
     if timing["is_expired"]:
+        _finalize_expired_round2_attempt(
+            application_id,
+            existing_round,
+            pkg_details,
+            application=application,
+        )
         raise HTTPException(
             status_code=403,
-            detail="The 60-minute assessment window has expired.",
+            detail="The 60-minute assessment window has expired. Your attempt was finalized with score 0.",
         )
 
     solutions = pkg["solutions"]
