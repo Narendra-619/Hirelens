@@ -222,6 +222,7 @@ def call_llm(
     temperature: float = 0.0,
     audio: Optional[Union[tuple[bytes, str], dict[str, Any]]] = None,
     timeout: Optional[float] = None,
+    per_attempt_timeout: Optional[float] = None,
     purpose: str,
     prompt_version: str = "unknown",
     api_key: Optional[str] = None,
@@ -321,9 +322,32 @@ def call_llm(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.05:
                     break
+                attempt_budget = remaining
+                if per_attempt_timeout is not None and per_attempt_timeout > 0:
+                    attempt_budget = min(attempt_budget, float(per_attempt_timeout))
+                # Gemini rejects manually set deadlines under 10s with HTTP 400.
+                # For real (>= 10s) budgets, stop cleanly instead of firing a
+                # guaranteed 400; keep short synthetic test budgets (< 10s) working.
+                if (
+                    total_timeout_sec is not None
+                    and total_timeout_sec >= 10.0
+                    and attempt_budget < 10.0
+                ):
+                    logger.info(
+                        "Stopping purpose '%s' retries: %.1fs remaining is below Gemini's 10s minimum deadline",
+                        purpose,
+                        attempt_budget,
+                    )
+                    break
                 attempt_config_kwargs = dict(config_kwargs)
                 attempt_config_kwargs["http_options"] = types.HttpOptions(
-                    timeout=max(250, int(remaining * 1000))
+                    timeout=max(250, int(attempt_budget * 1000))
+                )
+                config = types.GenerateContentConfig(**attempt_config_kwargs)
+            elif per_attempt_timeout is not None and per_attempt_timeout > 0:
+                attempt_config_kwargs = dict(config_kwargs)
+                attempt_config_kwargs["http_options"] = types.HttpOptions(
+                    timeout=max(250, int(float(per_attempt_timeout) * 1000))
                 )
                 config = types.GenerateContentConfig(**attempt_config_kwargs)
             else:

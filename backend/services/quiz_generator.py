@@ -66,9 +66,16 @@ class AssessmentGenerationError(RuntimeError):
     to an unapproved bank package is deliberately not an option.
     """
 
-    def __init__(self, message: str, *, retryable: bool = True):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        partial_state: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(message)
         self.retryable = bool(retryable)
+        self.partial_state = partial_state
 
 
 # In-memory fallback tracking for audit and measuring fallback rates
@@ -166,11 +173,14 @@ def _get_round2_deadline() -> Optional[float]:
     return getattr(_ROUND2_THREAD_CTX, "deadline", None)
 
 
-def _round2_call_budget(default_timeout: float = 30.0) -> Tuple[float, int]:
+def _round2_call_budget(
+    default_timeout: float = 90.0,
+    timeout_setting: str = "round2_llm_timeout_seconds",
+) -> Tuple[float, int]:
     """Returns (per_call_timeout_seconds, max_retry_passes) bounded by active budget."""
     settings = get_settings()
-    configured = float(getattr(settings, "round2_llm_timeout_seconds", default_timeout) or default_timeout)
-    retry_passes = max(1, int(getattr(settings, "round2_max_retry_passes", 2) or 2))
+    configured = float(getattr(settings, timeout_setting, default_timeout) or default_timeout)
+    retry_passes = max(1, int(getattr(settings, "round2_max_retry_passes", 3) or 3))
     deadline = _get_round2_deadline()
     if deadline is not None:
         remaining = deadline - time.monotonic()
@@ -2659,7 +2669,10 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
     try:
         if is_round2_llm_breaker_open():
             raise LLMExecutionError("Round 2 Gemini circuit breaker open")
-        timeout_sec, retry_passes = _round2_call_budget(30.0)
+        timeout_sec, retry_passes = _round2_call_budget(
+            180.0,
+            timeout_setting="round2_mcq_generation_timeout_seconds",
+        )
         result = call_llm(
             prompt=prompt,
             response_model=McqBatchGenerationOutput,
@@ -2670,6 +2683,7 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
             purpose="round2_mcq_generation",
             prompt_version=ROUND2_PROMPT_VERSION,
             timeout=timeout_sec,
+            per_attempt_timeout=min(45.0, timeout_sec),
             api_key=api_key,
             max_retry_passes=retry_passes,
         )
@@ -3078,7 +3092,7 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
     try:
         if is_round2_llm_breaker_open():
             raise LLMExecutionError("Round 2 Gemini circuit breaker open")
-        timeout_sec, retry_passes = _round2_call_budget(30.0)
+        timeout_sec, retry_passes = _round2_call_budget(90.0)
         result = call_llm(
             prompt=prompt,
             response_model=McqBatchGenerationOutput,
@@ -3087,6 +3101,7 @@ Return ONLY valid JSON matching McqBatchGenerationOutput."""
             purpose="round2_mcq_rewrite",
             prompt_version=ROUND2_PROMPT_VERSION,
             timeout=timeout_sec,
+            per_attempt_timeout=min(45.0, timeout_sec),
             api_key=api_key,
             max_retry_passes=retry_passes,
         )
@@ -3598,6 +3613,7 @@ def generate_dynamic_assessment_parallel(
     fallback_coding_provider: Any,
     candidate_name: str = "",
     prior_question_stems: Optional[List[str]] = None,
+    carryover_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Runs parallel Call 1 (MCQs) and Call 2 (Coding), validates with Call 3 and code_runner,
 
@@ -3617,7 +3633,7 @@ def generate_dynamic_assessment_parallel(
 
     budget_seconds = max(
         15.0,
-        float(getattr(settings, "round2_generation_budget_seconds", 210.0) or 210.0),
+        float(getattr(settings, "round2_generation_budget_seconds", 420.0) or 420.0),
     )
     budget_deadline = time.monotonic() + budget_seconds
 
@@ -3651,6 +3667,7 @@ def generate_dynamic_assessment_parallel(
             raw_coding=raw_coding,
             mcq_meta=mcq_meta,
             coding_meta=coding_meta,
+            carryover_state=carryover_state,
         )
     finally:
         _set_round2_deadline(prev_deadline)
@@ -3678,7 +3695,38 @@ def _generate_dynamic_assessment_with_budget(
     raw_coding: Optional[List[Dict[str, Any]]],
     mcq_meta: Dict[str, Any],
     coding_meta: Dict[str, Any],
+    carryover_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    carry = carryover_state if isinstance(carryover_state, dict) else {}
+    carried_mcqs_by_slot: Dict[int, Dict[str, Any]] = {}
+    for k, v in (carry.get("accepted_mcqs_by_slot") or {}).items():
+        if isinstance(v, dict):
+            try:
+                idx = int(k)
+                if 0 <= idx < 18:
+                    carried_mcqs_by_slot[idx] = dict(v)
+            except (TypeError, ValueError):
+                continue
+    carried_gate_records: Dict[str, Dict[str, Any]] = {
+        str(k): dict(v)
+        for k, v in (carry.get("accepted_gate_records_by_slot") or {}).items()
+        if isinstance(v, dict) and v.get("accepted") is True
+    }
+    # Drop any carried MCQ that lacks matching gate-accepted evidence.
+    carried_mcqs_by_slot = {
+        idx: q
+        for idx, q in carried_mcqs_by_slot.items()
+        if f"q_{idx + 1}" in carried_gate_records
+    }
+    carried_raw_coding = carry.get("raw_coding")
+    has_carried_coding = isinstance(carried_raw_coding, list) and len(carried_raw_coding) >= 2
+    if has_carried_coding:
+        raw_coding = list(carried_raw_coding)
+        if isinstance(carry.get("coding_meta"), dict):
+            coding_meta.update(carry["coding_meta"])
+    if carried_mcqs_by_slot and isinstance(carry.get("mcq_meta"), dict):
+        mcq_meta.update(carry["mcq_meta"])
+
     if is_round2_llm_breaker_open():
         record_fallback(
             application_id,
@@ -3688,37 +3736,50 @@ def _generate_dynamic_assessment_with_budget(
             "Round 2 Gemini circuit breaker open; serving pre-audited static bank immediately",
         )
     else:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            mcq_future = _submit_with_deadline(
-                executor,
-                _generate_mcqs_call,
-                role_title,
-                role_description,
-                skills_required,
-                subtopics,
-                application_id,
-                unique_models,
-                api_key,
-                meta_out=mcq_meta,
-                variation_seed=variation_token,
-                prior_questions=prior_question_stems,
-            )
-            coding_future = _submit_with_deadline(
-                executor,
-                _generate_coding_call,
-                role_title,
-                role_description,
-                skills_required,
-                subtopics,
-                application_id,
-                unique_models,
-                api_key,
-                meta_out=coding_meta,
-                variation_seed=variation_token,
-                prior_questions=prior_question_stems,
-            )
-            raw_mcqs = mcq_future.result()
-            raw_coding = coding_future.result()
+        need_mcqs = not carried_mcqs_by_slot
+        need_coding = not has_carried_coding
+        if need_mcqs or need_coding:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                mcq_future = (
+                    _submit_with_deadline(
+                        executor,
+                        _generate_mcqs_call,
+                        role_title,
+                        role_description,
+                        skills_required,
+                        subtopics,
+                        application_id,
+                        unique_models,
+                        api_key,
+                        meta_out=mcq_meta,
+                        variation_seed=variation_token,
+                        prior_questions=prior_question_stems,
+                    )
+                    if need_mcqs
+                    else None
+                )
+                coding_future = (
+                    _submit_with_deadline(
+                        executor,
+                        _generate_coding_call,
+                        role_title,
+                        role_description,
+                        skills_required,
+                        subtopics,
+                        application_id,
+                        unique_models,
+                        api_key,
+                        meta_out=coding_meta,
+                        variation_seed=variation_token,
+                        prior_questions=prior_question_stems,
+                    )
+                    if need_coding
+                    else None
+                )
+                if mcq_future is not None:
+                    raw_mcqs = mcq_future.result()
+                if coding_future is not None:
+                    raw_coding = coding_future.result()
 
     # Models routinely return "Easy"/"Medium"/"Hard".  Normalize before any
     # tier filtering so a successful call is never silently discarded.
@@ -3787,7 +3848,7 @@ def _generate_dynamic_assessment_with_budget(
             candidate["points"] = 3 if tier == "easy" else 5
             candidates.append(candidate)
             requested_tiers[candidate["id"]] = tier
-    if len(candidates) < 15:
+    if not carried_mcqs_by_slot and len(candidates) < 15:
         record_fallback(
             application_id,
             role_title,
@@ -3797,65 +3858,94 @@ def _generate_dynamic_assessment_with_budget(
             "remaining slots must pass the quality gate from the bank",
         )
 
-    accepted_by_slot: Dict[int, Dict[str, Any]] = {}
+    accepted_by_slot: Dict[int, Dict[str, Any]] = dict(carried_mcqs_by_slot)
     rejections: List[Dict[str, Any]] = []
-
-    if candidates and not is_round2_llm_breaker_open() and time.monotonic() < budget_deadline:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            blind_future = _submit_with_deadline(
-                executor,
-                _validate_mcqs_call,
-                candidates,
-                role_title,
-                application_id,
-                unique_models,
-                api_key,
-            )
-            review_future = _submit_with_deadline(
-                executor,
-                _review_mcqs_call,
-                candidates,
-                role_title,
-                role_description,
-                skills_required,
-                application_id,
-                review_models,
-                api_key,
-                review_meta,
-            )
-            blind_map = blind_future.result()
-            review_map = review_future.result()
-        accepted, rejections = _evaluate_mcq_gate(
-            candidates,
-            requested_tiers,
-            blind_map,
-            review_map,
-            evidence_out=gate_meta["questions"],
-            evidence_pass="initial",
-        )
-        initial_rejections = list(rejections)
-        gate_meta["initial_rejections"] = len(rejections)
-        gate_meta["review_model"] = review_meta.get("model_used") or ""
-
-        for q in accepted:
-            q_id = str(q.get("id") or "")
-            if not q_id.startswith("q_"):
+    last_question_by_slot: Dict[str, str] = {}
+    if carried_mcqs_by_slot:
+        for idx in sorted(carried_mcqs_by_slot):
+            slot_id = f"q_{idx + 1}"
+            gate_meta["questions"].append(carried_gate_records[slot_id])
+        for slot_index in range(18):
+            requested_tiers[f"q_{slot_index + 1}"] = _mcq_slot_tier(slot_index)
+        carried_rejections = carry.get("rejections") if isinstance(carry.get("rejections"), list) else []
+        carried_rej_by_slot = {
+            str(r.get("slot")): dict(r)
+            for r in carried_rejections
+            if isinstance(r, dict) and r.get("slot")
+        }
+        for slot_index in range(18):
+            if slot_index in accepted_by_slot:
                 continue
-            try:
-                accepted_by_slot[int(q_id.split("_")[-1]) - 1] = q
-            except ValueError:
-                continue
+            slot_id = f"q_{slot_index + 1}"
+            rejections.append(
+                carried_rej_by_slot.get(slot_id)
+                or {
+                    "slot": slot_id,
+                    "stage": "carryover_missing",
+                    "issues": ["Slot did not pass quality gate on the previous attempt; generate a fresh compliant question."],
+                }
+            )
+        if isinstance(carry.get("last_question_by_slot"), dict):
+            last_question_by_slot.update(
+                {str(k): str(v) for k, v in carry["last_question_by_slot"].items()}
+            )
+    if (candidates or (carried_mcqs_by_slot and rejections)) and not is_round2_llm_breaker_open() and time.monotonic() < budget_deadline:
+        if candidates:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                blind_future = _submit_with_deadline(
+                    executor,
+                    _validate_mcqs_call,
+                    candidates,
+                    role_title,
+                    application_id,
+                    unique_models,
+                    api_key,
+                )
+                review_future = _submit_with_deadline(
+                    executor,
+                    _review_mcqs_call,
+                    candidates,
+                    role_title,
+                    role_description,
+                    skills_required,
+                    application_id,
+                    review_models,
+                    api_key,
+                    review_meta,
+                )
+                blind_map = blind_future.result()
+                review_map = review_future.result()
+            accepted, rejections = _evaluate_mcq_gate(
+                candidates,
+                requested_tiers,
+                blind_map,
+                review_map,
+                evidence_out=gate_meta["questions"],
+                evidence_pass="initial",
+            )
+            initial_rejections = list(rejections)
+            gate_meta["initial_rejections"] = len(rejections)
+            gate_meta["review_model"] = review_meta.get("model_used") or ""
 
-        # Repair rejected slots up to round2_max_mcq_rewrites passes (default 4),
+            for q in accepted:
+                q_id = str(q.get("id") or "")
+                if not q_id.startswith("q_"):
+                    continue
+                try:
+                    accepted_by_slot[int(q_id.split("_")[-1]) - 1] = q
+                except ValueError:
+                    continue
+
+        # Repair rejected slots up to round2_max_mcq_rewrites passes (default 5),
         # passing the previous rejected stem and concrete evidence guidance for hard slots,
         # and escalating to non-lite models on pass 2+ while honoring the budget.
-        max_rewrites = max(1, int(getattr(settings, "round2_max_mcq_rewrites", 4) or 4))
-        last_question_by_slot: Dict[str, str] = {
-            str(q.get("id") or ""): str(q.get("question") or "")
-            for q in candidates
-            if str(q.get("id") or "")
-        }
+        max_rewrites = max(1, int(getattr(settings, "round2_max_mcq_rewrites", 5) or 5))
+        for q in candidates:
+            q_id = str(q.get("id") or "")
+            if q_id:
+                last_question_by_slot[q_id] = str(q.get("question") or "")
         escalated_models = _escalated_rewrite_models(unique_models, review_models)
+        empty_rewrite_retries = 0
         for rewrite_attempt in range(1, max_rewrites + 1):
             remaining_budget = budget_deadline - time.monotonic()
             min_required = 0.0 if rewrite_attempt == 1 else 20.0
@@ -3900,7 +3990,7 @@ def _generate_dynamic_assessment_with_budget(
                 break
 
             rewrite_models_for_attempt = (
-                unique_models if rewrite_attempt == 1 else escalated_models
+                unique_models if (rewrite_attempt == 1 and not carried_mcqs_by_slot) else escalated_models
             )
             rewritten_raw = _regenerate_mcq_slots_call(
                 rewrite_specs,
@@ -3937,11 +4027,21 @@ def _generate_dynamic_assessment_with_budget(
                     rewritten_candidates.append(candidate)
                     last_question_by_slot[slot_id] = str(candidate.get("question") or "")
 
-            if (
-                not rewritten_candidates
-                or is_round2_llm_breaker_open()
-                or time.monotonic() >= budget_deadline
-            ):
+            if is_round2_llm_breaker_open() or time.monotonic() >= budget_deadline:
+                break
+            if not rewritten_candidates:
+                if (
+                    rewritten_raw is None
+                    and empty_rewrite_retries < 1
+                    and (budget_deadline - time.monotonic()) > 30.0
+                ):
+                    empty_rewrite_retries += 1
+                    logger.info(
+                        "[ROUND2] Rewrite attempt %d returned None for %d slots; retrying once more with escalated models",
+                        rewrite_attempt,
+                        len(rewrite_specs),
+                    )
+                    continue
                 break
 
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -4092,7 +4192,32 @@ def _generate_dynamic_assessment_with_budget(
         )
         gate_meta["missing_slots"] = [f"q_{index + 1}" for index in missing_slots]
         record_fallback(application_id, role_title, "mcq", "gate", message)
-        raise AssessmentGenerationError(message)
+        accepted_evidence_map = {
+            str(record.get("slot")): record
+            for record in gate_meta["questions"]
+            if isinstance(record, dict) and record.get("accepted") is True and record.get("slot")
+        }
+        partial_state = {
+            "accepted_mcqs_by_slot": {
+                idx: q
+                for idx, q in accepted_by_slot.items()
+                if f"q_{idx + 1}" in accepted_evidence_map
+            },
+            "accepted_gate_records_by_slot": {
+                f"q_{idx + 1}": accepted_evidence_map[f"q_{idx + 1}"]
+                for idx in accepted_by_slot
+                if f"q_{idx + 1}" in accepted_evidence_map
+            },
+            "rejections": [
+                r for r in rejections if isinstance(r, dict) and r.get("slot") in set(gate_meta["missing_slots"])
+            ],
+            "last_question_by_slot": dict(last_question_by_slot),
+            "raw_coding": list(raw_coding) if isinstance(raw_coding, list) and len(raw_coding) >= 2 else None,
+            "coding_meta": dict(coding_meta),
+            "mcq_meta": dict(mcq_meta),
+            "missing_slots": list(missing_slots),
+        }
+        raise AssessmentGenerationError(message, partial_state=partial_state)
 
     # Every served MCQ must trace to an accepted record from the same gate.
     accepted_evidence = {

@@ -70,15 +70,54 @@ export default function Round3HRReportModal({
         setSavingManualId(questionId);
         setRescoreError('');
         try {
-            await manualScoreHRAnswer(attemptId, questionId, {
+            const cleanReason = String(manualReasons[questionId] || '').trim();
+            const saved = await manualScoreHRAnswer(attemptId, questionId, {
                 score: parsed,
-                reason: String(manualReasons[questionId] || '').trim(),
+                reason: cleanReason,
             });
-            const refreshed = await fetchHRReport(applicationId);
-            setReport(refreshed);
+            // Apply the saved score immediately so a slow/failing follow-up
+            // report refresh never makes a successful save look stuck.
+            setReport((prev) => {
+                if (!prev) return prev;
+                const nextAnswers = Array.isArray(prev.answers)
+                    ? prev.answers.map((ans) =>
+                          ans?.question_id === questionId
+                              ? {
+                                    ...ans,
+                                    evaluation_status: saved?.evaluation_status || 'manual_scored',
+                                    manual_score: saved?.score ?? parsed,
+                                    manual_score_reason: saved?.manual_score_reason ?? cleanReason,
+                                    reason_code: '',
+                                    needs_human_review: false,
+                                    scores: {
+                                        ...(ans.scores || {}),
+                                        overall: saved?.score ?? parsed,
+                                    },
+                                }
+                              : ans
+                      )
+                    : prev.answers;
+                return {
+                    ...prev,
+                    overall_score: saved?.overall_score ?? prev.overall_score,
+                    ai_recommendation: saved?.ai_recommendation ?? prev.ai_recommendation,
+                    review_required: saved?.review_required ?? prev.review_required,
+                    answers: nextAnswers,
+                };
+            });
             setEditingManualId(null);
+            try {
+                const refreshed = await fetchHRReport(applicationId);
+                setReport(refreshed);
+            } catch {
+                // Keep the already-applied saved state if the refresh times out.
+            }
             if (typeof onScoreUpdated === 'function') {
-                await onScoreUpdated(true);
+                try {
+                    await onScoreUpdated(true);
+                } catch {
+                    // Best-effort parent reload.
+                }
             }
         } catch (err) {
             setRescoreError(err.message || 'Could not save manual score.');

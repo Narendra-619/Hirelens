@@ -2170,6 +2170,7 @@ def _generate_dynamic_questions_via_gemini(
     skills_required: list[str],
     application_id: str,
     candidate_name: str = "",
+    carryover_state: dict | None = None,
 ) -> tuple[list[dict], list[dict], dict] | None:
     """Uses Gemini API with parallel Call 1 (MCQs) and Call 2 (Coding) + validation to synthesize a 20-question set.
 
@@ -2205,6 +2206,7 @@ def _generate_dynamic_questions_via_gemini(
             fallback_coding_provider=_build_role_coding_problems,
             candidate_name=candidate_name,
             prior_question_stems=_prior_question_stems_for_role(application_id),
+            **({"carryover_state": carryover_state} if carryover_state else {}),
         )
 
         gen_latency = round(time.time() - overall_start, 2)
@@ -2283,14 +2285,26 @@ def _generate_dynamic_questions_via_gemini(
         return None
 
 
-def _build_or_load_assessment_package(application: dict, role: dict) -> dict:
+def _build_or_load_assessment_package(
+    application: dict,
+    role: dict,
+    carryover_state: dict | None = None,
+) -> dict:
     """Serializes package generation per application, then builds or loads it."""
     application_id = application["id"]
     with _package_lock_for(application_id):
-        return _build_or_load_assessment_package_locked(application, role)
+        return _build_or_load_assessment_package_locked(
+            application,
+            role,
+            **({"carryover_state": carryover_state} if carryover_state else {}),
+        )
 
 
-def _build_or_load_assessment_package_locked(application: dict, role: dict) -> dict:
+def _build_or_load_assessment_package_locked(
+    application: dict,
+    role: dict,
+    carryover_state: dict | None = None,
+) -> dict:
     """Prepares or retrieves the locked 20-question package for the application."""
     application_id = application["id"]
     role_slug = (role or {}).get("slug")
@@ -2394,7 +2408,8 @@ def _build_or_load_assessment_package_locked(application: dict, role: dict) -> d
         role_description=role_desc,
         skills_required=skills,
         application_id=application_id,
-        candidate_name=application.get("candidate_name", "")
+        candidate_name=application.get("candidate_name", ""),
+        **({"carryover_state": carryover_state} if carryover_state else {}),
     )
     if not dynamic:
         raise AssessmentGenerationError(
@@ -2924,9 +2939,15 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
 
         last_generation_err: AssessmentGenerationError | None = None
         last_unexpected_err: Exception | None = None
+        built_package: dict | None = None
+        carryover_state: dict | None = None
         for attempt_num in range(1, PREGENERATION_MAX_ATTEMPTS + 1):
             try:
-                _build_or_load_assessment_package(application, role)
+                built_package = _build_or_load_assessment_package(
+                    application,
+                    role,
+                    **({"carryover_state": carryover_state} if carryover_state else {}),
+                )
                 logger.info(
                     "[QUIZ-QUEUE] Successfully pre-generated assessment for app %s on attempt %d/%d (Status: READY)",
                     application_id,
@@ -2940,6 +2961,11 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
                 raise
             except AssessmentGenerationError as exc:
                 last_generation_err = exc
+                partial = getattr(exc, "partial_state", None)
+                if isinstance(partial, dict) and (
+                    partial.get("accepted_mcqs_by_slot") or partial.get("raw_coding")
+                ):
+                    carryover_state = partial
                 if attempt_num < PREGENERATION_MAX_ATTEMPTS:
                     logger.warning(
                         "[QUIZ-QUEUE] Pre-generation attempt %d/%d failed for app %s (%s); retrying in the background...",
@@ -2979,13 +3005,38 @@ def _process_pregeneration(application_id: str, role: dict | None = None):
             from backend.services.email_service import send_round2_invitation_email
             from backend.services.applications import _fetch_profile
             candidate_profile = _fetch_profile(application.get("candidate_id"))
+            built_details = (
+                ((built_package or {}).get("round") or {}).get("details")
+                if isinstance(built_package, dict)
+                else None
+            ) or {}
+            ready_expires_at = (
+                built_details.get("expires_at")
+                or (built_package.get("expires_at") if isinstance(built_package, dict) else None)
+                or details.get("expires_at")
+                or ""
+            )
+            if not ready_expires_at:
+                try:
+                    fresh_round = (
+                        get_supabase()
+                        .table("application_rounds")
+                        .select("details")
+                        .eq("application_id", application_id)
+                        .eq("round_number", 2)
+                        .execute()
+                    )
+                    if fresh_round.data:
+                        ready_expires_at = ((fresh_round.data[0].get("details") or {}).get("expires_at")) or ""
+                except Exception as fetch_exp_err:
+                    logger.debug("[QUIZ-QUEUE] Could not reload Round 2 expires_at for app %s: %s", application_id, fetch_exp_err)
             if candidate_profile and candidate_profile.get("email"):
                 send_round2_invitation_email(
                     candidate_email=candidate_profile["email"],
                     candidate_name=candidate_profile.get("full_name") or "Candidate",
                     role_title=role.get("title") if role else "Technical Role",
                     application_id=application_id,
-                    expires_at=details.get("expires_at") or "",
+                    expires_at=ready_expires_at,
                 )
         except Exception as notify_err:
             logger.warning("[QUIZ-QUEUE] Error dispatching invitation after ready: %s", notify_err)

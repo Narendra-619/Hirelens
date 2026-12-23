@@ -365,3 +365,46 @@ def test_cross_14_llm_audit_log_redacts_raw_output_and_error_details(tmp_path, m
     assert entry["raw_output_length"] == len(secret_text)
     assert entry["raw_output_sha256"]
     assert "raw_output" not in entry
+
+
+def test_require_application_access_retries_transient_winerror_10035(monkeypatch):
+    attempts = {"count": 0}
+
+    class _Query:
+        def select(self, *_a, **_k):
+            return self
+
+        def eq(self, *_a, **_k):
+            return self
+
+        def limit(self, *_a, **_k):
+            return self
+
+        def execute(self):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("[WinError 10035] A non-blocking socket operation could not be completed immediately")
+            return SimpleNamespace(
+                data=[
+                    {
+                        "id": "app-1",
+                        "candidate_id": "cand-1",
+                        "current_stage": "Interview",
+                        "decision_status": "Shortlisted",
+                    }
+                ]
+            )
+
+    class _FakeSupabase:
+        def table(self, _name):
+            return _Query()
+
+    monkeypatch.setattr(round3, "get_supabase", lambda: _FakeSupabase())
+    monkeypatch.setattr(round3.time, "sleep", lambda _s: None)
+
+    app = round3._require_application_access(
+        "app-1",
+        {"user_id": "cand-1", "role": "candidate"},
+    )
+    assert app["id"] == "app-1"
+    assert attempts["count"] == 2

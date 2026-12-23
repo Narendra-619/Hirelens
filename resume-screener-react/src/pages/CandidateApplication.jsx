@@ -71,7 +71,7 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
         Submitted: {
             tone: 'info',
             title: 'Your resume is in ATS review',
-            body: 'The deterministic ATS has scored your resume and placed it in a review band. A recruiter will review the report card before deciding the next step.',
+            body: 'Your resume has been reviewed and scored. A recruiter will look over your report card before deciding the next step.',
         },
         Shortlisted: {
             tone: 'success',

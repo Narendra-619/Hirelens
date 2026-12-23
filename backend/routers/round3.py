@@ -1057,24 +1057,56 @@ def _require_application_access(
     user_id = str(user.get("user_id") or user.get("id") or "")
     user_role = str(user.get("role") or "candidate").lower()
 
-    try:
-        app_res = (
-            supabase.table("applications")
-            .select(
-                "id, candidate_id, current_stage, decision_status, job_role_id, "
-                "profiles(full_name), job_roles(title)"
+    rows: List[Dict[str, Any]] = []
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            app_res = (
+                supabase.table("applications")
+                .select(
+                    "id, candidate_id, current_stage, decision_status, job_role_id, "
+                    "profiles(full_name), job_roles(title)"
+                )
+                .eq("id", application_id)
+                .limit(1)
+                .execute()
             )
-            .eq("id", application_id)
-            .limit(1)
-            .execute()
-        )
-        rows = app_res.data or []
-    except Exception as exc:
-        logger.exception("Application access lookup failed for %s: %s", application_id, exc)
+            rows = app_res.data or []
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            err_blob = f"{type(exc).__name__}: {exc}".lower()
+            is_transient = any(
+                marker in err_blob
+                for marker in (
+                    "10035",
+                    "readerror",
+                    "connecterror",
+                    "remoteprotocolerror",
+                    "timeout",
+                    "connection reset",
+                    "connection aborted",
+                    "temporarily unavailable",
+                )
+            )
+            if is_transient and attempt < 2:
+                logger.warning(
+                    "Transient application access lookup failure for %s (attempt %d/3): %s",
+                    application_id,
+                    attempt + 1,
+                    exc,
+                )
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            break
+
+    if last_exc is not None:
+        logger.exception("Application access lookup failed for %s: %s", application_id, last_exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Could not verify application access. Please try again.",
-        ) from exc
+        ) from last_exc
 
     if not rows:
         raise HTTPException(status_code=404, detail="Application not found.")
@@ -3402,7 +3434,7 @@ def _evaluate_answer_with_ai(
     # One deadline covers transcription and scoring. Each stage may only use
     # the time that remains, so a provider outage cannot hold the request open
     # for the sum of every stage's retry budget.
-    budget = max(1.0, float(getattr(settings, "round3_answer_budget_seconds", 60.0)))
+    budget = max(1.0, float(getattr(settings, "round3_answer_budget_seconds", 75.0)))
     deadline = time.monotonic() + budget
     stt_timeout_setting, stt_max_attempts = _round3_stt_budget(settings)
     remaining = max(0.25, deadline - time.monotonic())
@@ -3479,13 +3511,13 @@ def _evaluate_answer_with_ai(
         else:
             is_probe = breaker_mode == "probe"
             llm_timeout_setting = max(
-                0.25, float(getattr(settings, "round3_llm_timeout_seconds", 10.0))
+                0.25, float(getattr(settings, "round3_llm_timeout_seconds", 30.0))
             )
             if is_probe:
                 llm_timeout_setting = max(
                     0.25,
                     float(
-                        getattr(settings, "round3_evaluator_probe_timeout_seconds", 8.0)
+                        getattr(settings, "round3_evaluator_probe_timeout_seconds", 15.0)
                     ),
                 )
                 max_models = 1
@@ -5674,7 +5706,7 @@ def rescore_hr_answer(
         duration_sec=duration_sec,
         api_key=settings.gemini_api_key,
         timeout=max(
-            0.25, float(getattr(settings, "round3_llm_timeout_seconds", 10.0))
+            0.25, float(getattr(settings, "round3_llm_timeout_seconds", 30.0))
         ),
         max_models=max(1, int(getattr(settings, "round3_llm_max_models", 2))),
         rubric_criteria=rubric_criteria,

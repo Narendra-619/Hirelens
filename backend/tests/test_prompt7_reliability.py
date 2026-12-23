@@ -284,6 +284,65 @@ def test_cross_10_call_llm_enforces_single_overall_deadline(monkeypatch):
         assert observed_timeouts[-1] < observed_timeouts[0]
 
 
+def test_call_llm_caps_individual_attempt_with_per_attempt_timeout(monkeypatch):
+    monkeypatch.setattr(llm_client, "_log_llm_call", lambda **kwargs: None)
+    observed_timeouts: list[int] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            http_opts = getattr(config, "http_options", None)
+            if http_opts and getattr(http_opts, "timeout", None) is not None:
+                observed_timeouts.append(int(http_opts.timeout))
+            if model == "m1":
+                raise RuntimeError("503 Service Unavailable")
+            return SimpleNamespace(text='{"ok": true}')
+
+    res = llm_client.call_llm(
+        "test prompt",
+        response_model=_DummyLLMOut,
+        models=["m1", "m2"],
+        timeout=180.0,
+        per_attempt_timeout=45.0,
+        purpose="per_attempt_cap_test",
+        client=SimpleNamespace(models=_FakeModels()),
+        max_retry_passes=1,
+    )
+    assert res.model_used == "m2"
+    assert observed_timeouts
+    assert all(t <= 45000 for t in observed_timeouts)
+
+
+def test_call_llm_stops_cleanly_below_gemini_10s_minimum_deadline(monkeypatch):
+    monkeypatch.setattr(llm_client, "_log_llm_call", lambda **kwargs: None)
+    calls = {"count": 0}
+    fake_now = {"t": 100.0}
+
+    def _monotonic():
+        return fake_now["t"]
+
+    class _FailingModels:
+        def generate_content(self, *, model, contents, config):
+            calls["count"] += 1
+            # Jump past the threshold so only 7s remain on a 12s budget.
+            fake_now["t"] = 105.0
+            raise RuntimeError("503 Service Unavailable")
+
+    monkeypatch.setattr(llm_client.time, "monotonic", _monotonic)
+    with pytest.raises(llm_client.LLMExecutionError):
+        llm_client.call_llm(
+            "test prompt",
+            response_model=_DummyLLMOut,
+            models=["m1", "m2", "m3"],
+            timeout=12.0,
+            purpose="min_deadline_guard_test",
+            client=SimpleNamespace(models=_FailingModels()),
+            max_retry_passes=2,
+        )
+    # Only the first model ran; once remaining dropped to 7s (< 10s), it stopped
+    # instead of sending guaranteed HTTP 400 deadlines to m2 and m3.
+    assert calls["count"] == 1
+
+
 # ---------------------------------------------------------------------------
 # CROSS-12: Bounded Docker concurrency & single Round3Worker
 # ---------------------------------------------------------------------------

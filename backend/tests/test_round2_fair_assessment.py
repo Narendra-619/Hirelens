@@ -518,6 +518,349 @@ def test_pregeneration_recovers_automatically_on_second_background_try(monkeypat
     assert app_updates and app_updates[-1]["current_stage"] == "Technical Quiz"
 
 
+def test_pregeneration_sends_fresh_expires_at_in_invitation_email(monkeypatch):
+    client = _RoundClient()
+    monkeypatch.setattr(quiz_service, "get_supabase", lambda: client)
+    monkeypatch.setattr(quiz_service, "PREGENERATION_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(
+        quiz_service,
+        "fetch_application",
+        lambda application_id: {
+            "id": application_id,
+            "candidate_id": "cand-1",
+            "decision_status": "Shortlisted",
+            "job_role_id": "role-1",
+        },
+    )
+    monkeypatch.setattr(
+        quiz_service, "fetch_role", lambda _role_id: {"title": "Cloud DevOps Engineer"}
+    )
+    monkeypatch.setattr(
+        quiz_service,
+        "_build_or_load_assessment_package",
+        lambda *_args, **_kwargs: {
+            "round": {
+                "details": {
+                    "generation_status": "ready",
+                    "expires_at": "2026-12-24T10:08:04.949422+00:00",
+                }
+            },
+            "questions": [{"id": "q_1"}],
+            "solutions": {"q_1": {"correct_index": 0}},
+        },
+    )
+    monkeypatch.setattr(
+        "backend.services.applications._fetch_profile",
+        lambda _cid: {"email": "saroj@example.com", "full_name": "Saroj"},
+    )
+    sent = []
+    monkeypatch.setattr(
+        "backend.services.email_service.send_round2_invitation_email",
+        lambda **kwargs: sent.append(kwargs) or True,
+    )
+
+    quiz_service._process_pregeneration("app-exp", {"title": "Cloud DevOps Engineer"})
+
+    assert len(sent) == 1
+    assert sent[0]["expires_at"] == "2026-12-24T10:08:04.949422+00:00"
+
+
+def test_round2_mcq_generation_uses_extended_batch_budget(monkeypatch):
+    captured: dict[str, object] = {}
+    settings = SimpleNamespace(
+        gemini_api_key="test-key",
+        round2_llm_timeout_seconds=90.0,
+        round2_mcq_generation_timeout_seconds=180.0,
+        round2_max_retry_passes=3,
+        round2_generation_budget_seconds=600.0,
+    )
+    monkeypatch.setattr(quiz_generator, "get_settings", lambda: settings)
+    monkeypatch.setattr(quiz_generator, "is_round2_llm_breaker_open", lambda: False)
+    monkeypatch.setattr(quiz_generator, "record_fallback", lambda *args, **kwargs: None)
+
+    def fake_call_llm(**kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop after capture")
+
+    monkeypatch.setattr(quiz_generator, "call_llm", fake_call_llm)
+
+    quiz_generator._generate_mcqs_call(
+        role_title="Cloud DevOps Engineer",
+        role_description="Build cloud infra",
+        skills_required=["Docker", "Terraform"],
+        subtopics={"easy_subtopics": [], "medium_subtopics": [], "hard_subtopics": []},
+        application_id="app-budget",
+        models=["m1", "m2", "m3"],
+        api_key="test-key",
+    )
+
+    assert captured["timeout"] == 180.0
+    assert captured["per_attempt_timeout"] == 45.0
+    assert captured["max_retry_passes"] == 3
+
+
+def test_round2_carryover_skips_full_regen_and_only_rewrites_missing_slots(monkeypatch):
+    monkeypatch.setattr(quiz_generator, "is_round2_llm_breaker_open", lambda: False)
+    monkeypatch.setattr(quiz_generator, "record_fallback", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        quiz_generator,
+        "get_settings",
+        lambda: SimpleNamespace(
+            gemini_api_key="test-key",
+            gemini_model_list=["lite-model"],
+            gemini_review_model_list=["strong-model"],
+            round2_llm_timeout_seconds=90.0,
+            round2_mcq_generation_timeout_seconds=180.0,
+            round2_max_retry_passes=3,
+            round2_max_mcq_rewrites=2,
+            round2_generation_budget_seconds=420.0,
+        ),
+    )
+
+    accepted_mcqs = {}
+    accepted_evidence = {}
+    for idx in range(16):
+        slot_id = f"q_{idx + 1}"
+        tier = "easy" if idx < 10 else ("medium" if idx < 15 else "hard")
+        accepted_mcqs[idx] = {
+            "id": slot_id,
+            "type": "mcq",
+            "difficulty": tier,
+            "points": 3 if tier == "easy" else 5,
+            "topic": f"Topic {idx + 1}",
+            "question": f"Carried question {idx + 1}?",
+            "options": ["A", "B", "C", "D"],
+            "correct_index": 0,
+            "explanation": "Carried explanation.",
+        }
+        accepted_evidence[slot_id] = {
+            "slot": slot_id,
+            "tier": tier,
+            "pass": "initial",
+            "stage": "accepted",
+            "accepted": True,
+            "issues": [],
+        }
+
+    carried_coding = [
+        {"id": "c_1", "title": "Code 1", "difficulty": "easy", "type": "coding"},
+        {"id": "c_2", "title": "Code 2", "difficulty": "medium", "type": "coding"},
+    ]
+    carryover = {
+        "accepted_mcqs_by_slot": accepted_mcqs,
+        "accepted_gate_records_by_slot": accepted_evidence,
+        "rejections": [
+            {"slot": "q_17", "stage": "review", "issues": ["Too easy for hard slot"]},
+            {"slot": "q_18", "stage": "review", "issues": ["Ambiguous option"]},
+        ],
+        "last_question_by_slot": {"q_17": "Old q17?", "q_18": "Old q18?"},
+        "raw_coding": carried_coding,
+        "coding_meta": {"model_used": "gemini-3.5-flash-lite"},
+        "mcq_meta": {"model_used": "gemini-3.5-flash-lite"},
+    }
+
+    rewrite_calls = []
+
+    def fake_rewrite(specs, *_args, **_kwargs):
+        rewrite_calls.append(specs)
+        return [
+            {
+                "id": spec["slot"],
+                "difficulty": spec["difficulty"],
+                "topic": spec["topic"],
+                "question": f"Fresh {spec['slot']}?",
+                "options": ["Opt 1", "Opt 2", "Opt 3", "Opt 4"],
+                "correct_index": 1,
+                "explanation": "Fresh explanation.",
+            }
+            for spec in specs
+        ]
+
+    monkeypatch.setattr(
+        quiz_generator,
+        "_generate_mcqs_call",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("Must not re-run Call 1")),
+    )
+    monkeypatch.setattr(
+        quiz_generator,
+        "_generate_coding_call",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("Must not re-run Call 2")),
+    )
+    monkeypatch.setattr(quiz_generator, "_regenerate_mcq_slots_call", fake_rewrite)
+    monkeypatch.setattr(
+        quiz_generator,
+        "_validate_mcqs_call",
+        lambda cands, *a, **k: {str(q["id"]): int(q["correct_index"]) for q in cands},
+    )
+    monkeypatch.setattr(
+        quiz_generator,
+        "_review_mcqs_call",
+        lambda cands, *a, **k: {
+            str(q["id"]): {
+                "verdict": "accept",
+                "difficulty_vote": q["difficulty"],
+                "minimum_experience_years": 2.0,
+                "confidence": 0.95,
+                "issue_type": "none",
+                "reason": "Clean.",
+            }
+            for q in cands
+        },
+    )
+    monkeypatch.setattr(
+        quiz_generator,
+        "validate_coding_problem",
+        lambda prob: (True, "", dict(prob)),
+    )
+
+    mcqs, coding, audit = quiz_generator.generate_dynamic_assessment_parallel(
+        role_title="Cloud DevOps Engineer",
+        role_description="Build infra",
+        skills_required=["Docker", "Kubernetes"],
+        application_id="app-carry",
+        blueprint={
+            "easy_topics": ["Linux", "Docker"],
+            "medium_topics": ["Kubernetes", "Terraform"],
+            "hard_topics": ["Distributed Systems", "SRE"],
+            "coding_topics": ["Parsing"],
+        },
+        fallback_mcq_provider=lambda *a, **k: ([], []),
+        fallback_coding_provider=lambda *a, **k: [],
+        carryover_state=carryover,
+    )
+
+    assert len(rewrite_calls) == 1
+    assert [s["slot"] for s in rewrite_calls[0]] == ["q_17", "q_18"]
+    assert len(mcqs) == 18
+    assert len(coding) == 2
+    assert audit["llm_mcq_count"] == 18
+    assert audit["bank_mcq_count"] == 0
+    assert {
+        str(r["slot"])
+        for r in audit["mcq_quality_gate"]["questions"]
+        if r.get("accepted") is True
+    } == {f"q_{i}" for i in range(1, 19)}
+
+
+def test_round2_rewrite_retries_once_when_transient_failure_returns_none(monkeypatch):
+    monkeypatch.setattr(quiz_generator, "is_round2_llm_breaker_open", lambda: False)
+    monkeypatch.setattr(quiz_generator, "record_fallback", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        quiz_generator,
+        "get_settings",
+        lambda: SimpleNamespace(
+            gemini_api_key="test-key",
+            gemini_model_list=["lite-model"],
+            gemini_review_model_list=["strong-model"],
+            round2_llm_timeout_seconds=90.0,
+            round2_mcq_generation_timeout_seconds=180.0,
+            round2_max_retry_passes=3,
+            round2_max_mcq_rewrites=3,
+            round2_generation_budget_seconds=420.0,
+        ),
+    )
+
+    accepted_mcqs = {}
+    accepted_evidence = {}
+    for idx in range(17):
+        slot_id = f"q_{idx + 1}"
+        tier = "easy" if idx < 10 else ("medium" if idx < 15 else "hard")
+        accepted_mcqs[idx] = {
+            "id": slot_id,
+            "type": "mcq",
+            "difficulty": tier,
+            "points": 3 if tier == "easy" else 5,
+            "topic": f"Topic {idx + 1}",
+            "question": f"Carried question {idx + 1}?",
+            "options": ["A", "B", "C", "D"],
+            "correct_index": 0,
+            "explanation": "Carried explanation.",
+        }
+        accepted_evidence[slot_id] = {
+            "slot": slot_id,
+            "tier": tier,
+            "pass": "initial",
+            "stage": "accepted",
+            "accepted": True,
+            "issues": [],
+        }
+
+    calls = {"count": 0}
+
+    def flaky_rewrite(specs, *_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return None  # Transient outage on first rewrite attempt
+        return [
+            {
+                "id": spec["slot"],
+                "difficulty": spec["difficulty"],
+                "topic": spec["topic"],
+                "question": f"Recovered {spec['slot']}?",
+                "options": ["Opt 1", "Opt 2", "Opt 3", "Opt 4"],
+                "correct_index": 2,
+                "explanation": "Recovered explanation.",
+            }
+            for spec in specs
+        ]
+
+    monkeypatch.setattr(quiz_generator, "_regenerate_mcq_slots_call", flaky_rewrite)
+    monkeypatch.setattr(
+        quiz_generator,
+        "_validate_mcqs_call",
+        lambda cands, *a, **k: {str(q["id"]): int(q["correct_index"]) for q in cands},
+    )
+    monkeypatch.setattr(
+        quiz_generator,
+        "_review_mcqs_call",
+        lambda cands, *a, **k: {
+            str(q["id"]): {
+                "verdict": "accept",
+                "difficulty_vote": q["difficulty"],
+                "minimum_experience_years": 2.0,
+                "confidence": 0.95,
+                "issue_type": "none",
+                "reason": "Clean.",
+            }
+            for q in cands
+        },
+    )
+    monkeypatch.setattr(
+        quiz_generator,
+        "validate_coding_problem",
+        lambda prob: (True, "", dict(prob)),
+    )
+
+    mcqs, _coding, audit = quiz_generator.generate_dynamic_assessment_parallel(
+        role_title="Cloud DevOps Engineer",
+        role_description="Build infra",
+        skills_required=["Docker", "Kubernetes"],
+        application_id="app-rewrite-retry",
+        blueprint={
+            "easy_topics": ["Linux", "Docker"],
+            "medium_topics": ["Kubernetes", "Terraform"],
+            "hard_topics": ["Distributed Systems", "SRE"],
+            "coding_topics": ["Parsing"],
+        },
+        fallback_mcq_provider=lambda *a, **k: ([], []),
+        fallback_coding_provider=lambda *a, **k: [],
+        carryover_state={
+            "accepted_mcqs_by_slot": accepted_mcqs,
+            "accepted_gate_records_by_slot": accepted_evidence,
+            "rejections": [{"slot": "q_18", "stage": "review", "issues": ["Difficulty mismatch"]}],
+            "raw_coding": [
+                {"id": "c_1", "title": "Code 1", "difficulty": "easy", "type": "coding"},
+                {"id": "c_2", "title": "Code 2", "difficulty": "medium", "type": "coding"},
+            ],
+        },
+    )
+
+    assert calls["count"] == 2
+    assert len(mcqs) == 18
+    assert audit["llm_mcq_count"] == 18
+    assert audit["bank_mcq_count"] == 0
+
+
 def test_generation_failure_is_retried_only_after_the_cooldown(monkeypatch):
     failed_at = datetime.now(timezone.utc)
     client = _RoundClient(

@@ -48,10 +48,10 @@ class Settings(BaseSettings):
     # pipeline, and each stage may only use the time that remains. Without
     # this, STT and the model chain can each exhaust their own retry budget and
     # hold a candidate request open for several minutes.
-    round3_answer_budget_seconds: float = 60.0
+    round3_answer_budget_seconds: float = 75.0
     round3_stt_timeout_seconds: float = 12.0
     round3_stt_max_attempts: int = 2
-    round3_llm_timeout_seconds: float = 10.0
+    round3_llm_timeout_seconds: float = 30.0
     round3_llm_max_models: int = 2
     round3_llm_max_retries: int = 1
     # After this many consecutive exhausted evaluations, stop paying the full
@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     # window; the rest are saved immediately for recruiter review.
     round3_evaluator_breaker_failures: int = 2
     round3_evaluator_breaker_cooldown_seconds: float = 60.0
-    round3_evaluator_probe_timeout_seconds: float = 8.0
+    round3_evaluator_probe_timeout_seconds: float = 15.0
 
     # Round 3 answer ingestion is decoupled from AI evaluation: the upload
     # request stores the clip and returns immediately while a background worker
@@ -74,10 +74,11 @@ class Settings(BaseSettings):
     round3_practice_check_timeout_seconds: float = 8.0
 
     # Round 2 Technical Quiz generation deadlines and outage circuit breaker.
-    round2_llm_timeout_seconds: float = 30.0
-    round2_max_retry_passes: int = 2
-    round2_max_mcq_rewrites: int = 4
-    round2_generation_budget_seconds: float = 210.0
+    round2_llm_timeout_seconds: float = 90.0
+    round2_mcq_generation_timeout_seconds: float = 180.0
+    round2_max_retry_passes: int = 3
+    round2_max_mcq_rewrites: int = 5
+    round2_generation_budget_seconds: float = 420.0
     round2_breaker_failures: int = 3
     round2_breaker_cooldown_seconds: float = 300.0
 

@@ -218,7 +218,7 @@ class ScoringService:
                         min_experience=role_requirements.get("min_experience"),
                         education_required=role_requirements.get("education_required"),
                     ),
-                    timeout=50.0,
+                    timeout=80.0,
                 )
             except asyncio.TimeoutError:
                 logger.warning("Gemini timed out for %s", filename)
