@@ -113,3 +113,61 @@ def test_otp_email_uses_minimal_shell_hides_code_from_subject_and_falls_back_to_
     assert "ONE-TIME PASSCODE" not in captured["html"].upper()
     assert "#faf8f4" in captured["html"]
     assert logged[0]["status"] == "SENT_SMTP"
+
+
+def test_recruiter_progress_email_skips_when_unconfigured(monkeypatch):
+    sent = _capture_dispatch(monkeypatch)
+    monkeypatch.setattr(
+        email_service,
+        "get_settings",
+        lambda: type("S", (), {"recruiter_notification_emails": [], "frontend_url": "https://app.example.com"})(),
+    )
+    count = email_service.send_recruiter_progress_email(
+        round_number=1,
+        application_id="app-1",
+        candidate_name="Alex",
+        role_title="Backend Engineer",
+        score=83.7,
+        status_label="Strong Match",
+    )
+    assert count == 0
+    assert sent == []
+
+
+def test_recruiter_progress_email_escapes_html_and_links_recruiter_page(monkeypatch):
+    sent = _capture_dispatch(monkeypatch)
+    monkeypatch.setattr(
+        email_service,
+        "get_settings",
+        lambda: type(
+            "S",
+            (),
+            {
+                "recruiter_notification_emails": ["narendrahbk10@gmail.com"],
+                "frontend_url": "https://hirelens.vercel.app/",
+            },
+        )(),
+    )
+    count = email_service.send_recruiter_progress_email(
+        round_number=2,
+        application_id="app-99",
+        candidate_name="<script>alert(1)</script> Alex",
+        role_title="Full Stack & Cloud",
+        candidate_email="alex@example.com",
+        score=84.5,
+        status_label="Passed",
+        summary_items=[("Pass threshold", "65%")],
+        note="Flagged for <b>manual</b> check.",
+    )
+    assert count == 1
+    assert len(sent) == 1
+    msg = sent[0]
+    assert msg["to_email"] == "narendrahbk10@gmail.com"
+    assert "Round 2 completed" in msg["subject"]
+    assert "84.5" in msg["subject"]
+    assert "https://hirelens.vercel.app/recruiter/applications/app-99" in msg["html_body"]
+    assert "https://hirelens.vercel.app/recruiter/applications/app-99" in msg["text_body"]
+    assert "<script>" not in msg["html_body"]
+    assert "&lt;script&gt;" in msg["html_body"]
+    assert "<b>manual</b>" not in msg["html_body"]
+    assert "&lt;b&gt;manual&lt;/b&gt;" in msg["html_body"]

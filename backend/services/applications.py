@@ -1647,6 +1647,22 @@ async def run_analysis(
     scores["current_stage"] = current["current_stage"]
     scores["current_round_number"] = current["current_round_number"]
 
+    try:
+        from backend.services.email_service import send_recruiter_progress_email
+        cand_prof = _fetch_profile(current.get("candidate_id") or actor_id) if isinstance(current, dict) else {}
+        send_recruiter_progress_email(
+            round_number=1,
+            application_id=application_id,
+            candidate_name=candidate_name or (cand_prof.get("full_name") if isinstance(cand_prof, dict) else "") or "Candidate",
+            role_title=(role or {}).get("title") or "Open Role",
+            candidate_email=(cand_prof.get("email") if isinstance(cand_prof, dict) else "") or "",
+            score=float(scores["ats_score"]) if scores.get("ats_score") is not None else None,
+            status_label=str(scores.get("ats_band") or "Under Review"),
+            summary_items=[("Stage", "ATS Screening · Awaiting shortlist")],
+        )
+    except Exception as notify_err:
+        logger.warning("Could not send Round 1 recruiter notification for %s: %s", application_id, notify_err)
+
     logger.info(
         "Analysis %s completed: ats=%s band=%s ai_evidence=%s ai_model=%s "
         "duration_ms=%s",
