@@ -4665,6 +4665,28 @@ def submit_quiz_for_application(
 
     invalidate_application_list_cache()
 
+    try:
+        from backend.services.email_service import send_recruiter_progress_email
+        from backend.services.applications import _fetch_profile
+        cand_prof = _fetch_profile(application.get("candidate_id")) or {}
+        r2_status = "Passed" if passed else ("Needs Review" if review_needed else "Failed")
+        r2_note = ""
+        if review_needed:
+            r2_note = "Flagged for recruiter review before advancing."
+        send_recruiter_progress_email(
+            round_number=2,
+            application_id=application_id,
+            candidate_name=cand_prof.get("full_name") or "Candidate",
+            role_title=(role or {}).get("title") or "Technical Role",
+            candidate_email=cand_prof.get("email") or "",
+            score=float(final_score) if final_score is not None else None,
+            status_label=r2_status,
+            summary_items=[("Pass threshold", f"{PASS_THRESHOLD_SCORE:g}%")],
+            note=r2_note,
+        )
+    except Exception as notify_err:
+        logger.warning("Could not send Round 2 recruiter notification for %s: %s", application_id, notify_err)
+
     if passed:
         message = (
             f"Congratulations! You scored {final_score:g}% (Threshold: {PASS_THRESHOLD_SCORE:g}%). "
