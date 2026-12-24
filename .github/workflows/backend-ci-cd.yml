@@ -15,7 +15,7 @@ on:
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: resume-screener-backend
-  IMAGE_TAG: demo
+  IMAGE_TAG: latest
   ASG_NAME: hirelens-asg
 
 jobs:
