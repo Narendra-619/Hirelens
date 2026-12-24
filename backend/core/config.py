@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # fallback. EMAIL is the verified sender address shown to candidates.
     email: str = ""
     email_api: str = ""
+    # Comma-separated inbox(es) notified when a candidate completes Round 1/2/3.
+    # Leave empty to disable recruiter progress alerts.
+    recruiter_notification_email: str = ""
     smtp_from_email: str = "noreply@hirelens.com"
     smtp_host: str = ""
     smtp_port: int = 587
@@ -158,6 +161,14 @@ class Settings(BaseSettings):
     @property
     def allowed_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
+
+    @property
+    def recruiter_notification_emails(self) -> list[str]:
+        return [
+            addr.strip()
+            for addr in (self.recruiter_notification_email or "").split(",")
+            if addr.strip()
+        ]
 
     @property
     def is_development(self) -> bool:

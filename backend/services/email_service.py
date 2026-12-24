@@ -609,4 +609,128 @@ HireLens
     return True
 
 
+def send_recruiter_progress_email(
+    *,
+    round_number: int,
+    application_id: str,
+    candidate_name: str,
+    role_title: str,
+    candidate_email: str = "",
+    score: float | None = None,
+    status_label: str = "",
+    summary_items: list[tuple[str, str]] | None = None,
+    note: str = "",
+    recipient_emails: list[str] | None = None,
+) -> int:
+    """Sends a concise progress notification to configured recruiter inbox(es).
+
+    Never attaches resumes, audio, or transcripts — only summary metrics and a
+    direct link to the authenticated recruiter application page. Returns the
+    number of recipients dispatched to (0 when RECRUITER_NOTIFICATION_EMAIL is
+    unset).
+    """
+    settings = get_settings()
+    recipients = (
+        [r.strip() for r in recipient_emails if r and r.strip()]
+        if recipient_emails is not None
+        else settings.recruiter_notification_emails
+    )
+    if not recipients:
+        return 0
+
+    frontend_base = (settings.frontend_url or "").rstrip("/")
+    review_link = f"{frontend_base}/recruiter/applications/{application_id}"
+    safe_name = candidate_name or "Candidate"
+    safe_role = role_title or "Open Role"
+
+    round_meta = {
+        1: ("Round 1 · ATS Scored", "New application", "Review application"),
+        2: ("Round 2 · Technical Assessment", "Round 2 completed", "View Round 2 report"),
+        3: ("Round 3 · Voice HR Interview", "Round 3 evaluated", "Open HR report"),
+    }
+    heading, subject_prefix, cta_label = round_meta.get(
+        round_number,
+        (f"Round {round_number} update", f"Round {round_number} update", "Open application"),
+    )
+
+    score_str = f"{score:.1f}" if isinstance(score, (int, float)) else "Pending"
+    subject = f"{subject_prefix} — {safe_role} ({safe_name})"
+    if isinstance(score, (int, float)):
+        subject = f"{subject_prefix} — {safe_role} ({score_str})"
+
+    rows: list[tuple[str, str]] = [
+        ("Candidate", safe_name),
+        ("Role", safe_role),
+    ]
+    if candidate_email:
+        rows.append(("Email", candidate_email))
+    rows.append(("Score", score_str if score_str == "Pending" else f"{score_str}%"))
+    if status_label:
+        rows.append(("Status", status_label))
+    if summary_items:
+        for k, v in summary_items:
+            if k and v:
+                rows.append((str(k), str(v)))
+
+    text_lines = [
+        f"{heading}",
+        "",
+        *[f"- {k}: {v}" for k, v in rows],
+    ]
+    if note:
+        text_lines.extend(["", note])
+    text_lines.extend(["", f"{cta_label}: {review_link}"])
+    text_body = "\n".join(text_lines) + "\n"
+
+    rows_html = "".join(
+        f'<tr><td style="padding: 5px 12px 5px 0; color: #78736b; font-size: 13px; vertical-align: top; white-space: nowrap;">{_esc(k)}</td>'
+        f'<td style="padding: 5px 0; color: #1a1817; font-size: 14px; font-weight: 500;">{_esc(v)}</td></tr>'
+        for k, v in rows
+    )
+    note_html = (
+        f'<p style="margin: 14px 0 0; padding: 10px 12px; background-color: #faf8f4; '
+        f'border: 1px solid #e5e0d8; border-radius: 6px; font-size: 13px; color: #44403c;">'
+        f'{_esc(note)}</p>'
+        if note
+        else ""
+    )
+
+    html_body = _simple_email_html(
+        title=heading,
+        body_html=f"""
+      <h2 style="margin: 0 0 14px; font-size: 19px; color: #1a1817; font-weight: 600;">{_esc(heading)}</h2>
+      <table style="width: 100%; border-collapse: collapse; margin: 0 0 4px;">
+        {rows_html}
+      </table>
+      {note_html}
+      {_email_button(cta_label, review_link)}
+      <p style="margin: 0; font-size: 12px; color: #78736b;">
+        Sign in to your recruiter workspace to view the full report, resume, and integrity evidence.
+      </p>
+    """,
+        footer="Recruiter progress alert from HireLens.",
+    )
+
+    sent_count = 0
+    for recipient in recipients:
+        ok = _dispatch_email(
+            to_email=recipient,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            candidate_name=safe_name,
+            role_title=safe_role,
+            application_id=application_id,
+            action_event=f"recruiter_round_{round_number}_notification_sent",
+            metadata_extra={
+                "round_number": round_number,
+                "score": score,
+                "status_label": status_label,
+            },
+        )
+        if ok:
+            sent_count += 1
+    return sent_count
+
+
 

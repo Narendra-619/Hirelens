@@ -6273,6 +6273,7 @@ def _finalize_round3_attempt(
         consent_version or existing_details.get("consent_version") or "1.0"
     )
     completed_at = existing_details.get("completed_at") or now_value
+    previous_eval_status = str(existing_details.get("evaluation_status") or "").strip().lower()
 
     # Update hr_attempts record (no-op when the optional table is absent).
     update_data = {
@@ -6361,6 +6362,32 @@ def _finalize_round3_attempt(
         _keep_application_in_interview_stage(supabase, application_id, now_value)
 
     _invalidate_attempt_lookup_cache(attempt_id, application_id)
+
+    if previous_eval_status != "completed":
+        try:
+            from backend.services.applications import _fetch_profile, fetch_application
+            from backend.services.email_service import send_recruiter_progress_email
+            app_row = fetch_application(application_id) or {}
+            cand_prof = _fetch_profile(app_row.get("candidate_id")) or {}
+            role_obj = app_row.get("job_roles") if isinstance(app_row.get("job_roles"), dict) else {}
+            note_parts = []
+            if left_early:
+                note_parts.append("Candidate left the interview early (unanswered questions scored 0).")
+            if unscored_required:
+                note_parts.append(f"{unscored_required} answer(s) need manual HR review or scoring.")
+            send_recruiter_progress_email(
+                round_number=3,
+                application_id=application_id,
+                candidate_name=cand_prof.get("full_name") or "Candidate",
+                role_title=role_obj.get("title") or "Role",
+                candidate_email=cand_prof.get("email") or "",
+                score=float(final_score) if final_score is not None else None,
+                status_label=f"AI Rec: {ai_rec}",
+                summary_items=[("Integrity", f"{severity} (Risk {risk_score}/100)")],
+                note=" ".join(note_parts),
+            )
+        except Exception as notify_err:
+            logger.warning("Could not send Round 3 recruiter notification for %s: %s", application_id, notify_err)
 
     return {
         "status": "completed",
