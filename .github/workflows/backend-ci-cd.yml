@@ -92,10 +92,20 @@ jobs:
             --output text)
 
           if [ "$EXISTING_ASG" = "$ASG_NAME" ]; then
-            echo "Refreshing $ASG_NAME to pull the new :$IMAGE_TAG image..."
-            aws autoscaling start-instance-refresh \
+            ACTIVE_REFRESH=$(aws autoscaling describe-instance-refreshes \
               --auto-scaling-group-name "$ASG_NAME" \
-              --region "$AWS_REGION"
+              --region "$AWS_REGION" \
+              --query "InstanceRefreshes[?Status=='Pending' || Status=='InProgress' || Status=='Cancelling'].InstanceRefreshId | [0]" \
+              --output text)
+
+            if [ -n "$ACTIVE_REFRESH" ] && [ "$ACTIVE_REFRESH" != "None" ]; then
+              echo "Instance refresh $ACTIVE_REFRESH is already active on $ASG_NAME — skipping duplicate refresh."
+            else
+              echo "Refreshing $ASG_NAME to pull the new :$IMAGE_TAG image..."
+              aws autoscaling start-instance-refresh \
+                --auto-scaling-group-name "$ASG_NAME" \
+                --region "$AWS_REGION"
+            fi
           else
             echo "ASG '$ASG_NAME' is not currently deployed — image pushed to ECR only."
           fi
