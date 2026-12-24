@@ -46,7 +46,7 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: dummy-test-key
         run: |
           python -c "import backend.main; print('Backend import OK')"
-          pytest -q backend/tests/test_scoring.py backend/tests/test_email_templates.py backend/tests/test_candidate_payload_safety.py
+          python -m pytest -q backend/tests/test_scoring.py backend/tests/test_email_templates.py backend/tests/test_candidate_payload_safety.py
 
   build-and-deploy:
     name: Build, Push to ECR & Refresh ASG
