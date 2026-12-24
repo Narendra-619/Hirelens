@@ -55,8 +55,8 @@ def _send_via_brevo_api(to_email: str, subject: str, html_body: str, text_body: 
     if not api_key or not sender_email:
         return False
     try:
-        import requests
-        resp = requests.post(
+        import httpx
+        resp = httpx.post(
             "https://api.brevo.com/v3/smtp/email",
             headers={
                 "api-key": api_key,

@@ -369,7 +369,7 @@ export default function CandidateApplication() {
         );
     }
 
-    if (error || !detail) {
+    if (error || !detail?.application) {
         return (
             <div className="page">
                 <Alert>{error || 'Application not found.'}</Alert>

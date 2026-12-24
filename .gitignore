@@ -76,3 +76,11 @@ backend/backend/storage/
 backend/tests/evals/results/
 resumes/
 seed_credentials.local.txt
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+AWS-INFRA/backend-ci-cd.yml

@@ -1,0 +1,101 @@
+name: Backend CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-ci-cd.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/**"
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: resume-screener-backend
+  IMAGE_TAG: demo
+  ASG_NAME: hirelens-asg
+
+jobs:
+  test:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run basic import & unit checks
+        env:
+          APP_ENV: test
+          SUPABASE_URL: https://example.supabase.co
+          SUPABASE_SERVICE_ROLE_KEY: dummy-test-key
+        run: |
+          python -c "import backend.main; print('Backend import OK')"
+          pytest -q backend/tests/test_scoring.py backend/tests/test_email_templates.py backend/tests/test_candidate_payload_safety.py
+
+  build-and-deploy:
+    name: Build, Push to ECR & Refresh ASG
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Recommended: use AWS_ROLE_ARN (OIDC) secret; falls back to access keys if configured.
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push backend image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          docker build -f backend/Dockerfile -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" -t "$ECR_REGISTRY/$ECR_REPOSITORY:$SHORT_SHA" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$SHORT_SHA"
+
+      - name: Trigger ASG instance refresh (if ASG is deployed)
+        run: |
+          EXISTING_ASG=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$ASG_NAME" \
+            --region "$AWS_REGION" \
+            --query "AutoScalingGroups[0].AutoScalingGroupName" \
+            --output text)
+
+          if [ "$EXISTING_ASG" = "$ASG_NAME" ]; then
+            echo "Refreshing $ASG_NAME to pull the new :$IMAGE_TAG image..."
+            aws autoscaling start-instance-refresh \
+              --auto-scaling-group-name "$ASG_NAME" \
+              --region "$AWS_REGION"
+          else
+            echo "ASG '$ASG_NAME' is not currently deployed — image pushed to ECR only."
+          fi
