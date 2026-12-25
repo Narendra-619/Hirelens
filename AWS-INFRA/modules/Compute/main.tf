@@ -32,9 +32,32 @@ resource "aws_iam_role_policy_attachment" "ecr_read" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
 }
 
+data "aws_caller_identity" "current" {}
+
 resource "aws_iam_role_policy_attachment" "ssm_core" {
   role       = aws_iam_role.ec2_role.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_role_policy" "ssm_read_env" {
+  name = "${var.project_name}-ssm-read-env"
+  role = aws_iam_role.ec2_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/prod/env"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "kms:Decrypt"
+        Resource = "*"
+      }
+    ]
+  })
 }
 
 resource "aws_iam_instance_profile" "ec2_profile" {
@@ -70,13 +93,13 @@ resource "aws_launch_template" "app" {
     systemctl enable --now docker
 
     mkdir -p /opt/app
-    cat > /opt/app/.env <<'ENV'
-    APP_ENV=production
-    CODE_EXECUTION_ENABLED=true
-    SANDBOX_DOCKER_COMMAND=docker
-    SANDBOX_IMAGE=${var.sandbox_image_uri}
-    # Add your Supabase / Gemini / Deepgram / SMTP / JWT secrets here
-    ENV
+    aws ssm get-parameter \
+      --name "/${var.project_name}/prod/env" \
+      --with-decryption \
+      --region ${var.aws_region} \
+      --query "Parameter.Value" \
+      --output text > /opt/app/.env
+    sed -i 's/\r$//' /opt/app/.env
     chmod 600 /opt/app/.env
 
     REGISTRY=$(echo "${var.backend_image_uri}" | cut -d'/' -f1)
