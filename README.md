@@ -2,7 +2,7 @@
 
 **AI-assisted, human-in-the-loop hiring pipeline with deterministic ATS scoring, isolated multi-language coding sandboxes, and proctored spoken HR interviews.**
 
-[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel)](https://resume-screener-resume-screener-rea.vercel.app/)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel)](https://gethirelens.vercel.app/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React](https://img.shields.io/badge/Frontend-React_18_%2B_Vite-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Styling-Tailwind_CSS_3-38B2AC?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
@@ -14,7 +14,7 @@
 
 ## Live Demo & Screenshots
 
-- **Live Demo:** [https://resume-screener-resume-screener-rea.vercel.app/](https://resume-screener-resume-screener-rea.vercel.app/)
+- **Live Demo:** [https://gethirelens.vercel.app/](https://gethirelens.vercel.app/)
 - **Screenshots:** LinkedIn post link coming soon *(covers Candidate Dashboard, Recruiter Dashboard, VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, Grafana Cloud Dashboard, and GitHub Actions CI/CD)*.
 
 ---
