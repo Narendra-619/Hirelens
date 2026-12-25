@@ -71,6 +71,9 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
     const r2ScoreValue = round2?.score !== null && round2?.score !== undefined
         ? Math.round(Number(round2.score))
         : null;
+    const r2ReviewThreshold = round2?.details?.review_threshold !== null && round2?.details?.review_threshold !== undefined
+        ? Math.round(Number(round2.details.review_threshold))
+        : null;
     const r2PassMark = round2?.pass_mark !== null && round2?.pass_mark !== undefined
         ? Math.round(Number(round2.pass_mark))
         : (round2?.details?.pass_mark !== null && round2?.details?.pass_mark !== undefined
@@ -99,9 +102,11 @@ const StatusBanner = ({ application, analysis, recruiterReason, round2, onOpenQu
                 title: r2ScoreValue !== null
                     ? `Not selected — Round 2 (Technical Quiz) not passed (${r2ScoreValue}%)`
                     : 'Not selected — Round 2 (Technical Quiz) not passed',
-                body: r2ScoreValue !== null && r2PassMark !== null
-                    ? `You scored ${r2ScoreValue}% on Round 2 (Technical Quiz), which is below the ${r2PassMark}% passing threshold. Review your technical scorecard below to see which topics and coding problems need work.`
-                    : 'You did not meet the passing threshold in Round 2 (Technical Quiz). Review your technical scorecard below to see which topics and coding problems need work.',
+                body: r2ScoreValue !== null && r2ReviewThreshold !== null
+                    ? `You scored ${r2ScoreValue}% on Round 2 (Technical Quiz), which is below the ${r2ReviewThreshold}% minimum threshold for recruiter review${r2PassMark !== null ? ` (${r2PassMark}%+ with no flags auto-advances)` : ''}. Review your technical scorecard below to see which topics and coding problems need work.`
+                    : r2ScoreValue !== null && r2PassMark !== null
+                        ? `You scored ${r2ScoreValue}% on Round 2 (Technical Quiz), which is below the ${r2PassMark}% passing threshold. Review your technical scorecard below to see which topics and coding problems need work.`
+                        : 'You did not meet the minimum threshold in Round 2 (Technical Quiz). Review your technical scorecard below to see which topics and coding problems need work.',
             }
             : {
                 tone: 'error',
