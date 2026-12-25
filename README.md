@@ -282,4 +282,4 @@ npm run build
 - **Client-side proctoring:** Browser-based detection cannot be strictly tamper-proof against modified clients; server-side scoring only guarantees client scores/severities aren't trusted.
 
 ### Planned for v2
-- **Company-Standard Simulation Mode:** Allow companies to register curated hiring standards (resume cutoffs, technical difficulty mix, skill-test lists, and public GitHub repository signals) so candidates can run readiness simulations against a company's bar separately from live applications and 90-day cooldowns.
+- **Simulation Mode:** A candidate-facing practice flow (separate from live applications and 90-day cooldowns) where candidates select a **company tier** (e.g., **Startup**, **Service-Based**, or **Product-Based**) and go through all 3 rounds — with resume cutoffs, technical difficulty, skill tests, and optional GitHub repository signals scaled to that tier.
