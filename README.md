@@ -2,7 +2,7 @@
 
 **AI-assisted, human-in-the-loop hiring pipeline with deterministic ATS scoring, isolated multi-language coding sandboxes, and proctored spoken HR interviews.**
 
-[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel)](https://your-vercel-app.vercel.app) <!-- TODO: replace with your public demo URL -->
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel)](https://resume-screener-resume-screener-rea.vercel.app/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React](https://img.shields.io/badge/Frontend-React_18_%2B_Vite-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Styling-Tailwind_CSS_3-38B2AC?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
@@ -14,13 +14,9 @@
 
 ## Screenshots & Demo Video
 
-- **Demo video:** `TODO: add Loom / YouTube walkthrough URL`
-- **Screenshots:** `TODO: add image files under docs/screenshots/ and link them here`
-  - Candidate Dashboard & ATS Report Card
-  - Recruiter Dashboard (filters, integrity badges, time-period filter)
-  - Round 2 Coding Sandbox (Python, JavaScript, C, C++, Java)
-  - Round 3 Spoken HR Interview & Proctoring Review
-  - AWS VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, GitHub Actions CI/CD
+- **Live Demo:** [https://resume-screener-resume-screener-rea.vercel.app/](https://resume-screener-resume-screener-rea.vercel.app/)
+- **Screenshots & Walkthrough:** `TODO: add LinkedIn post URL` *(includes Candidate Dashboard, Recruiter Dashboard, VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, Grafana Cloud Dashboard, and GitHub Actions CI/CD)*
+- **Demo video:** `TODO: add Loom / YouTube walkthrough URL (optional)`
 
 ---
 
