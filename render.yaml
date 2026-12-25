@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: hirelens-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    region: singapore
+    healthCheckPath: /health/live
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PORT
+        value: "8000"
+      # Render does not expose /var/run/docker.sock for nested Docker sandbox runs.
+      - key: CODE_EXECUTION_ENABLED
+        value: "false"
+      - key: FRONTEND_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: EMAIL
+        sync: false
+      - key: EMAIL_API
+        sync: false
+      - key: RECRUITER_NOTIFICATION_EMAIL
+        sync: false
