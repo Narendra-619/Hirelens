@@ -288,6 +288,8 @@ export const updateAdminUser = (id, payload) =>
     request(`/admin/users/${id}`, { method: 'PATCH', body: payload });
 export const adminPurgeApplication = (id) =>
     request(`/admin/applications/${id}`, { method: 'DELETE' });
+export const adminPurgeApplicationsRange = (payload) =>
+    request('/admin/applications/purge-range', { method: 'POST', body: payload });
 
 // The audit panel and the snapshots modal request the same heavy report.
 // Short-lived caching + in-flight dedupe keeps tab switches instant.

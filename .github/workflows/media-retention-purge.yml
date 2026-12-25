@@ -1,0 +1,52 @@
+name: Media Retention Purge
+
+on:
+  schedule:
+    # Every Sunday at 03:00 UTC (08:30 IST)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Delete Round 2/3 snapshots and audio older than this many days"
+        required: false
+        default: "90"
+      apply:
+        description: "Actually delete expired media (set false for dry run)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  purge-expired-media:
+    name: Purge Expired Media
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run retention purge
+        env:
+          APP_ENV: production
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RETENTION_DAYS: ${{ github.event.inputs.days || '90' }}
+          APPLY_PURGE: ${{ github.event.inputs.apply || 'true' }}
+        run: |
+          if [ "$APPLY_PURGE" = "true" ]; then
+            python -m backend.scripts.purge_expired_media --days "$RETENTION_DAYS" --apply
+          else
+            python -m backend.scripts.purge_expired_media --days "$RETENTION_DAYS"
+          fi

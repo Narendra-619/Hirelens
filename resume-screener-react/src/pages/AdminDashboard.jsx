@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+    adminPurgeApplicationsRange,
     adminStats,
     adminUsers,
     createRecruiter,
@@ -34,6 +35,70 @@ export default function AdminDashboard() {
 
     // Modal state for toggle user confirmation
     const [userToToggle, setUserToToggle] = useState(null);
+
+    // Date-range application cleanup state
+    const formatInputDate = (dateObj) => dateObj.toISOString().slice(0, 10);
+    const defaultEnd = new Date();
+    const defaultStart = new Date(defaultEnd.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const [purgeRange, setPurgeRange] = useState({
+        start_date: formatInputDate(defaultStart),
+        end_date: formatInputDate(defaultEnd),
+    });
+    const [purgePreview, setPurgePreview] = useState(null);
+    const [purgeBusy, setPurgeBusy] = useState(false);
+    const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
+
+    const applyRangePreset = (preset) => {
+        const now = new Date();
+        let start;
+        let end = now;
+        if (preset === 'last30') {
+            start = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+        } else if (preset === 'last90') {
+            start = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+        } else {
+            // Older than 90 days
+            start = new Date('2020-01-01T00:00:00Z');
+            end = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+        }
+        setPurgeRange({ start_date: formatInputDate(start), end_date: formatInputDate(end) });
+        setPurgePreview(null);
+    };
+
+    const handlePreviewPurge = async () => {
+        setError('');
+        setSuccess('');
+        setPurgeBusy(true);
+        try {
+            const res = await adminPurgeApplicationsRange({ ...purgeRange, dry_run: true });
+            setPurgePreview(res);
+        } catch (err) {
+            setError(err.message);
+            toast.error(err.message, 'Preview Failed');
+        } finally {
+            setPurgeBusy(false);
+        }
+    };
+
+    const handleConfirmPurgeRange = async () => {
+        setError('');
+        setSuccess('');
+        setPurgeBusy(true);
+        try {
+            const res = await adminPurgeApplicationsRange({ ...purgeRange, dry_run: false });
+            const msg = `Deleted ${res.deleted_count} of ${res.matched_count} applications from ${res.start_date} to ${res.end_date}.`;
+            setSuccess(msg);
+            toast.success(msg, 'Cleanup Complete');
+            setConfirmPurgeOpen(false);
+            setPurgePreview(null);
+            await load(pagination.page);
+        } catch (err) {
+            setError(err.message);
+            toast.error(err.message, 'Cleanup Failed');
+        } finally {
+            setPurgeBusy(false);
+        }
+    };
 
     const load = async (requestedPage = 1) => {
         setLoading(true);
@@ -345,6 +410,81 @@ export default function AdminDashboard() {
                 </div>
             </div>
 
+            {/* Data Retention & Custom Date-Range Cleanup */}
+            <section className="mt-8 rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                        <h2 className="text-lg font-bold text-slate-900">Data retention &amp; cleanup</h2>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                            Preview and delete applications (plus attached media) submitted within a custom date range.
+                        </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                        <Button variant="outline" onClick={() => applyRangePreset('last30')} disabled={purgeBusy}>
+                            Last 30 days
+                        </Button>
+                        <Button variant="outline" onClick={() => applyRangePreset('last90')} disabled={purgeBusy}>
+                            Last 90 days
+                        </Button>
+                        <Button variant="outline" onClick={() => applyRangePreset('older90')} disabled={purgeBusy}>
+                            Older than 90 days
+                        </Button>
+                    </div>
+                </div>
+
+                <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3 sm:items-end">
+                    <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1" htmlFor="purge-start">
+                            From date
+                        </label>
+                        <input
+                            id="purge-start"
+                            type="date"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                            value={purgeRange.start_date}
+                            onChange={(e) => {
+                                setPurgeRange((prev) => ({ ...prev, start_date: e.target.value }));
+                                setPurgePreview(null);
+                            }}
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1" htmlFor="purge-end">
+                            To date
+                        </label>
+                        <input
+                            id="purge-end"
+                            type="date"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                            value={purgeRange.end_date}
+                            onChange={(e) => {
+                                setPurgeRange((prev) => ({ ...prev, end_date: e.target.value }));
+                                setPurgePreview(null);
+                            }}
+                        />
+                    </div>
+                    <div className="flex gap-2">
+                        <Button variant="outline" onClick={handlePreviewPurge} disabled={purgeBusy}>
+                            {purgeBusy ? 'Checking…' : 'Preview count'}
+                        </Button>
+                        <Button
+                            variant="danger"
+                            onClick={() => setConfirmPurgeOpen(true)}
+                            disabled={purgeBusy || !purgePreview || purgePreview.matched_count === 0}
+                        >
+                            Delete records
+                        </Button>
+                    </div>
+                </div>
+
+                {purgePreview ? (
+                    <p className="mt-3 text-xs text-slate-600">
+                        Found <strong>{purgePreview.matched_count}</strong> application(s) between{' '}
+                        <strong>{purgePreview.start_date}</strong> and <strong>{purgePreview.end_date}</strong>.
+                    </p>
+                ) : null}
+            </section>
+
             {/* Animated Confirm Modal replacing window.confirm */}
             <ConfirmModal
                 isOpen={!!userToToggle}
@@ -355,6 +495,17 @@ export default function AdminDashboard() {
                 confirmText={userToToggle?.is_active ? 'Disable User' : 'Enable User'}
                 tone={userToToggle?.is_active ? 'danger' : 'primary'}
                 busy={busy}
+            />
+
+            <ConfirmModal
+                isOpen={confirmPurgeOpen}
+                onClose={() => setConfirmPurgeOpen(false)}
+                onConfirm={handleConfirmPurgeRange}
+                title="Delete Applications in Range?"
+                message={`This permanently deletes ${purgePreview?.matched_count ?? 0} application(s) created between ${purgeRange.start_date} and ${purgeRange.end_date}, along with their rounds and associated media.`}
+                confirmText="Delete Permanently"
+                tone="danger"
+                busy={purgeBusy}
             />
         </div>
     );
