@@ -280,3 +280,6 @@ npm run build
 - **Recruiter time-period filter:** Currently filters the loaded page client-side; move `from`/`to` date filtering server-side for large datasets.
 - **Observability:** CloudWatch is built for AWS; Prometheus `GET /metrics` (bearer-protected via `METRICS_TOKEN`) + Grafana Cloud dashboard monitors the Vercel/Render deployment.
 - **Client-side proctoring:** Browser-based detection cannot be strictly tamper-proof against modified clients; server-side scoring only guarantees client scores/severities aren't trusted.
+
+### Planned for v2
+- **Company-Standard Simulation Mode:** Allow companies to register curated hiring standards (resume cutoffs, technical difficulty mix, skill-test lists, and public GitHub repository signals) so candidates can run readiness simulations against a company's bar separately from live applications and 90-day cooldowns.
