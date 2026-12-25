@@ -198,6 +198,30 @@ app.include_router(recruiter.router)
 app.include_router(admin.router)
 app.include_router(round3.router)
 
+# Prometheus /metrics endpoint for Grafana Cloud (optional bearer token via METRICS_TOKEN).
+try:
+    from prometheus_fastapi_instrumentator import Instrumentator
+
+    _instrumentator = Instrumentator(
+        should_group_status_codes=False,
+        excluded_handlers=["/metrics", "/health/live"],
+    )
+    _instrumentator.instrument(app)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics(request: Request):
+        token = (get_settings().metrics_token or "").strip()
+        if token:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header != f"Bearer {token}":
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        from fastapi.responses import Response
+
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+except ImportError:
+    logger.info("prometheus-fastapi-instrumentator not installed; /metrics disabled.")
+
 
 @app.get("/", tags=["root"])
 async def root() -> dict:

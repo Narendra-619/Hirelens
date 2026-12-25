@@ -22,6 +22,9 @@ services:
         sync: false
       - key: VERCEL_PROJECT_ID
         sync: false
+      # Optional: bearer token protecting GET /metrics for Grafana Cloud scraping
+      - key: METRICS_TOKEN
+        sync: false
       # Optional: snapshot ID (from sandbox/create_vercel_snapshot.py) with gcc, g++, and JDK
       - key: VERCEL_SANDBOX_SNAPSHOT_ID
         sync: false

@@ -139,6 +139,9 @@ class Settings(BaseSettings):
     sandbox_output_kb: int = 64
     sandbox_max_concurrency: int = 4
 
+    # Optional bearer token guarding GET /metrics for Prometheus / Grafana Cloud.
+    metrics_token: str = ""
+
     # Vercel Sandbox credentials (used when CODE_EXECUTION_MODE=vercel).
     vercel_token: str = ""
     vercel_team_id: str = ""
