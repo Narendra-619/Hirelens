@@ -1,166 +1,219 @@
-# AI-Assisted Resume Screening & Analytics
+# HireLens
 
-A full-stack resume screening demo with a FastAPI backend, Supabase auth/database/storage, and a React (Vite) frontend. The deterministic ATS score is authoritative; Gemini extracts supporting evidence only.
+**AI-assisted, human-in-the-loop hiring pipeline with deterministic ATS scoring, isolated multi-language coding sandboxes, and proctored spoken HR interviews.**
 
-## What It Does
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Vercel-000000?logo=vercel)](https://your-vercel-app.vercel.app) <!-- TODO: replace with your public demo URL -->
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React](https://img.shields.io/badge/Frontend-React_18_%2B_Vite-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Tailwind CSS](https://img.shields.io/badge/Styling-Tailwind_CSS_3-38B2AC?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+[![Supabase](https://img.shields.io/badge/Data-Supabase-3ECF8E?logo=supabase&logoColor=white)](https://supabase.com/)
+[![Terraform](https://img.shields.io/badge/IaC-Terraform-7B42BC?logo=terraform&logoColor=white)](https://www.terraform.io/)
+[![AWS](https://img.shields.io/badge/Cloud-AWS-232F3E?logo=amazonaws&logoColor=white)](https://aws.amazon.com/)
 
-- Candidates upload a PDF, DOCX, or TXT resume, choose a role, and receive a scored screening report.
-- Recruiters review applications, see evidence and gaps, add notes, and make the final hiring decision.
-- The ATS never auto-rejects. New applications start as `Submitted`; `Shortlisted`, `On Hold`, and `Rejected` are recruiter actions.
-- ATS bands are advisory:
-  - `Strong Match`: 80 and above
-  - `Shortlist Recommended`: 70 to below 80
-  - `Needs Review`: 50 to below 70
-  - `Low Match`: below 50
-- Round 2 uses a separate pass mark of 80, with a score below 50 placed under recruiter review.
+---
 
-## Scoring Model (round1-rules-v4)
+## Screenshots & Demo Video
 
-Overall weights:
+- **Demo video:** `TODO: add Loom / YouTube walkthrough URL`
+- **Screenshots:** `TODO: add image files under docs/screenshots/ and link them here`
+  - Candidate Dashboard & ATS Report Card
+  - Recruiter Dashboard (filters, integrity badges, time-period filter)
+  - Round 2 Coding Sandbox (Python, JavaScript, C, C++, Java)
+  - Round 3 Spoken HR Interview & Proctoring Review
+  - AWS VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, GitHub Actions CI/CD
 
-| Component | Weight |
-| --- | ---: |
-| Skills | 40% |
-| Experience | 25% |
-| Education | 10% |
-| Projects | 15% |
-| ATS/format | 10% |
+---
 
-Component details:
+## Features
 
-- **Skills**: required coverage 50%, contextual relevance 30%, evidence proficiency 20%. Preferred skills can add up to 5 points.
-- **Experience**: years 40%, role relevance 30%, skills used 20%, stability 10%.
-- **Education**: degree 40%, field 30%, certifications 20%, additional qualifications 10%.
-- **Projects**: domain 35%, technical depth 25%, complexity 20%, impact 20%.
-- **ATS/format**: readability 30%, sections 25%, keyword coverage 30%, structure 15%.
+| Role | What they can do |
+| :--- | :--- |
+| **Candidates** | Email/OTP signup & login, apply with PDF/DOCX/TXT resume, view Round 1 ATS report card & gaps, take Round 2 timed MCQs + coding test, complete Round 3 spoken HR interview with mic check, withdraw or delete own application (subject to 90-day per-role cooldown), report issues. |
+| **Recruiters** | Filter candidate pool by role, status, stage, ATS band, proctoring severity, search, and time period (`All time`, `7d`, `30d`, `90d`, custom range); inspect evidence, scorecards, transcripts, and snapshots; promote/hold/reject/offer; record notes and handle complaints. |
+| **Admins** | Create and enable/disable recruiter accounts, view platform stats, permanently purge any single application, or bulk-purge applications by custom date range with dry-run preview (preserving anti-duplicate cooldowns only for applications `< 90` days old and pruning expired cooldowns globally). |
 
-Role requirements come from Supabase `job_roles` with fallbacks in `backend/config.py`. Weights and bands live in `backend/scoring_config.py`.
+---
 
-Gemini is used only to extract evidence/context (skills, experience, education, projects, ATS observations, confidence). It is explicitly prompted not to produce a score or hiring decision. `applications.ai_score` is stored as `NULL`.
+## The Three Rounds
 
-## Stack
+| Round | Flow & Scoring | What AI Does | What Humans / Rules Decide |
+| :--- | :--- | :--- | :--- |
+| **1. ATS Screening** | PDF/DOCX/TXT parsed, scored deterministically against role requirements (`round1-rules-v4`). Full weights in [docs/scoring.md](docs/scoring.md). | **Gemini** extracts structured evidence only (skills, experience, projects, gaps). Explicitly prompted **not** to assign a score or decision (`ai_score` stored as `NULL`). | **Never auto-rejects.** All applications start as `Submitted`; recruiters shortlist, hold, or reject. |
+| **2. Technical Assessment** | 18 MCQs + 2 coding problems executed in isolated sandboxes (Python, JS, C, C++, Java). Tier-normalized 70% MCQ / 30% coding. Anti-stub rule suppresses credit if only zero/empty test cases pass. | **Gemini** dynamically generates questions with a second-pass quality/difficulty review gate (falling back to the pre-audited static bank if needed). | **`>= 80%`** (clean) auto-advances to Round 3 · **`50%–<80%`** (or all coding passed / flagged) goes to recruiter review · **`< 50%`** (without all coding passed) is **auto-disqualified** (`Rejected` / `Closed`). |
+| **3. Spoken HR Interview** | Browser records spoken answers + runs client-side MediaPipe proctoring. Embedded background worker (`backend/worker.py` optional standalone) transcribes and scores. | **Deepgram (`nova-3`)** transcribes audio (no LLM STT fallback). **Gemini** evaluates dimensions; weighted overall score is computed in Python. | Completed interviews stay **`Under Review`** until a recruiter makes the final decision. Scores within ±3 of thresholds (55 / 65) or flagged for spoken prompt injection become `Hold`. Proctoring flags are advisory only. |
 
-- **Frontend**: React 18, Vite, React Router, Lucide icons, vanilla CSS.
-- **Backend**: Python 3.11+, FastAPI, Uvicorn, pypdf, python-docx, google-genai.
-- **Data**: Supabase Postgres, Supabase Auth, Supabase Storage.
-- **Email**: Brevo SMTP for verification and notification emails.
+Detailed weights and thresholds:
+- [docs/scoring.md](docs/scoring.md)
+- [docs/proctoring.md](docs/proctoring.md)
 
-## Project Layout
+---
 
-```text
-backend/
-  config.py              Role definitions, thresholds, fallbacks
-  scoring_config.py      Versioned weights and ATS bands
-  seed.py                Demo data seeder
-  sql/                   001..014 numbered migrations (002/003 optional; 009 excluded)
-  repairs/               Manual one-off data repair scripts (round3_phase2_data_repair.sql)
-  services/              Application and scoring orchestration
-  utils/                 Parser, deterministic analyzer, Gemini evidence extractor
-  tests/                 Scoring regression tests
-resume-screener-react/
-  src/pages/             Candidate and recruiter views
-  src/components/        Shared UI and analysis components
+## Architecture
+
+### (a) Live Demo Deployment — Vercel + Render + Vercel Sandbox + Supabase
+
+> **Observability:** The backend exposes Prometheus metrics at `GET /metrics` (guarded by `METRICS_TOKEN` bearer auth) via `prometheus-fastapi-instrumentator`, scraped by Grafana Cloud.
+
+```mermaid
+flowchart LR
+  User["Browser (Candidate / Recruiter / Admin)"]
+  Vercel["Vercel (React 18 + Vite SPA)"]
+  Render["Render Web Service (FastAPI Docker)"]
+  VSB["Vercel Sandbox (Firecracker microVM, deny_all net)"]
+  Supa["Supabase (Postgres + Auth + Storage)"]
+  AI["Gemini API + Deepgram STT"]
+  Brevo["Brevo HTTP API / SMTP"]
+  Grafana["Grafana Cloud (Prometheus /metrics)"]
+
+  User -->|HTTPS| Vercel
+  User -->|HTTPS REST| Render
+  User -->|Supabase Auth| Supa
+  Render -->|CODE_EXECUTION_MODE=vercel| VSB
+  Render -->|service_role| Supa
+  Render --> AI
+  Render --> Brevo
+  Render -->|GET /metrics bearer-auth| Grafana
 ```
 
-## Setup
+### (b) AWS Infrastructure — Terraform (`AWS-INFRA/`)
+
+> **Cost note:** The AWS stack was **deployed, verified end-to-end (including Docker-out-of-Docker sandbox execution across all 5 languages), screenshotted, and then torn down (`terraform destroy`)** to avoid ongoing NAT Gateway and ALB hourly charges.
+
+```mermaid
+flowchart TB
+  User["Browser"]
+  CF["CloudFront Distribution (HTTPS)"]
+  S3["Private S3 Bucket (React dist via OAC)"]
+  ALB["Application Load Balancer (Public Subnets)"]
+  NAT["NAT Gateway + EIP (Public Subnet)"]
+  EC2["Private EC2 / ASG (Docker: FastAPI + Sandbox)"]
+  ECR["Amazon ECR (backend + runner images)"]
+  SSM["SSM Parameter Store (/hirelens/prod/env SecureString)"]
+  CW["CloudWatch (Logs, Dashboard, 3 Alarms) + SNS"]
+  Ext["Supabase / Gemini / Deepgram / Brevo"]
+
+  User --> CF
+  CF -->|default /*| S3
+  CF -->|/api/* + strip-api-prefix fn| ALB
+  ALB -->|HTTP :8000| EC2
+  EC2 --> NAT
+  NAT --> ECR
+  NAT --> SSM
+  NAT --> Ext
+  EC2 -.->|metrics / logs| CW
+  ALB -.->|metrics| CW
+```
+
+Terraform modules in `AWS-INFRA/modules/`:
+- `VPC` — VPC, IGW, 2 public subnets, 2 private subnets, 1 NAT Gateway + EIP, route tables
+- `Security` — `alb_sg` (80/443 in) and `app_sg` (8000 only from `alb_sg`, no SSH port 22)
+- `ALB` — internet-facing ALB, target group on `:8000` (`/health/live`), HTTP listener
+- `Compute` — IAM role (`AmazonEC2ContainerRegistryReadOnly`, `AmazonSSMManagedInstanceCore`, scoped `ssm:GetParameter`), Launch Template pulling `/hirelens/prod/env` + both ECR images, ASG in private subnets
+- `S3` — private frontend bucket (`force_destroy = true`, public access blocked)
+- `CloudFront` — OAC to S3, ALB origin, `strip-api-prefix` CloudFront Function on `/api/*`, SPA 403/404 fallback
+- `CloudWatch` — log group (7-day retention), SNS email alerts, 3 alarms (ALB 5xx, unhealthy hosts, ASG CPU), overview dashboard
+
+---
+
+## Security
+
+- **Isolated code execution (fail-closed):** No host execution fallback.
+  - Docker mode (`CODE_EXECUTION_MODE=sandbox`): `--network none`, `--read-only`, `--tmpfs /tmp:rw,nosuid,nodev,exec,size=64m`, `--user 65534:65534`, `--cap-drop ALL`, `--security-opt no-new-privileges`, memory/CPU/PID/file-size/nofile limits.
+  - Vercel mode (`CODE_EXECUTION_MODE=vercel`): isolated Firecracker microVM with `NetworkPolicy.deny_all()`.
+- **Database & storage lockdown:** Migration `011_rls_client_lockdown.sql` revokes direct client table privileges and applies restrictive RLS policies; `010_round3_storage_policies.sql` locks media buckets to `service_role`.
+- **Access control:** Role guards (`require_admin`, recruiter, candidate ownership checks) enforced in FastAPI dependencies using Supabase JWT verification.
+- **Abuse & rate limits:** In-memory sliding-window rate limits returning `429` on application submissions and code execution (`backend/routers/applications.py`). Security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`) and upload size enforcement (`413`) via middleware in `backend/main.py`.
+- **Cooldown & anti-gaming:** 90-day per-role re-apply cooldown (`application_cooldowns`), anti-stub coding credit suppression, atomic Round 2/3/OTP RPCs, and prompt-injection checks on Round 3 transcripts.
+- **Privacy & retention:** No continuous video recording; event-triggered snapshots only. Automated weekly cleanup via [`.github/workflows/media-retention-purge.yml`](.github/workflows/media-retention-purge.yml) (`purge_expired_media.py --days 90 --apply`).
+- **No SSH exposed on AWS:** Private EC2 instances have no public IP and are managed via IAM + SSM Session Manager.
+
+---
+
+## Local Setup
 
 ### Backend
 
 ```bash
 pip install -r backend/requirements.txt
-python -m uvicorn backend.main:app --reload --port 8000
+cp .env.example .env   # fill in your values; never commit .env
+python -m uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
-
-Create `.env` from `.env.example` (or add the required values) with Supabase and Gemini/Brevo credentials. Do not commit `.env`.
-
-Production deployments must also set `FRONTEND_URL` (the public web app URL; every notification email links to it), `ALLOWED_ORIGINS`, and either `EMAIL_API` (Brevo) or the `SMTP_*` fallback. Without an email provider, messages are only written to `backend/logs/email_notifications.txt`. The API logs a warning at startup for a localhost `FRONTEND_URL`, localhost origins, missing email credentials, in-memory OTP storage, or a missing `DEEPGRAM_API_KEY`.
 
 Health checks:
-
-```text
-GET /health/live
-GET /health/ready
-```
-
-`/health/ready` returns 503 unless the database, Supabase auth, storage, and the `schema_readiness_probe()` RPC all report healthy. The probe requires migrations `001` and `004`–`014` (including the RLS lockdown, atomic RPCs and readiness probe itself); `002_scoring.sql` and `003_optimizations.sql` are optional and reported separately without blocking readiness.
-
-### Database
-
-Apply the migrations in `backend/sql/` in filename order in the Supabase SQL Editor:
-
-| File | Needed for |
-| --- | --- |
-| `001_schema.sql` | Base schema (required) |
-| `002_scoring.sql` | Optional scoring enrichment |
-| `003_optimizations.sql` | Optional indexes and list-view performance helpers |
-| `004_round3_proctoring.sql` | Round 3 attempt/answer/proctoring tables and buckets |
-| `005_security_and_constraints.sql` | RLS policies, round-status constraint, and the unique index that blocks duplicate applications |
-| `006_round3_question_bank.sql` | Seeded Round 3 question bank |
-| `007_signup_otps.sql` | Durable signup codes shared by all workers |
-| `008_round3_attempt_uniqueness.sql` | Partial unique index for one active Round 3 attempt per application (required) |
-| `009_round3_phase2_hardening.sql` | Historical migration, excluded from automated runs. Its schema pieces are recreated idempotently by `012`; its one-off UUID data repair is kept only in `backend/repairs/round3_phase2_data_repair.sql` for manual, reviewed execution |
-| `010_round3_storage_policies.sql` | Restrictive storage policies for media buckets (required) |
-| `011_rls_client_lockdown.sql` | Revokes client table privileges and denies direct `anon`/`authenticated` access via restrictive RLS policies (required) |
-| `012_round3_atomic_state.sql` | Ensures `hr_answers` uniqueness and `round3_merge_answer`, and adds the atomic `round3_apply_state` RPC (required) |
-| `013_atomic_round2_and_delete.sql` | Atomic `round2_submit_atomic` and `delete_application_atomic` RPCs (required) |
-| `014_schema_readiness.sql` | `schema_readiness_probe()` used by `/health/ready` (required) |
-
-Each subsystem degrades gracefully when its tables are absent — Round 3 falls back to `application_rounds.details` and the built-in question bank, and signup codes fall back to per-process memory — but the fallbacks do not survive a restart, so apply the migrations for production.
-
-If `SUPABASE_DB_URL` is configured, the migrations can be applied directly. On an existing database pass only the files that are still missing:
-
-```bash
-python -m backend.apply_schema
-python -m backend.apply_schema 004_round3_proctoring.sql 005_security_and_constraints.sql \
-    006_round3_question_bank.sql 007_signup_otps.sql 008_round3_attempt_uniqueness.sql \
-    010_round3_storage_policies.sql 011_rls_client_lockdown.sql 012_round3_atomic_state.sql \
-    013_atomic_round2_and_delete.sql 014_schema_readiness.sql
-```
-
-`backend.apply_schema` always skips `009_round3_phase2_hardening.sql` automatically and rejects it if passed explicitly. Its data repair is manual only: review identifiers in `backend/repairs/round3_phase2_data_repair.sql` and run it in the SQL Editor only for the affected deployment. All migrations should be applied before traffic is served; `/health/ready` will fail closed until `014_schema_readiness.sql` and the required schema checks pass.
+- `GET /health/live` — liveness (`{"status":"ok"}`)
+- `GET /health/ready` — returns `200` only if database, auth, storage bucket, and `schema_readiness_probe()` RPC all pass (otherwise `503`).
 
 ### Frontend
 
 ```bash
 cd resume-screener-react
 npm install
-npm run dev
+npm run dev            # runs on http://localhost:3000 with /api proxy
 ```
 
-The Vite dev server runs on `http://localhost:3000` and proxies API requests to the backend.
-
-### Resume Storage
-
-Resume objects use readable filenames inside the application folder:
-
-```text
-{candidate_id}/{application_id}/Aarav_Mehta_2026-11-04_06-42-12Z.pdf
-```
-
-The name is the sanitized candidate name plus the UTC upload timestamp. The original upload name is still stored in `resumes.original_filename`. To rename resumes uploaded before this convention:
+### Optional: Local Docker Sandbox
 
 ```bash
-python -m backend.rename_resumes
-python -m backend.rename_resumes --apply
+docker build -f sandbox/Dockerfile -t hirelens-runner:latest .
+# Set in .env:
+# CODE_EXECUTION_MODE=sandbox
+# SANDBOX_IMAGE=hirelens-runner:latest
 ```
 
-The first command is a dry run; `--apply` moves the objects and updates `resumes.storage_path`.
+---
 
-### Application Deletion
+## Environment Variables (Names Only)
 
-Candidates can withdraw an application without deleting it, or permanently delete their own application. Permanently deleting removes the stored resume and cascades the application's analysis, rounds, events, and recruiter notes.
+### Backend (`.env`)
 
-Admins can permanently purge any application from the recruiter application detail page. Recruiters cannot purge applications.
+| Group | Variables |
+| :--- | :--- |
+| **Supabase** | `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_URL` *(optional, for `apply_schema.py`)* |
+| **App & CORS** | `APP_ENV`, `FRONTEND_URL`, `ALLOWED_ORIGINS`, `MAX_UPLOAD_MB`, `REAPPLY_COOLDOWN_DAYS`, `OTP_STORE_BACKEND` |
+| **Storage** | `STORAGE_PROVIDER`, `RESUME_BUCKET`, `HR_SNAPSHOTS_BUCKET`, `HR_AUDIO_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` *(optional S3)* |
+| **AI & STT** | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_MODELS`, `GEMINI_REVIEW_MODELS`, `DEEPGRAM_API_KEY`, `STT_MODEL`, `STT_LANGUAGE`, `STT_TIMEOUT_SECONDS`, `STT_MAX_ATTEMPTS`, `STT_MIN_CONFIDENCE`, `STT_LOW_WORD_CONFIDENCE`, `STT_MAX_UNCLEAR_RATIO` |
+| **Code Execution** | `CODE_EXECUTION_MODE` (`disabled` \| `sandbox` \| `vercel`), `CODE_EXECUTION_TIMEOUT_SECONDS`, `SANDBOX_DOCKER_COMMAND`, `SANDBOX_IMAGE`, `SANDBOX_CONTAINER_TIMEOUT_SECONDS`, `SANDBOX_MEMORY_MB`, `SANDBOX_CPUS`, `SANDBOX_PIDS_LIMIT`, `SANDBOX_OUTPUT_KB`, `SANDBOX_MAX_CONCURRENCY` |
+| **Vercel Sandbox** | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID`, `VERCEL_SANDBOX_SNAPSHOT_ID`, `VERCEL_SANDBOX_IMAGE` |
+| **Email** | `EMAIL`, `EMAIL_API` *(Brevo HTTP API, tried first)*, `RECRUITER_NOTIFICATION_EMAIL`, `SMTP_FROM_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` *(fallback)* |
+| **Worker** | `ROUND3_EMBEDDED_WORKER` *(default `true`; run `python -m backend.worker` separately if `false`)* |
 
-### Demo Data
+### Frontend (`resume-screener-react/.env.local`)
 
-```bash
-python -m backend.seed
-```
+`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_API_URL`
 
-The seeder recreates demo applications for the seeded candidates. It does not delete other users' accounts, but it is intentionally destructive for demo applications. Credentials are written to the gitignored `seed_credentials.local.txt`.
+---
 
-## Tests
+## Database Migrations (`backend/sql/`)
+
+Apply in order in the Supabase SQL Editor (or run `python -m backend.apply_schema` with `SUPABASE_DB_URL` set):
+
+| File | Purpose |
+| :--- | :--- |
+| `001_schema.sql` | Base schema (required) |
+| `002_scoring.sql` | Optional scoring enrichment |
+| `003_optimizations.sql` | Optional indexes and list-view helpers |
+| `004_round3_proctoring.sql` | Round 3 attempts, answers, proctoring tables, and buckets |
+| `005_security_and_constraints.sql` | RLS policies, round-status constraint, duplicate-app unique index |
+| `006_round3_question_bank.sql` | Seeded Round 3 question bank |
+| `007_signup_otps.sql` | Durable signup OTP storage shared across workers |
+| `008_round3_attempt_uniqueness.sql` | One active Round 3 attempt per application |
+| `009_round3_phase2_hardening.sql` | **Historical — excluded automatically by `apply_schema.py`** (schema recreated by `012`; one-off repair lives in `backend/repairs/`) |
+| `010_round3_storage_policies.sql` | `service_role`-only storage policies for media buckets |
+| `011_rls_client_lockdown.sql` | Revokes client table privileges and restricts direct `anon`/`authenticated` access |
+| `012_round3_atomic_state.sql` | `hr_answers` uniqueness, `round3_merge_answer`, atomic `round3_apply_state` RPC |
+| `013_atomic_round2_and_delete.sql` | Atomic `round2_submit_atomic` and `delete_application_atomic` RPCs |
+| `014_schema_readiness.sql` | `schema_readiness_probe()` RPC used by `/health/ready` |
+| `015_atomic_otp_attempts.sql` | Atomic OTP attempt tracking |
+| `016_atomic_round2_guards.sql` | Atomic Round 2 state guards |
+| `017_round3_pending_queue_rpc.sql` | Round 3 pending evaluation queue RPC |
+| `018_fix_round3_pending_queue_rpc.sql` | Fix for Round 3 pending evaluation queue RPC |
+| `019_application_role_cooldown.sql` | `application_cooldowns` table for 90-day per-role re-apply cooldown |
+
+> **Note:** `014_schema_readiness.sql` currently probes `001` and `004`–`013` (plus `002`/`003` as optional). It does **not** yet verify migrations `015`–`019`.
+
+---
+
+## Tests & Checks
 
 ```bash
 python -m compileall -q backend
@@ -170,65 +223,71 @@ npm run lint
 npm run build
 ```
 
-## Notes
+*(Running `test_sandbox_isolation.py` requires a live local Docker daemon.)*
 
-- The ATS band is not the workflow status. A `Needs Review` application can still be recruiter-shortlisted.
-- The AI evidence step is optional; if Gemini is unavailable or rate-limited, the deterministic report is still produced with `ai_succeeded = false`.
-- Employment gaps and protected traits are explicitly excluded from scoring.
+---
 
+## Deployment
 
-## Proctoring (In-Browser Pipeline)
+### Target A: Vercel + Render + Vercel Sandbox
 
-Round 3 incorporates an automated, client-side proctoring engine designed to protect interview integrity while prioritizing candidate privacy and computational efficiency.
+1. **Render (Backend):** Create a Blueprint from [`render.yaml`](render.yaml). Set Supabase, Gemini, Deepgram, Brevo, and Vercel Sandbox env vars (`CODE_EXECUTION_MODE=vercel`, `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID`).
+   - To enable **C, C++, and Java** alongside Python & JS on Vercel Sandbox, run `python3 sandbox/create_vercel_snapshot.py` once (on Linux/WSL) and set `VERCEL_SANDBOX_SNAPSHOT_ID` on Render.
+2. **Vercel (Frontend):** Import `resume-screener-react` (Vite). [`resume-screener-react/vercel.json`](resume-screener-react/vercel.json) handles SPA rewrites. Set `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_API_URL` (your Render HTTPS URL, no `/api` suffix).
+3. **CORS & Auth:** Set `FRONTEND_URL` and `ALLOWED_ORIGINS` on Render to your exact Vercel origin (no path, no trailing slash). Add the same URL to Supabase Auth URL Configuration.
 
-### Architecture
+### Target B: AWS (Terraform)
 
-```text
-Camera Frame (~4 fps) 
-  ──> In-Browser Detection Layer (MediaPipe Tasks Vision WASM / Models in /public)
-  ──> Temporal Rule Engine (Rolling-window smoothing & hysteresis state machine)
-  ──> Evidence Capture (On violation: canvas downscale to 640px JPEG + annotation overlay)
-  ──> Event Buffer & Batch Upload (Auto-flushes every 15s or on page unload via sendBeacon)
-  ──> Server-Side Risk Scorer (FastAPI risk_scorer.py computes tamper-proof score & severity)
-```
+1. Push backend & sandbox images to your ECR repositories (`resume-screener-backend:latest` and `hirelens-runner:demo`).
+2. Store your production `.env` in **AWS SSM Parameter Store** as `SecureString` at `/hirelens/prod/env`.
+3. Create `AWS-INFRA/terraform.tfvars` (gitignored) with `aws_region`, `backend_image_uri`, `sandbox_image_uri`, `frontend_bucket_name`, and `alert_email`.
+4. Provision:
+   ```bash
+   cd AWS-INFRA
+   terraform init
+   terraform apply
+   ```
+5. Build & upload the frontend:
+   ```bash
+   cd ../resume-screener-react
+   echo "VITE_API_URL=https://<your-cloudfront-domain>/api" > .env.production.local
+   npm run build
+   aws s3 sync dist/ s3://<frontend_bucket_name>/ --delete
+   ```
+6. **Tear down to avoid ongoing NAT Gateway / ALB charges:**
+   ```bash
+   cd ../AWS-INFRA
+   terraform destroy
+   ```
+   Confirm in the AWS Console that no NAT Gateway, ALB, or unattached Elastic IP remains.
 
-- **Zero Heavy Server Models**: Neither YOLOv8 nor server-side video inference is used. Video streaming is completely avoided.
-- **No Continuous Video Recording**: Full video recording is **NOT included** in this version to preserve candidate privacy and storage bandwidth. The `media` data model natively supports adding a `video` type later if needed. Evidence consists strictly of event-triggered annotated screenshots and lightweight interval frames.
-- **Advisory & Informational Only**: Proctoring risk scores and flags **NEVER** alter answer scores, AI recommendations, or auto-reject any candidate. They are displayed strictly as advisory signals for the recruiter.
+### CI/CD & Scheduled Jobs (`.github/workflows/`)
 
-### Detection Layer & Temporal Thresholds
+- [`backend-ci-cd.yml`](.github/workflows/backend-ci-cd.yml) — runs import & unit tests on `backend/**` changes, builds & pushes `backend/Dockerfile` (`:latest` + `:<sha>`) to ECR, and triggers an ASG instance refresh if the ASG is deployed.
+- [`media-retention-purge.yml`](.github/workflows/media-retention-purge.yml) — runs `purge_expired_media.py --days 90 --apply` every Sunday at `03:00 UTC` (plus manual trigger).
 
-All thresholds are time-based (configured in `src/proctoring/config.ts` and `backend/services/proctoring_config.py`):
+---
 
-| Rule / Event | Threshold | Smoothing Window | Action / Points |
-| :--- | :--- | :--- | :--- |
-| `FACE_MISSING` | > 6.0 seconds | 6.0s (70% match) | 30 points (Max 2 episodes counted) |
-| `MULTIPLE_PERSONS` | > 3.0 seconds | 3.0s (70% match) | 40 points (Max 2 episodes counted) |
-| `PHONE_DETECTED` | > 3.0 seconds | 3.0s (conf >= 0.50) | 50 points (Max 2 episodes counted) |
-| `GAZE_AWAY` | > 8.0 seconds | 8.0s (yaw > 28° or pitch > 22°) | 15 points (Max 2 episodes counted) |
-| `SUSPICIOUS_OBJECT` | > 5.0 seconds | 5.0s (70% match) | 35 points (Max 2 episodes counted) |
-| `TAB_SWITCH` | Instant event | Direct browser listener | 10 points (Max 2 episodes counted) |
-| `FULLSCREEN_EXIT` | Instant event | Direct browser listener | 5 points (Max 2 episodes counted) |
-| `PERMISSION_LOST` | Instant event | Direct browser listener | 20 points (Max 2 episodes counted) |
+## Key Design Decisions & Challenges
 
-- **Severity Classification**:
-  - `0 - 20`: **SAFE**
-  - `21 - 40`: **LOW**
-  - `41 - 60`: **MEDIUM**
-  - `61 - 80`: **HIGH**
-  - `81 - 100`: **CRITICAL**
+- **Why EC2 + ASG instead of EKS:** For a single API + Docker-out-of-Docker runner workload, EKS adds control-plane cost and cluster operational overhead with little benefit. Private EC2 + ASG + ALB + CloudWatch gives full VM access for `/var/run/docker.sock` and zero-SSH SSM management at a fraction of the cost.
+- **Zero-touch EC2 replacement:** Moving `/opt/app/.env` into SSM Parameter Store (`/hirelens/prod/env`) lets ASG instance refreshes and CI/CD rollouts replace instances cleanly without manual SSH/SSM editing.
+- **Same-origin CloudFront API routing:** A 6-line CloudFront Function strips `/api` before forwarding to the ALB, eliminating mixed-content errors and keeping React routes (`/recruiter`, `/admin`, `/applications/:id`) from colliding with FastAPI routes.
+- **Dual sandbox backends:** Keeping Docker (`sandbox`) for AWS VMs and adding Firecracker microVMs (`vercel`) for Render lets the always-on demo run all 5 languages without requiring privileged Docker-in-Docker on PaaS hosts.
 
-### How to Tune Thresholds
+---
 
-1. **Frontend Smoothing & Timing**: Edit `resume-screener-react/src/proctoring/config.ts` to adjust `thresholdSeconds`, `windowSeconds`, `smoothingRatio` (default 0.7), or `cooldownSeconds` (default 20s).
-2. **Server Weights & Caps**: Edit `backend/services/proctoring_config.py` to change `DEFAULT_VIOLATION_WEIGHTS`, `MAX_EPISODES_PER_TYPE` (default 2), or `SEVERITY_BANDS`.
+## Known Limitations & Roadmap
 
-### Debug Mode
+- **Render free-tier cold starts:** First request after idle spin-down takes ~30–60s.
+- **In-memory rate limiting:** Per-process sliding windows reset on restart and are not shared across multiple workers/instances.
+- **Readiness probe gap:** `schema_readiness_probe()` in `014_schema_readiness.sql` does not yet verify migrations `015`–`019`.
+- **Recruiter time-period filter:** Currently filters the loaded page client-side; move `from`/`to` date filtering server-side for large datasets.
+- **Observability:** CloudWatch is built for AWS; Prometheus `GET /metrics` (bearer-protected via `METRICS_TOKEN`) + Grafana Cloud dashboard monitors the Vercel/Render deployment.
+- **Client-side proctoring:** Browser-based detection cannot be strictly tamper-proof against modified clients; server-side scoring only guarantees client scores/severities aren't trusted.
 
-To inspect live detection boxes, head pose (yaw/pitch angles), and temporal state machine timers (IDLE / PENDING / ACTIVE), add `?proctorDebug=1` to the interview URL:
+---
 
-```text
-http://localhost:3000/applications/<application_id>/interview?proctorDebug=1
-```
+## Team & Contributions
 
-Debug mode renders a real-time HUD panel and simulation buttons to trigger synthetic events during development. It is automatically disabled in production builds.
+- `TODO: Add team member name(s), GitHub handle(s), and role/contributions`
