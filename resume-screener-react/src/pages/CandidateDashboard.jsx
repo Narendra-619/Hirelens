@@ -727,11 +727,25 @@ export default function CandidateDashboard() {
                                         ) : isRejected ? (
                                             <div className="my-4 space-y-2 rounded-lg border border-rose-200 bg-rose-50/60 p-4 text-xs text-rose-900">
                                                 <div className="text-sm font-semibold text-rose-800">
-                                                    Application evaluation concluded
+                                                    {r2Status === 'Failed'
+                                                        ? `Not selected — Round 2 not passed${r2Score !== null && r2Score !== undefined ? ` (${r2Score}%)` : ''}`
+                                                        : 'Application evaluation concluded'}
                                                 </div>
                                                 <p className="m-0 leading-relaxed text-rose-700">
-                                                    Your application was reviewed and not selected. Open your screening report to review skill gaps and feedback.
+                                                    {r2Status === 'Failed'
+                                                        ? 'You did not meet the passing threshold in Round 2 (Technical Quiz). Open your technical scorecard or screening report to review your results and feedback.'
+                                                        : 'Your application was reviewed and not selected. Open your screening report to review skill gaps and feedback.'}
                                                 </p>
+                                                {r2Status === 'Failed' ? (
+                                                    <div className="pt-1">
+                                                        <Link
+                                                            className="inline-block rounded-md border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-800 transition-colors hover:bg-rose-50"
+                                                            to={`/applications/${app.id}/quiz`}
+                                                        >
+                                                            View technical scorecard &rarr;
+                                                        </Link>
+                                                    </div>
+                                                ) : null}
                                             </div>
                                         ) : isSubmitted ? (
                                             <div className="my-4 space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700">
