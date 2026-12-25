@@ -143,6 +143,8 @@ class Settings(BaseSettings):
     vercel_token: str = ""
     vercel_team_id: str = ""
     vercel_project_id: str = ""
+    vercel_sandbox_snapshot_id: str = ""
+    vercel_sandbox_image: str = ""
 
     @property
     def gemini_model_list(self) -> list[str]:

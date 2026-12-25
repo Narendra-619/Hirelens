@@ -546,7 +546,7 @@ def _run_vercel_sandbox(payload: dict, settings) -> dict:
     """Runs one payload inside an isolated Vercel Sandbox Firecracker microVM."""
     try:
         from vercel.api import session as vercel_session
-        from vercel.sandbox import NetworkPolicy, sync as vercel_sandbox
+        from vercel.sandbox import NetworkPolicy, SnapshotSource, sync as vercel_sandbox
     except ImportError as exc:
         raise CodeExecutionDisabled(
             "vercel-sandbox package is not installed."
@@ -555,12 +555,28 @@ def _run_vercel_sandbox(payload: dict, settings) -> dict:
     token = (getattr(settings, "vercel_token", "") or os.environ.get("VERCEL_TOKEN", "")).strip()
     team_id = (getattr(settings, "vercel_team_id", "") or os.environ.get("VERCEL_TEAM_ID", "")).strip()
     project_id = (getattr(settings, "vercel_project_id", "") or os.environ.get("VERCEL_PROJECT_ID", "")).strip()
+    snapshot_id = (
+        getattr(settings, "vercel_sandbox_snapshot_id", "")
+        or os.environ.get("VERCEL_SANDBOX_SNAPSHOT_ID", "")
+    ).strip()
+    sandbox_image = (
+        getattr(settings, "vercel_sandbox_image", "")
+        or os.environ.get("VERCEL_SANDBOX_IMAGE", "")
+    ).strip()
     if token:
         os.environ.setdefault("VERCEL_TOKEN", token)
     if team_id:
         os.environ.setdefault("VERCEL_TEAM_ID", team_id)
     if project_id:
         os.environ.setdefault("VERCEL_PROJECT_ID", project_id)
+
+    create_kwargs: dict = {
+        "network_policy": NetworkPolicy.deny_all(),
+    }
+    if snapshot_id:
+        create_kwargs["source"] = SnapshotSource(snapshot_id=snapshot_id)
+    elif sandbox_image:
+        create_kwargs["image"] = sandbox_image
 
     root_dir = Path(__file__).resolve().parents[2]
     executor_src = (root_dir / "backend" / "services" / "code_executor.py").read_text(encoding="utf-8")
@@ -572,6 +588,7 @@ def _run_vercel_sandbox(payload: dict, settings) -> dict:
         float(getattr(settings, "sandbox_container_timeout_seconds", 30.0) or 30.0),
     )
     output_limit = max(1024, int(getattr(settings, "sandbox_output_kb", 64) or 64) * 1024)
+    create_kwargs["execution_time_limit"] = timedelta(seconds=max(60, int(timeout * 3)))
 
     semaphore = _get_docker_semaphore(settings)
     wait_budget = min(30.0, max(5.0, timeout))
@@ -581,10 +598,7 @@ def _run_vercel_sandbox(payload: dict, settings) -> dict:
         )
     try:
         with vercel_session():
-            with vercel_sandbox.create_sandbox(
-                network_policy=NetworkPolicy.deny_all(),
-                execution_time_limit=timedelta(seconds=max(60, int(timeout * 3))),
-            ) as box:
+            with vercel_sandbox.create_sandbox(**create_kwargs) as box:
                 box.fs.write_text("/tmp/runner/backend/__init__.py", "")
                 box.fs.write_text("/tmp/runner/backend/services/__init__.py", "")
                 box.fs.write_text("/tmp/runner/backend/services/code_executor.py", executor_src)
