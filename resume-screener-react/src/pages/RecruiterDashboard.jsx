@@ -167,15 +167,40 @@ export default function RecruiterDashboard() {
         loadApplications(filters, false, page, band);
     };
 
+    const [timePeriod, setTimePeriod] = useState('all');
+    const [customFrom, setCustomFrom] = useState('');
+    const [customTo, setCustomTo] = useState('');
+
     const clearAll = () => {
         setFilters(emptyFilters);
         setBand('');
+        setTimePeriod('all');
+        setCustomFrom('');
+        setCustomTo('');
         setPage(1);
     };
 
-    // The ATS band is filtered server-side, so every page contains only apps
-    // from the selected band.
-    const visibleApplications = applications;
+    // The ATS band is filtered server-side; time period filters applied dates.
+    const visibleApplications = applications.filter((app) => {
+        if (timePeriod === 'all') return true;
+        const createdAt = app?.created_at ? new Date(app.created_at) : null;
+        if (!createdAt || Number.isNaN(createdAt.getTime())) return false;
+        const now = Date.now();
+        if (timePeriod === '7d') return createdAt.getTime() >= now - 7 * 24 * 60 * 60 * 1000;
+        if (timePeriod === '30d') return createdAt.getTime() >= now - 30 * 24 * 60 * 60 * 1000;
+        if (timePeriod === '90d') return createdAt.getTime() >= now - 90 * 24 * 60 * 60 * 1000;
+        if (timePeriod === 'custom') {
+            if (customFrom) {
+                const startMs = new Date(`${customFrom}T00:00:00`).getTime();
+                if (createdAt.getTime() < startMs) return false;
+            }
+            if (customTo) {
+                const endMs = new Date(`${customTo}T23:59:59.999`).getTime();
+                if (createdAt.getTime() > endMs) return false;
+            }
+        }
+        return true;
+    });
 
     const syncedLabel = lastSynced
         ? lastSynced.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
@@ -331,6 +356,48 @@ export default function RecruiterDashboard() {
                             Reset
                         </button>
                     </div>
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                    <span className="text-xs font-medium text-slate-500">Time period:</span>
+                    {[
+                        { value: 'all', label: 'All time' },
+                        { value: '7d', label: 'Last 7 days' },
+                        { value: '30d', label: 'Last 30 days' },
+                        { value: '90d', label: 'Last 90 days' },
+                        { value: 'custom', label: 'Custom range' },
+                    ].map((opt) => (
+                        <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setTimePeriod(opt.value)}
+                            className={`rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                                timePeriod === opt.value
+                                    ? 'bg-slate-900 text-white'
+                                    : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                            }`}
+                        >
+                            {opt.label}
+                        </button>
+                    ))}
+                    {timePeriod === 'custom' ? (
+                        <div className="flex flex-wrap items-center gap-2 ml-1">
+                            <input
+                                type="date"
+                                aria-label="From date"
+                                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
+                                value={customFrom}
+                                onChange={(e) => setCustomFrom(e.target.value)}
+                            />
+                            <span className="text-xs text-slate-400">to</span>
+                            <input
+                                type="date"
+                                aria-label="To date"
+                                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
+                                value={customTo}
+                                onChange={(e) => setCustomTo(e.target.value)}
+                            />
+                        </div>
+                    ) : null}
                 </div>
             </section>
 
