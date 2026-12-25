@@ -13,6 +13,7 @@ processes are confined by the container's limits.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import timedelta
+from pathlib import Path
 
 from backend.core.config import get_settings
 from backend.services.code_executor import (  # noqa: F401 - re-exported for callers/tests
@@ -141,6 +144,38 @@ def code_execution_status(*, force: bool = False) -> dict:
             and now - float(_STATUS_CACHE.get("at") or 0.0) < cached_ttl
         ):
             return dict(cached)
+
+    mode = str(getattr(settings, "code_execution_mode", "disabled") or "disabled").strip().lower()
+    if mode == "vercel":
+        has_sdk = importlib.util.find_spec("vercel.sandbox") is not None
+        has_oidc = bool(os.environ.get("VERCEL_OIDC_TOKEN", "").strip())
+        has_token_creds = bool(
+            (getattr(settings, "vercel_token", "") or os.environ.get("VERCEL_TOKEN", "")).strip()
+            and (getattr(settings, "vercel_team_id", "") or os.environ.get("VERCEL_TEAM_ID", "")).strip()
+            and (getattr(settings, "vercel_project_id", "") or os.environ.get("VERCEL_PROJECT_ID", "")).strip()
+        )
+        if not has_sdk:
+            result = _status_reason(
+                settings,
+                "vercel-sandbox package is not installed in this environment.",
+            )
+        elif not (has_oidc or has_token_creds):
+            result = _status_reason(
+                settings,
+                "VERCEL_TOKEN, VERCEL_TEAM_ID, and VERCEL_PROJECT_ID must be configured for Vercel Sandbox.",
+            )
+        else:
+            result = {
+                "available": True,
+                "mode": "vercel",
+                "image": "vercel/sandbox/universal:latest",
+                "reason": "",
+            }
+        with _STATUS_LOCK:
+            _STATUS_CACHE["key"] = key
+            _STATUS_CACHE["at"] = time.monotonic()
+            _STATUS_CACHE["value"] = dict(result)
+        return result
 
     try:
         prefix = _command_prefix(settings)
@@ -507,6 +542,108 @@ def _sandbox_signature_for_execution(
     return merged
 
 
+def _run_vercel_sandbox(payload: dict, settings) -> dict:
+    """Runs one payload inside an isolated Vercel Sandbox Firecracker microVM."""
+    try:
+        from vercel.api import session as vercel_session
+        from vercel.sandbox import NetworkPolicy, sync as vercel_sandbox
+    except ImportError as exc:
+        raise CodeExecutionDisabled(
+            "vercel-sandbox package is not installed."
+        ) from exc
+
+    token = (getattr(settings, "vercel_token", "") or os.environ.get("VERCEL_TOKEN", "")).strip()
+    team_id = (getattr(settings, "vercel_team_id", "") or os.environ.get("VERCEL_TEAM_ID", "")).strip()
+    project_id = (getattr(settings, "vercel_project_id", "") or os.environ.get("VERCEL_PROJECT_ID", "")).strip()
+    if token:
+        os.environ.setdefault("VERCEL_TOKEN", token)
+    if team_id:
+        os.environ.setdefault("VERCEL_TEAM_ID", team_id)
+    if project_id:
+        os.environ.setdefault("VERCEL_PROJECT_ID", project_id)
+
+    root_dir = Path(__file__).resolve().parents[2]
+    executor_src = (root_dir / "backend" / "services" / "code_executor.py").read_text(encoding="utf-8")
+    entrypoint_src = (root_dir / "sandbox" / "entrypoint.py").read_text(encoding="utf-8")
+    payload_json = json.dumps(payload, ensure_ascii=False)
+
+    timeout = max(
+        10.0,
+        float(getattr(settings, "sandbox_container_timeout_seconds", 30.0) or 30.0),
+    )
+    output_limit = max(1024, int(getattr(settings, "sandbox_output_kb", 64) or 64) * 1024)
+
+    semaphore = _get_docker_semaphore(settings)
+    wait_budget = min(30.0, max(5.0, timeout))
+    if not semaphore.acquire(timeout=wait_budget):
+        raise CodeExecutionDisabled(
+            "Code execution queue is busy. Please retry in a few seconds."
+        )
+    try:
+        with vercel_session():
+            with vercel_sandbox.create_sandbox(
+                network_policy=NetworkPolicy.deny_all(),
+                execution_time_limit=timedelta(seconds=max(60, int(timeout * 3))),
+            ) as box:
+                box.fs.write_text("/tmp/runner/backend/__init__.py", "")
+                box.fs.write_text("/tmp/runner/backend/services/__init__.py", "")
+                box.fs.write_text("/tmp/runner/backend/services/code_executor.py", executor_src)
+                box.fs.write_text("/tmp/runner/entrypoint.py", entrypoint_src)
+                box.fs.write_text("/tmp/runner/payload.json", payload_json)
+
+                proc = box.run_command(
+                    "sh",
+                    [
+                        "-c",
+                        "HIRELENS_SANDBOX_CONTAINER=1 PYTHONPATH=/tmp/runner HOME=/tmp TMPDIR=/tmp "
+                        "PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 "
+                        "python3 /tmp/runner/entrypoint.py < /tmp/runner/payload.json",
+                    ],
+                    capture_output=True,
+                )
+                stdout = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or "")
+                stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, (bytes, bytearray)) else str(proc.stderr or "")
+                exit_code = getattr(proc, "exit_code", getattr(proc, "returncode", 0))
+    except CodeExecutionDisabled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise CodeExecutionDisabled(f"Vercel Sandbox unavailable: {exc}") from exc
+    finally:
+        semaphore.release()
+
+    if len(stdout.encode("utf-8")) > output_limit or len(stderr.encode("utf-8")) > output_limit:
+        raise _SandboxExecutionError(
+            f"Sandbox output exceeded the {output_limit // 1024} KB limit."
+        )
+    if exit_code not in (0, None):
+        detail = (stderr or stdout).strip().splitlines()
+        reason = detail[-1][:300] if detail else "sandbox exited with an error"
+        raise _SandboxExecutionError(
+            f"Vercel Sandbox execution failed (exit {exit_code}): {reason}"
+        )
+
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        raise _SandboxExecutionError("Sandbox produced no result.")
+    try:
+        parsed = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise _SandboxExecutionError(
+            f"Sandbox returned invalid JSON: {str(exc)[:200]}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise _SandboxExecutionError("Sandbox returned an invalid result object.")
+    return parsed
+
+
+def _run_sandbox(payload: dict, settings) -> dict:
+    """Dispatches execution to the configured isolated sandbox backend."""
+    mode = str(getattr(settings, "code_execution_mode", "disabled") or "disabled").strip().lower()
+    if mode == "vercel":
+        return _run_vercel_sandbox(payload, settings)
+    return _run_container(payload, settings)
+
+
 def execute_code_submission(
     language: str,
     code: str,
@@ -540,7 +677,7 @@ def execute_code_submission(
         "timeout": timeout,
     }
     try:
-        result = _run_container(payload, settings)
+        result = _run_sandbox(payload, settings)
     except _SandboxExecutionError as exc:
         logger.warning("Sandbox submission failed for language %s: %s", lang, exc)
         return _sandbox_failure_result(lang, test_cases, signature, str(exc))
@@ -605,7 +742,7 @@ def run_reference_solution(
         "timeout": budget,
     }
     try:
-        result = _run_container(payload, settings)
+        result = _run_sandbox(payload, settings)
     except _SandboxExecutionError as exc:
         return {
             "ok": False,

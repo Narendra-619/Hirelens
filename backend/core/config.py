@@ -127,6 +127,7 @@ class Settings(BaseSettings):
     # Allowed values:
     #   disabled - never execute code (default everywhere)
     #   sandbox  - execute only inside the configured Docker sandbox image
+    #   vercel   - execute inside isolated Vercel Sandbox Firecracker microVMs
     code_execution_mode: str = "disabled"
     code_execution_timeout_seconds: float = 10.0
     sandbox_docker_command: str = "docker"
@@ -137,6 +138,11 @@ class Settings(BaseSettings):
     sandbox_pids_limit: int = 128
     sandbox_output_kb: int = 64
     sandbox_max_concurrency: int = 4
+
+    # Vercel Sandbox credentials (used when CODE_EXECUTION_MODE=vercel).
+    vercel_token: str = ""
+    vercel_team_id: str = ""
+    vercel_project_id: str = ""
 
     @property
     def gemini_model_list(self) -> list[str]:
@@ -182,7 +188,7 @@ class Settings(BaseSettings):
         enable execution: there is no host fallback.
         """
         mode = (self.code_execution_mode or "disabled").strip().lower()
-        return mode == "sandbox"
+        return mode in {"sandbox", "vercel"}
 
 
 @lru_cache

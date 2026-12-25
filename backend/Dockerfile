@@ -39,6 +39,7 @@ WORKDIR /app
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appgroup backend /app/backend
+COPY --chown=appuser:appgroup sandbox/entrypoint.py /app/sandbox/entrypoint.py
 
 # Ensure writable log directory for RotatingFileHandler / audit logs
 RUN mkdir -p /app/backend/logs \

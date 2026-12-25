@@ -12,9 +12,16 @@ services:
         value: production
       - key: PORT
         value: "8000"
-      # Render does not expose /var/run/docker.sock for nested Docker sandbox runs.
-      - key: CODE_EXECUTION_ENABLED
-        value: "false"
+      # Set to "vercel" and provide VERCEL_TOKEN / VERCEL_TEAM_ID / VERCEL_PROJECT_ID
+      # to run Round 2 coding inside isolated Vercel Sandbox microVMs.
+      - key: CODE_EXECUTION_MODE
+        value: "disabled"
+      - key: VERCEL_TOKEN
+        sync: false
+      - key: VERCEL_TEAM_ID
+        sync: false
+      - key: VERCEL_PROJECT_ID
+        sync: false
       - key: FRONTEND_URL
         sync: false
       - key: ALLOWED_ORIGINS
