@@ -12,11 +12,10 @@
 
 ---
 
-## Screenshots & Demo Video
+## Live Demo & Screenshots
 
 - **Live Demo:** [https://resume-screener-resume-screener-rea.vercel.app/](https://resume-screener-resume-screener-rea.vercel.app/)
-- **Screenshots & Walkthrough:** `TODO: add LinkedIn post URL` *(includes Candidate Dashboard, Recruiter Dashboard, VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, Grafana Cloud Dashboard, and GitHub Actions CI/CD)*
-- **Demo video:** `TODO: add Loom / YouTube walkthrough URL (optional)`
+- **Screenshots:** LinkedIn post link coming soon *(covers Candidate Dashboard, Recruiter Dashboard, VPC Resource Map, CloudFront Origins, CloudWatch Dashboard, Grafana Cloud Dashboard, and GitHub Actions CI/CD)*.
 
 ---
 
@@ -281,9 +280,3 @@ npm run build
 - **Recruiter time-period filter:** Currently filters the loaded page client-side; move `from`/`to` date filtering server-side for large datasets.
 - **Observability:** CloudWatch is built for AWS; Prometheus `GET /metrics` (bearer-protected via `METRICS_TOKEN`) + Grafana Cloud dashboard monitors the Vercel/Render deployment.
 - **Client-side proctoring:** Browser-based detection cannot be strictly tamper-proof against modified clients; server-side scoring only guarantees client scores/severities aren't trusted.
-
----
-
-## Team & Contributions
-
-- `TODO: Add team member name(s), GitHub handle(s), and role/contributions`
