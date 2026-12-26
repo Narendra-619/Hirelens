@@ -167,10 +167,15 @@ export default function Round3HRReportModal({
     if (!isOpen) return null;
 
     const answers = report?.answers || [];
+    const hasProctoringData = Boolean(report?.proctoring);
     const proctoring = report?.proctoring || {};
     const overallScoreLabel = formatRound3OverallScore(report?.overall_score);
     const passMark = Number(report?.pass_mark ?? 65);
-    const finalDecision = report?.final_decision || null;
+    const finalDecision =
+        report?.final_decision ||
+        (report?.round_status === 'Passed' || report?.round_status === 'Failed'
+            ? report.round_status
+            : null);
     const passed = finalDecision === 'Passed';
     const allSnapshots = Array.isArray(proctoring.snapshots) ? proctoring.snapshots : [];
     const flaggedSnapshots = allSnapshots.filter((snap) => snap.is_violation);
@@ -293,21 +298,25 @@ export default function Round3HRReportModal({
                                         </span>
                                     </div>
 
-                                    <div className="flex items-center justify-between p-2.5 bg-white border border-slate-200 rounded-lg">
-                                        <span className="text-xs font-semibold text-slate-700">
-                                            In-Browser Integrity
-                                        </span>
-                                        <span className="text-xs font-bold text-emerald-700">
-                                            {proctoring.severity || 'SAFE'} (Risk: {proctoring.risk_score || 0}/100)
-                                        </span>
-                                    </div>
+                                    {hasProctoringData && (
+                                        <div className="flex items-center justify-between p-2.5 bg-white border border-slate-200 rounded-lg">
+                                            <span className="text-xs font-semibold text-slate-700">
+                                                In-Browser Integrity
+                                            </span>
+                                            <span className="text-xs font-bold text-emerald-700">
+                                                {proctoring.severity || 'SAFE'} (Risk: {proctoring.risk_score || 0}/100)
+                                            </span>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
 
-                            {/* Question-by-Question Spoken Responses & Evaluation */}
-                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
-                                Question-by-Question Spoken Evaluation ({answers.length})
-                            </h4>
+                            {/* Question-by-Question Spoken Responses & Evaluation (recruiters/admins only) */}
+                            {answers.length > 0 && (
+                                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                                    Question-by-Question Spoken Evaluation ({answers.length})
+                                </h4>
+                            )}
 
                             {rescoreError && (
                                 <div
@@ -572,7 +581,8 @@ export default function Round3HRReportModal({
                                 })}
                             </div>
 
-                            {/* Flagged In-Browser Proctoring Snapshots & Integrity Timeline */}
+                            {/* Flagged In-Browser Proctoring Snapshots & Integrity Timeline (recruiters/admins only) */}
+                            {hasProctoringData && (
                             <div className="mt-8 border-t border-slate-100 pt-6">
                                 <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
                                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 m-0">
@@ -686,6 +696,7 @@ export default function Round3HRReportModal({
                                     </>
                                 )}
                             </div>
+                            )}
                         </div>
                     ))}
                 </div>
